@@ -22,6 +22,7 @@ class ROB:
         self.tail = 0
         self.clear_index = 0
         self.released: dict[int, Entry] = {}
+        self.serializing = 0  # CSRs in the ROB; younger instructions wait for them to commit
 
     @property
     def full(self) -> bool:
@@ -52,10 +53,12 @@ class ROB:
             entry.slot = self.tail
             self.tail = self.tail + 1 if self.unlimited else (self.tail + 1) % self.size
         self.entries[entry.uid] = self.slots[entry.slot] = entry
+        self.serializing += entry.instruction.serializing
 
     def remove(self, entry: Entry) -> None:
         assert self.slots[entry.slot] is entry
         del self.entries[entry.uid], self.slots[entry.slot]
+        self.serializing -= entry.instruction.serializing
         if self.individual:
             heappush(self.free, entry.slot)
         else:
@@ -102,6 +105,6 @@ class ROB:
             work_rd = work.instruction.raw_rd
             waw = head_rd is not None and head_rd[1] == work_rd
             if (work.done and work.mem_clear and work.kind != "store" and
-                    not (work.timing.mispredict or work.faulted or waw)):
+                    not (work.timing.mispredict or work.faulted or waw or work.instruction.serializing)):
                 return work
         return None

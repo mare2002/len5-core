@@ -4,8 +4,15 @@
 #   make sim-run-benchmarks CONFIG=python/system_level/config/frontend.yaml SEEDS=3
 #
 # `<architecture>@<variant>` runs the backend with a configuration overlay. Built-in variants:
-# l0_only, l1_bim, gshare, tage, len5 (RTL geometry), ideal, ideal_frontend, ideal_backend, ideal_both,
-# unlimited_tage, unlimited_ras, perfect_ras, no_ras, ideal_icache, unlimited_btq.
+# l0_only, l1_bim, gshare, tage, len5 (RTL geometry), ideal, gshare_len5, tage_len5, ideal_frontend,
+# ideal_backend, ideal_both, unlimited_tage, unlimited_ras, perfect_ras, no_ras, ideal_icache, unlimited_btq,
+# and gshare_bundle, tage_bundle, gshare_len5_bundle, tage_len5_bundle.
+#
+# Branch-prediction models: gshare and tage finish their history-dependent lookup before predecode; the
+# decoupled gshare_len5 and tage_len5 use the same tables, generate history from predecoded bundles and
+# correct the early L0/L1/BIM prediction when GShare/TAGE answers. History modes: the plain names follow
+# frontend.history.update (full = one bit per conditional branch, below); `<model>_bundle` uses one bit
+# per fetch bundle. Both are enabled below; for sweeps use PRESET=frontend-history.
 architectures:
   enabled:
   - basic_block_ooo_commit@l0_only
@@ -13,15 +20,56 @@ architectures:
   - basic_block_ooo_commit@l1_bim
   - basic_block_ooo_commit@gshare
   - basic_block_ooo_commit@tage
+  - basic_block_ooo_commit@gshare_len5
+  - basic_block_ooo_commit@tage_len5
+  - basic_block_ooo_commit@gshare_bundle
+  - basic_block_ooo_commit@gshare_len5_bundle
+  - basic_block_ooo_commit@tage_bundle
+  - basic_block_ooo_commit@tage_len5_bundle
   - basic_block_ooo_commit@unlimited_btq  # TAGE (default predictor) with unlimited BTQ capacity and training width
   - basic_block_ooo_commit@ideal_frontend
   - normal_ooo@l0_only
   - normal_ooo@l1_bim
   - normal_ooo@gshare
   - normal_ooo@tage
+  - normal_ooo@gshare_len5
+  - normal_ooo@tage_len5
+  - normal_ooo@gshare_bundle
+  - normal_ooo@gshare_len5_bundle
+  - normal_ooo@tage_bundle
+  - normal_ooo@tage_len5_bundle
   - normal_ooo@ideal_frontend
+  # Ideal basic-block commit (ideal_commit_ooo) and ideal normal commit (ideal_commit)
+  - ideal_commit_ooo@l0_only
+  - ideal_commit_ooo@len5
+  - ideal_commit_ooo@l1_bim
+  - ideal_commit_ooo@gshare
+  - ideal_commit_ooo@tage
+  - ideal_commit_ooo@gshare_len5
+  - ideal_commit_ooo@tage_len5
+  - ideal_commit_ooo@gshare_bundle
+  - ideal_commit_ooo@gshare_len5_bundle
+  - ideal_commit_ooo@tage_bundle
+  - ideal_commit_ooo@tage_len5_bundle
+  - ideal_commit_ooo@unlimited_btq
+  - ideal_commit_ooo@ideal_frontend
+  - ideal_commit@l0_only
+  - ideal_commit@len5
+  - ideal_commit@l1_bim
+  - ideal_commit@gshare
+  - ideal_commit@tage
+  - ideal_commit@gshare_len5
+  - ideal_commit@tage_len5
+  - ideal_commit@gshare_bundle
+  - ideal_commit@gshare_len5_bundle
+  - ideal_commit@tage_bundle
+  - ideal_commit@tage_len5_bundle
+  - ideal_commit@unlimited_btq
+  - ideal_commit@ideal_frontend
 frontend:
   wrong_path: full
+  history:
+    update: per_branch       # full (per_branch) | bundle (per_bundle)
   variants:
     # Example custom variant: TAGE with its direction lookup started in parallel with the I-cache,
     # a shallow RAS that is accessed early from BTB call/return metadata and a small training queue.
@@ -31,6 +79,19 @@ frontend:
         tage: {start: pc, latency: 2}
         ras: {depth: 8, access_stage: pcgen}
         btq: {capacity: 8}
+workload:
+  # Benchmark runs: main = measure the first workload.instructions (default 3000) from main();
+  # benchmark = simulate main() up to the return of Embench's timed benchmark() call, so set-up and the
+  # warm_caches pass train predictors and caches, but measure statistics only for that call (as main
+  # does with mcycle/minstret). workload.instructions then applies only to random workloads.
+  region: benchmark
+  # Skipped in whole-suite runs; the five longest Embench programs (1-2.4 M instructions each, ~88% of
+  # the run time with region: benchmark). Name one in BENCHMARKS= to run it anyway.
+  exclude_benchmarks: [huffbench, nbody, wikisort, picojpeg, qrduino]
+execution:
+  units:
+    alu:
+      latency: {type: fixed, value: 0}  # RTL ALU is combinational (ALU_SPILL_SKIP = 1)
 simulation:
   warmup_instructions: 0
   parallel:

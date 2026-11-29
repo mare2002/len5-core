@@ -19,10 +19,12 @@ kills all younger bundles. Wrong-path instructions are never matched against the
 
 from collections import deque
 from dataclasses import dataclass, field, replace
+from heapq import heappop, heappush
 from math import inf
 from random import Random
 
 from .btq import BTQ
+from .history import NONE, append, attribute, total
 from .config import UNIT_FOR, Distribution, distribution, limit
 from .image import Image, Static
 from .instruction import Instruction
@@ -32,6 +34,9 @@ from .ras import RAS, Checkpoint
 from .workload import Timing
 
 STAGES = ("l0", "l1", "final")
+MULTI_LEVEL = ("l1_bim", "gshare", "tage", "gshare_len5", "tage_len5")
+# Decoupled LEN5 models: history from predecoded bundles, non-blocking lookups and later corrections.
+DECOUPLED = ("gshare_len5", "tage_len5")
 
 
 def predictor_storage_bits(f: dict, address_bits: int = 64) -> dict:
@@ -46,18 +51,18 @@ def predictor_storage_bits(f: dict, address_bits: int = 64) -> dict:
         l0 = f["l0_btb"]
         slot = (f["fetch_width"] - 1).bit_length() if l0["organization"] == "per_bundle" else 0
         bits["l0_btb"] = table(l0["entries"], 1 + 3 + l0["tag_bits"] + l0["offset_bits"] + l0["counter_bits"] + slot)
-    if kind in ("l1_bim", "gshare", "tage"):
+    if kind in MULTI_LEVEL:
         l1 = f["l1_btb"]
         entries = "unlimited" if l1["sets"] == "unlimited" else l1["sets"] * l1["ways"]
         extended = table(l1["extended_entries"], address_bits)
         btb = table(entries, 1 + 3 + 1 + l1["tag_bits"] + l1["offset_bits"])
         bits["l1_btb"] = None if btb is None or extended is None else btb + extended
         bits["bim"] = table(f["bim"]["entries"], f["bim"]["counter_bits"])
-    if kind in ("gshare", "len5"):
+    if kind in ("gshare", "len5", "gshare_len5"):
         g = f["gshare"]
         bits["gshare"] = table(g["entries"], g["counter_bits"])
         bits["gshare_bypass"] = table(g["bypass_entries"], 32 + g["counter_bits"])
-    if kind == "tage":
+    if kind in ("tage", "tage_len5"):
         t = f["tage"]
         sizes = [table(x["entries"], 1 + x["tag_bits"] + t["counter_bits"] + t["useful_bits"]) for x in t["tables"]]
         bits["tage"] = None if None in sizes else sum(sizes)
@@ -106,6 +111,9 @@ class Fetched:
     meta: dict               # Saved predictor metadata for training
     predicted: int           # Cycle of the final prediction
     wrong: tuple | None = None   # Synthesized (instruction, timing) once a wrong-path entry is dispatched
+    slot: int = 0                # Slot in the fetch bundle
+    source: object = None        # Owning Bundle (decoupled models)
+    hbits: tuple = NONE          # History contribution attributed to this instruction (decoupled models)
 
 
 @dataclass(slots=True)
@@ -134,6 +142,18 @@ class Bundle:
     ras_checkpoints: list | None = None   # Per-slot RAS state before each slot's action (pcgen access)
     ras_actions: list | None = None
     ras_reads: list | None = None
+    # Decoupled history-dependent prediction (gshare_len5 / tage_len5)
+    hist_in: int | None = None    # Speculative history before this bundle, from predecoded older bundles
+    bits: tuple = NONE            # This bundle's history contribution
+    hdp: dict | None = None       # Latest valid GShare/TAGE response: pc -> (taken, metadata)
+    hdp_hist: int | None = None   # History that response used
+    hdp_cycle: int | None = None
+    inflight: tuple | None = None  # (generation, history) of the outstanding lookup
+    gen: int = 0                  # Incremented when outstanding and completed lookups become invalid
+    final_pending: bool = False   # Finalized with early directions; GShare/TAGE result still required
+    iq_cycle: int | None = None
+    final_checkpoints: list | None = None
+    final_actions: list | None = None
 
 
 class ICache:
@@ -205,15 +225,17 @@ class PredictorSet:
             sets = "unlimited" if l0["entries"] == "unlimited" else l0["entries"] // l0["ways"]
             self.l0 = BTB(l0, sets=sets, ways=l0["ways"], granule=granule, block_bytes=block, rng=rng,
                           counter_bits=l0["counter_bits"])
-        multi = kind in ("l1_bim", "gshare", "tage")
+        multi = kind in MULTI_LEVEL
+        self.decoupled = kind in DECOUPLED
         l1 = f["l1_btb"]
         self.l1 = BTB(l1, sets=l1["sets"], ways=l1["ways"], granule=granule, block_bytes=block, rng=rng,
                       extended=l1["extended_entries"]) if multi else None
         self.l1_ports = Ports(l1) if multi else None
         self.bim = Bimodal(f["bim"], granule) if multi else None
-        self.gshare = GShare(f["gshare"], granule, block, f["fetch_width"]) if kind in ("gshare", "len5") else None
-        self.tage = TAGE(f["tage"], granule, rng) if kind == "tage" else None
-        self.direction = self.tage or (self.gshare if kind == "gshare" else None)
+        self.gshare = (GShare(f["gshare"], granule, block, f["fetch_width"])
+                       if kind in ("gshare", "len5", "gshare_len5") else None)
+        self.tage = TAGE(f["tage"], granule, rng) if kind in ("tage", "tage_len5") else None
+        self.direction = self.tage or (self.gshare if kind in ("gshare", "gshare_len5") else None)
         spec = f["tage"] if self.tage else f["gshare"]
         self.direction_latency = spec["latency"]
         self.direction_start = spec["start"]
@@ -282,6 +304,13 @@ class Frontend:
         self.private_addresses = 0
         self.fifo: deque[Bundle] = deque()  # Completion FIFO reservations, alive or draining
         self.recovery: tuple | None = None
+        self.decoupled = self.predictors.decoupled
+        self.history_mode = f["history"]["update"]
+        self.hdp_queue: deque = deque()     # Outstanding GShare/TAGE lookups, in issue order
+        self.rewalk: deque[Bundle] = deque()  # Finalized bundles whose incoming history is regenerated
+        self.lookup_waiting: list[Bundle] = []  # Finalized bundles that need a (re)lookup, oldest first
+        self.confirmed = 0                  # Architecturally confirmed global history
+        self.confirm_heap: list = []        # Committed control instructions, released in program order
         self.restart()
 
     # ------------------------------------------------------------------ state
@@ -299,6 +328,11 @@ class Frontend:
         self.redirected = -1
         self.recovered_at: int | None = None
         self.awaiting_issue: int | None = None
+        if self.decoupled:
+            self.hdp_queue.clear()
+            self.rewalk.clear()
+            self.lookup_waiting = []
+            self.history = self.confirmed  # A replay restarts after the previous iteration fully committed.
         # Entries released this cycle become allocatable next cycle (registered RTL pointers/valid bits).
         self.released = {"fifo": (-1, 0), "iq": (-1, 0)}
 
@@ -317,11 +351,18 @@ class Frontend:
     # ------------------------------------------------------------------ backend interface
 
     def peek(self) -> Fetched | None:
-        return self.iq[0] if self.iq else None
+        return self.iq[0] if self.iq and not self.prediction_pending() else None
+
+    def prediction_pending(self) -> bool:
+        """The IQ head belongs to a bundle whose GShare/TAGE direction is not final: dispatch waits."""
+        return bool(self.iq) and self.iq[0].source is not None and self.iq[0].source.final_pending
 
     def pop(self, cycle: int) -> Fetched:
         item = self.iq.popleft()
         self.release("iq", cycle)
+        if self.decoupled and item.index is not None and item.static.cfi:
+            # The prediction is final once dispatch is allowed; count it exactly once here.
+            self.prediction_statistics(item.source, item.slot, item.static, item.index)
         if item.index is not None and self.awaiting_issue is not None:
             self.stats.samples["recovery_to_first_correct_issue"].add(cycle - self.awaiting_issue)
             self.stats.histograms["recovery_to_first_correct_issue"][cycle - self.awaiting_issue] += 1
@@ -358,15 +399,18 @@ class Frontend:
             cycles = self.store_latency.sample(self.rng) + self.queue_delay.sample(self.rng)
         return insn, Timing(self.units[UNIT_FOR[insn.kind]].sample(self.rng), level, cycles, False, 0)
 
-    def schedule_recovery(self, branch, cycle: int) -> None:
-        """Backend misprediction detection: flush and redirect after the RTL redirect delay."""
+    def schedule_recovery(self, branch, cycle: int, history: int | None = None) -> None:
+        """Backend misprediction detection: flush and redirect after the RTL redirect delay.
+
+        ``history`` is the recovery history generated by the basic-block backend, sent with the redirect.
+        """
         if self.recovery is None or branch.uid < self.recovery[0].uid:
-            self.recovery = (branch, cycle + self.f["redirect_delay"], cycle)
+            self.recovery = (branch, cycle + self.f["redirect_delay"], cycle, history)
 
     def apply_recovery(self, cycle: int) -> None:
         if self.recovery is None or self.recovery[1] > cycle:
             return
-        branch, _, detected = self.recovery
+        branch, _, detected, history = self.recovery
         self.recovery = None
         item = branch.fetch
         insn = self.program[branch.index]
@@ -378,11 +422,23 @@ class Frontend:
         self.predecode.clear()
         self.output.clear()
         self.stats.counts["iq_flushed_instructions"] += len(self.iq)
+        if self.decoupled:
+            for queued in self.iq:
+                queued.source.alive = False
+            self.hdp_queue.clear()
+            self.rewalk.clear()
+            self.lookup_waiting = []
         self.iq.clear()
         # Speculative history: the branch's own checkpoint plus its actual outcome.
-        self.history = item.history
-        if item.static.cfi == "branch":
-            self.history = ((self.history << 1) | taken) & self.history_mask
+        if self.decoupled:
+            recovered = append(item.history, self.corrected_bits(item, taken), self.predictors.history_length)
+            # The basic-block backend sends the history it rebuilt from its own block checkpoints.
+            assert history is None or history == recovered, "block recovery history differs from the branch checkpoint"
+            self.history = recovered if history is None else history
+        else:
+            self.history = item.history
+            if item.static.cfi == "branch":
+                self.history = ((self.history << 1) | taken) & self.history_mask
         if self.ras is not None:
             self.ras.restore(item.ras, self.invalidate)
             self.ras.apply(item.action, item.static.pc + item.static.size)
@@ -570,6 +626,11 @@ class Frontend:
             elif item.cfi == "branch":
                 if p.len5:
                     pred = prior if prior is not None and prior.kind == "branch" else None
+                elif p.decoupled and item.pc not in lookup:
+                    # Early direction: the BTB/BIM prediction, or the BIM entry read with L1 for a branch
+                    # that predecode found but neither BTB knew.
+                    taken = prior.taken if prior is not None and prior.kind == "branch" else p.bim.predict(item.pc)[0]
+                    pred = Pred("branch", taken, item.target, "final")
                 else:
                     taken = lookup[item.pc][0] if item.pc in lookup else None
                     if taken is None and p.bim is not None:
@@ -651,6 +712,10 @@ class Frontend:
 
     def step(self, cycle: int) -> int:
         self.apply_recovery(cycle)
+        if self.decoupled:
+            # Responses and new lookups see the history register written by predecode in earlier cycles.
+            self.hdp_respond(cycle)
+            self.hdp_issue(cycle)
         delivered = self.to_issue_queue(cycle)
         self.advance_predecode(cycle)
         self.advance_fifo(cycle)
@@ -673,6 +738,9 @@ class Frontend:
         self.output.popleft()
         self.bundles.remove(bundle)
         self.iq.extend(bundle.fetched)
+        bundle.iq_cycle = cycle
+        if self.decoupled and bundle.hdp_cycle is not None:
+            self.stats.samples["hdp_latency_from_issue_queue"].add(bundle.hdp_cycle - cycle)
         correct = sum(item.index is not None for item in bundle.fetched)
         counts = self.stats.counts
         counts["fe_instructions_fetched"] += count
@@ -686,14 +754,18 @@ class Frontend:
 
     def advance_predecode(self, cycle: int) -> None:
         """Answer spill cell -> early-jump unit/mixer -> output spill cell, one bundle per cycle."""
+        regenerated = self.regenerate() if self.rewalk else False
         if not self.predecode:
             return
         bundle = self.predecode[0]
         if not bundle.done:
+            if regenerated or self.rewalk:
+                self.stats.counts["fe_stall:history_regeneration"] += 1  # The history generator is busy.
+                return
             if cycle < bundle.final_time:
                 return
             p = self.predictors
-            if p.direction is not None:
+            if p.direction is not None and not self.decoupled:
                 if bundle.lookup is None:
                     self.start_lookup(bundle, cycle)
                     return
@@ -719,22 +791,30 @@ class Frontend:
             bundle.lookup = None
             bundle.final_time = max(bundle.final_time, cycle + 1)
             return
+        bundle.lookup = self.direction_lookup(bundle, self.history)
+        bundle.lookup_history = self.history
+        bundle.final_time = max(bundle.final_time, cycle + p.direction_latency)
+
+    def direction_lookup(self, bundle: Bundle, history: int) -> dict:
+        """Read GShare or TAGE for the bundle's conditional branches with ``history``."""
+        p = self.predictors
         lookup = {}
         for item in bundle.slots:
             if item.cfi != "branch":
                 continue
             if p.tage is not None:
                 base = p.bim.predict(item.pc)[0] if p.bim is not None else False
-                taken, meta = p.tage.predict(item.pc, self.history, base)
+                taken, meta = p.tage.predict(item.pc, history, base)
                 lookup[item.pc] = (taken, {"tage": meta})
             else:
-                taken, meta = p.gshare.predict(item.pc, self.history)
+                taken, meta = p.gshare.predict(item.pc, history)
                 lookup[item.pc] = (taken, {"gshare": meta})
-        bundle.lookup = lookup
-        bundle.lookup_history = self.history
-        bundle.final_time = max(bundle.final_time, cycle + p.direction_latency)
+        return lookup
 
     def finalize(self, bundle: Bundle, cycle: int) -> None:
+        if self.decoupled:
+            # A response is usable only if it was computed with this bundle's incoming history.
+            bundle.lookup = bundle.hdp if bundle.hdp is not None and bundle.hdp_hist == self.history else None
         old = (bundle.exit, bundle.next_pc)
         old_actions = bundle.ras_actions
         preds, actions, checkpoints = self.final_stage(bundle)
@@ -764,6 +844,9 @@ class Frontend:
 
     def record(self, bundle: Bundle, actions: list, checkpoints: list, cycle: int) -> None:
         """Final outcome of the bundle: speculative history, statistics and issue-queue records."""
+        if self.decoupled:
+            self.record_decoupled(bundle, actions, checkpoints, cycle)
+            return
         history = before = self.history
         any_branch = taken_branch = False
         walk, _ = self.walk(bundle)
@@ -789,6 +872,220 @@ class Frontend:
             history = ((before << 1) | taken_branch) & self.history_mask
         self.history = history
         self.stats.counts["fe_bundles_finalized"] += 1
+        self.stats.samples["fe_history_bits_per_bundle"].add(
+            any_branch if self.f["history"]["update"] == "per_bundle"
+            else sum(bundle.slots[i].cfi == "branch" for i in range(len(walk))))
+
+    # ------------------------------------------------------------------ decoupled LEN5 prediction
+
+    def delivered(self, bundle: Bundle) -> int:
+        return len(bundle.slots) if bundle.exit is None else bundle.exit + 1
+
+    def has_branches(self, bundle: Bundle) -> bool:
+        return any(item.cfi == "branch" for item in bundle.slots[:self.delivered(bundle)])
+
+    def corrected_bits(self, item: Fetched, taken: bool) -> tuple:
+        """Contribution of a resolved instruction: a mispredicted conditional branch appends its outcome."""
+        return (1, int(taken)) if item.static.cfi == "branch" and item.mispredict else item.hbits
+
+    def record_decoupled(self, bundle: Bundle, actions: list, checkpoints: list, cycle: int) -> None:
+        """Predecode generates the bundle's history exactly once, from actual branch locations."""
+        assert bundle.hist_in is None, "speculative history generated twice for one bundle"
+        bundle.final_checkpoints, bundle.final_actions = checkpoints, actions
+        bundle.hist_in = self.history
+        for i, (index, wrong) in enumerate(self.walk(bundle)[0]):
+            if index is None and self.wrong_path == "bubble":
+                continue
+            item, pred = bundle.slots[i], bundle.preds[i]
+            bundle.fetched.append(Fetched(
+                item, index, wrong, bundle.seq, i == bundle.exit, pred.target if pred is not None else None, 0,
+                checkpoints[i] if i < len(checkpoints) else None, actions[i] if i < len(actions) else "none",
+                dict(bundle.meta.get(item.pc, ())), cycle, slot=i, source=bundle))
+        self.refresh(bundle)
+        self.history = append(bundle.hist_in, bundle.bits, self.predictors.history_length)
+        counts = self.stats.counts
+        counts["fe_bundles_finalized"] += 1
+        self.stats.samples["fe_history_bits_per_bundle"].add(bundle.bits[0])
+        bundle.final_pending = bundle.lookup is None and self.has_branches(bundle)
+        if bundle.lookup is not None:
+            counts["hdp_used_at_predecode"] += 1
+        elif bundle.final_pending and bundle.inflight != (bundle.gen, bundle.hist_in):
+            self.lookup_waiting.append(bundle)
+
+    def refresh(self, bundle: Bundle) -> None:
+        """Recompute the attributed history, flags and metadata of the bundle's delivered instructions."""
+        length = self.predictors.history_length
+        end = self.delivered(bundle)
+        contributions = attribute([item.cfi for item in bundle.slots[:end]],
+                                  [i == bundle.exit for i in range(end)], self.history_mode)
+        before, running = [], bundle.hist_in
+        for contribution in contributions:
+            before.append(running)
+            running = append(running, contribution, length)
+        bundle.bits = total(contributions, length)
+        walk = dict(enumerate(self.walk(bundle)[0]))
+        lookup = bundle.lookup or {}
+        for item in bundle.fetched:
+            i = item.slot
+            if i >= end:
+                continue
+            if i in walk:
+                assert walk[i][0] == item.index, "a prediction correction cannot move older instructions"
+                item.mispredict = walk[i][1]
+            pred = bundle.preds[i]
+            item.taken, item.target = i == bundle.exit, pred.target if pred is not None else None
+            if item.static.pc in lookup:
+                item.meta.update(lookup[item.static.pc][1])
+            item.history, item.hbits = before[i], contributions[i]
+
+    def hdp_issue(self, cycle: int) -> None:
+        """Start at most one GShare/TAGE lookup per read port: replays first, then the next bundle in order.
+
+        The next bundle's incoming history is known once every older bundle passed predecode, possibly
+        before its own instructions return from memory, so the lookup overlaps the instruction fetch.
+        """
+        p = self.predictors
+        self.lookup_waiting = [b for b in self.lookup_waiting if b.alive and b.final_pending and b.inflight is None]
+        if self.lookup_waiting:
+            bundle = min(self.lookup_waiting, key=lambda b: b.seq)
+            history = bundle.hist_in
+        elif self.rewalk:
+            return  # Incoming history of the next bundle is not final yet.
+        else:
+            bundle = next((b for b in self.bundles if not b.done), None)
+            history = self.history
+            if (bundle is None or bundle.inflight == (bundle.gen, history)
+                    or (bundle.hdp is not None and bundle.hdp_hist == history)):
+                return
+        if not p.direction.ports.read(cycle):
+            self.stats.counts["fe_direction_read_conflicts"] += 1
+            return
+        bundle.inflight = (bundle.gen, history)
+        due = cycle + max(1, p.direction_latency)  # Registered SRAM read: never in the same cycle.
+        self.hdp_queue.append((due, bundle, bundle.gen, history, self.direction_lookup(bundle, history)))
+        self.stats.counts["hdp_lookups"] += 1
+        self.stats.counts["hdp_replays"] += bundle.done
+
+    def hdp_respond(self, cycle: int) -> None:
+        while self.hdp_queue and self.hdp_queue[0][0] <= cycle:
+            _, bundle, gen, history, lookup = self.hdp_queue.popleft()
+            if not bundle.alive or gen != bundle.gen:
+                self.stats.counts["hdp_stale_responses"] += 1  # Never touches a reused or flushed entry.
+                continue
+            bundle.inflight = None
+            bundle.hdp, bundle.hdp_hist, bundle.hdp_cycle = lookup, history, cycle
+            self.stats.samples["hdp_latency_from_request"].add(cycle - bundle.created)
+            if bundle.iq_cycle is not None:
+                self.stats.samples["hdp_latency_from_issue_queue"].add(cycle - bundle.iq_cycle)
+            if not bundle.done or not bundle.final_pending:
+                continue  # Predecode uses it if the history still matches.
+            if history != bundle.hist_in:
+                self.stats.counts["hdp_stale_responses"] += 1
+                bundle.hdp = None
+                self.lookup_waiting.append(bundle)
+                continue
+            self.apply_hdp(bundle, cycle)
+
+    def apply_hdp(self, bundle: Bundle, cycle: int) -> None:
+        """Compare a late GShare/TAGE response with the early directions the bundle was finalized with."""
+        bundle.final_pending = False
+        bundle.lookup = bundle.hdp
+        end = self.delivered(bundle)
+        old_next, old_bits = bundle.next_pc, bundle.bits
+        preds = list(bundle.preds[:end])
+        for i, item in enumerate(bundle.slots[:end]):
+            if item.cfi == "branch" and item.pc in bundle.hdp:
+                preds[i] = Pred("branch", bundle.hdp[item.pc][0], item.target, "hdp")
+        exit = next((i for i, pred in enumerate(preds) if pred is not None and pred.taken and pred.target is not None), None)
+        last = bundle.slots[end - 1]
+        next_pc = preds[exit].target if exit is not None else last.pc + last.size
+        new_end = end if exit is None else exit + 1
+        # Masked slots after the new exit are dropped; a fall-through past them refetches them.
+        bundle.slots, bundle.preds = bundle.slots[:new_end], preds[:new_end]
+        bundle.stage_preds["final"] = bundle.preds
+        bundle.exit, bundle.next_pc = exit, next_pc
+        self.refresh(bundle)
+        length = self.predictors.history_length
+        counts = self.stats.counts
+        if (new_end, next_pc) != (end, old_next):
+            counts["hdp_redirects"] += 1
+            self.purge_iq(bundle, new_end)
+            bundle.fetched = [item for item in bundle.fetched if item.slot < new_end]
+            k = new_end - 1
+            checkpoints = bundle.final_checkpoints or []
+            if self.ras is not None and k < len(checkpoints) and checkpoints[k] is not None:
+                # Undo the RAS operations of dropped slots and younger bundles.
+                self.ras.restore(checkpoints[k], self.invalidate)
+                if bundle.final_actions[k] != "none":
+                    self.ras.apply(bundle.final_actions[k], bundle.slots[k].pc + bundle.slots[k].size)
+            self.history = append(bundle.hist_in, bundle.bits, length)
+            self.rewalk.clear()
+            self.redirect(bundle, "hdp", cycle)
+        elif bundle.bits != old_bits:
+            # Same fetch path, different history: keep the fetched instructions and regenerate younger
+            # histories in order; their GShare/TAGE predictions are replayed.
+            counts["hdp_history_only_corrections"] += 1
+            younger = []
+            for item in self.iq:
+                if item.source.seq > bundle.seq and (not younger or younger[-1] is not item.source):
+                    younger.append(item.source)
+            younger += [b for b in self.bundles if b.seq > bundle.seq]
+            for other in younger:
+                other.gen += 1
+                other.inflight = other.hdp = None
+                if other.done:
+                    other.final_pending = True
+                    self.rewalk.append(other)
+            self.history = append(bundle.hist_in, bundle.bits, length)
+        else:
+            counts["hdp_agreements"] += 1
+
+    def regenerate(self) -> bool:
+        """History generator replay of one finalized bundle per cycle after a history-only correction."""
+        while self.rewalk:
+            bundle = self.rewalk.popleft()
+            if not bundle.alive:
+                continue
+            bundle.hist_in, bundle.lookup = self.history, None
+            self.refresh(bundle)
+            self.history = append(bundle.hist_in, bundle.bits, self.predictors.history_length)
+            bundle.final_pending = self.has_branches(bundle)
+            if bundle.final_pending:
+                self.lookup_waiting.append(bundle)
+            self.stats.counts["fe_history_regenerations"] += 1
+            return True
+        return False
+
+    def purge_iq(self, bundle: Bundle, end: int) -> None:
+        """Remove the bundle's slots from ``end`` on and every younger bundle from the issue queue."""
+        kept = deque()
+        for item in self.iq:
+            if item.source.seq > bundle.seq or (item.source is bundle and item.slot >= end):
+                if item.source is not bundle:
+                    item.source.alive = False
+                self.stats.counts["hdp_flushed_iq_instructions"] += 1
+            else:
+                kept.append(item)
+        self.iq = kept
+
+    def confirm(self, item: Fetched, taken: bool) -> None:
+        """Append one committed control instruction to the confirmed history, in program order."""
+        assert item.history == self.confirmed, "confirmed history must be contiguous in program order"
+        self.confirmed = append(self.confirmed, self.corrected_bits(item, taken), self.predictors.history_length)
+
+    def commit_control(self, uid: int, item: Fetched, taken: bool) -> None:
+        heappush(self.confirm_heap, (uid, id(item), item, taken))
+
+    def release_confirmed(self, oldest_uncommitted: float) -> None:
+        """Out-of-order commit: release committed control instructions once every older one committed."""
+        while self.confirm_heap and self.confirm_heap[0][0] < oldest_uncommitted:
+            _, _, item, taken = heappop(self.confirm_heap)
+            self.confirm(item, taken)
+
+    def confirm_span(self, hist_in: int, bits: tuple) -> None:
+        """Basic-block publication: the block's incoming history must equal the confirmed history."""
+        assert hist_in == self.confirmed, "a published block must continue the confirmed history"
+        self.confirmed = append(hist_in, bits, self.predictors.history_length)
 
     def prediction_statistics(self, bundle: Bundle, i: int, item: Static, index: int) -> None:
         """Per-stage accuracy for correct-path control instructions, counted once at the final stage."""
@@ -800,6 +1097,9 @@ class Frontend:
         kind = ("cond" if item.cfi == "branch" else "return" if self.action(item) in ("pop", "pop_push")
                 else "indirect" if item.cfi == "jalr" else "direct")
         counts[f"bp_{kind}_instructions"] += 1
+        if kind == "cond" and item.pc in (bundle.lookup or {}):
+            counts["bp_dir_predictions"] += 1  # GShare/TAGE direction accuracy, independent of BTB hits.
+            counts["bp_dir_correct"] += bundle.lookup[item.pc][0] == taken
         for stage in ("l0", "l1"):
             if stage in bundle.hits:
                 counts[f"bp_{stage}_{'hits' if bundle.hits[stage][i] is not None else 'misses'}"] += 1
@@ -859,7 +1159,7 @@ class Frontend:
             bundle.final_time = cycle + self.f["pipeline"]["predecode_latency"]
             if p.l1 is not None:
                 bundle.final_time = max(bundle.final_time, bundle.created + self.f["l1_btb"]["latency"])
-            if p.direction is not None and p.direction_start == "response":
+            if p.direction is not None and p.direction_start == "response" and not self.decoupled:
                 self.start_lookup(bundle, cycle)
             return  # One bundle per cycle enters the answer spill cell.
 
@@ -893,7 +1193,7 @@ class Frontend:
             del bundle.stage_preds["fallthrough"]
         if p.l1 is not None:
             bundle.timers.append((cycle + self.f["l1_btb"]["latency"], "l1"))
-        if p.direction is not None and p.direction_start == "pc":
+        if p.direction is not None and p.direction_start == "pc" and not self.decoupled:
             self.start_lookup(bundle, cycle)
         self.bundles.append(bundle)
         self.fifo.append(bundle)
@@ -982,6 +1282,9 @@ class Frontend:
             stats.occupy("ras_valid_entries", self.ras.physically_valid(),
                          None if self.ras.unbounded else self.ras.depth, cycles)
         p = self.predictors
+        if self.decoupled:
+            stats.occupy("hdp_inflight", len(self.hdp_queue), None, cycles)
+            stats.occupy("history_regeneration", len(self.rewalk), None, cycles)
         if p.tage is not None:
             stats.occupy("tage_bypass", len(p.tage.bypass), p.tage.bypass.capacity, cycles)
         elif p.gshare is not None and not p.len5:

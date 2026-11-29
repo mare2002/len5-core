@@ -4,6 +4,7 @@ from pathlib import Path
 import unittest
 
 from system_level.analysis import experiment, write_tables
+from system_level.benchmarks import instructions_before
 from system_level.config import (ARCHITECTURES, DEFAULT_ARCHITECTURES, IDEAL_ARCHITECTURES,
                                  configure, distribution, fixed, load_config)
 from system_level.instruction import Instruction
@@ -62,6 +63,50 @@ class WorkloadsTests(unittest.TestCase):
                             "core   0: 0x1004 (0x00000073) ecall\n")
             with self.assertRaisesRegex(ValueError, "unsupported Spike instruction at PC 0x1004"):
                 read_spike(path)
+
+    def test_benchmark_region_stops_at_the_return_of_the_starting_call(self):
+        def jal(rd, offset):
+            return (((offset >> 20) & 1) << 31 | ((offset >> 1) & 0x3ff) << 21 | ((offset >> 11) & 1) << 20
+                    | ((offset >> 12) & 0xff) << 12 | rd << 7 | 0x6f)
+        nop, ret = 0x00000013, 0x00008067
+        # main calls benchmark(), which calls a helper, then tail-calls another function that returns to main.
+        records = [(0x1000, nop), (0x1004, jal(1, 0xffc)),
+                   (0x2000, nop), (0x2004, jal(1, 0xffc)), (0x3000, nop), (0x3004, ret),
+                   (0x2008, jal(0, 0x1ff8)), (0x4000, nop), (0x4004, ret),
+                   (0x1008, nop), (0x100c, 0x73)]  # back in main; ecall must never be decoded
+        with temporary_build() as tmp:
+            path = Path(tmp) / "trace.log"
+            path.write_text("".join(f"core   0: {pc:#x} ({word:#010x})\n" for pc, word in records))
+            region = read_spike(path, start_pc=0x1000, stop_after_call=0x2000)
+            self.assertEqual([i.pc for i in region],
+                             [0x1000, 0x1004, 0x2000, 0x2004, 0x3000, 0x3004, 0x2008, 0x4000, 0x4004])
+            self.assertEqual(region[-1].next_pc, 0x1008)
+            self.assertEqual(instructions_before(path, 0x1000, 0, 0x2000), 2)
+            # main's prefix is simulated as warm-up; only the 7 instructions of the call are measured.
+            config = configure({"workload": {"type": "spike", "trace": str(path), "instructions": None,
+                                             "trace_start_pc": 0x1000, "trace_stop_after_call": 0x2000},
+                                "simulation": {"warmup_instructions": 2}})
+            for row in experiment(config, [42])["runs"]:
+                self.assertEqual(row["committed"], 7)
+                self.assertEqual(row["warmup"]["instructions"], 2)
+        with self.assertRaisesRegex(ValueError, "workload.region"):
+            configure({"workload": {"region": "kernel"}})
+
+    def test_fp_csr_is_decoded_and_serializes_dispatch_on_every_backend(self):
+        csr = decode(0x1004, 0x001022f3, "frflags t0")  # csrrs t0, fflags, zero
+        self.assertEqual((csr.kind, csr.sources, csr.destination, csr.serializing), ("alu", (), ("x", 5), True))
+        self.assertFalse(decode(0x1000, 0x00000013, "nop").serializing)
+        words = [0x00100093, 0x00200113, 0x001022f3, 0x00308193, 0x00410213, 0x00129073, 0x00518293]
+        with temporary_build() as tmp:
+            path = Path(tmp) / "trace.log"
+            path.write_text("".join(f"core   0: {0x1000 + 4 * i:#x} ({w:#010x})\n" for i, w in enumerate(words)))
+            for architecture in (*ARCHITECTURES, "basic_block_ooo_commit@tage_len5", "normal_ooo@tage"):
+                with self.subTest(architecture=architecture):
+                    config = configure({"architectures": {"enabled": [architecture]},
+                                        "workload": {"type": "spike", "trace": str(path), "instructions": None}})
+                    (row,) = experiment(config, [42])["runs"]
+                    self.assertEqual(row["committed"], len(words))
+                    self.assertGreater(row["counts"]["dispatch_stall:csr_serialize"], 0)
 
     def test_random_and_timing_are_paired_across_hardware_parameters(self):
         c = configure({"workload": {"instructions": 150}})

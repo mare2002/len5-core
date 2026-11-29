@@ -66,7 +66,12 @@ PRESETS = {
     "physical-registers": {"basic_block.registers.integer_physical+basic_block.registers.fp_physical":
                            [40, 48, 64, 96, 128]},
     "rob-size": {"simulation.rob_size": [8, 16, 32, 64, 96]},
-    "frontend-predictor": {"frontend.predictor": ["l0_only", "l1_bim", "gshare", "tage", "len5", "ideal"]},
+    "frontend-predictor": {"frontend.predictor": ["l0_only", "l1_bim", "gshare", "tage", "len5", "ideal",
+                                                  "gshare_len5", "tage_len5"]},
+    "frontend-history": {"frontend.predictor": ["gshare", "gshare_len5", "tage", "tage_len5"],
+                         "frontend.history.update": ["per_branch", "per_bundle"]},
+    "icache-latency": {"frontend.predictor": ["tage", "tage_len5"], "frontend.icache.l1.latency": [1, 2, 4, 8]},
+    "fetch-width": {"frontend.predictor": ["tage", "tage_len5"], "frontend.fetch_width": [2, 4, 8]},
     "fetch-fifo": {"frontend.memory_fifo.depth": [1, 2, 4, 8, 16, "unlimited"]},
     "issue-queue": {"frontend.issue_queue.capacity": [8, 16, 32, 64, "unlimited"]},
     "btq-capacity": {"frontend.btq.capacity": [0, 4, 8, 16, 32, "unlimited"]},

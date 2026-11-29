@@ -79,6 +79,9 @@ def decode(pc: int, word: int, mnemonic: str) -> Instruction:
             sources, destination = (x(a),), f(rd)
         else:
             raise unsupported(pc, word, mnemonic)
+    elif op == 0x73 and funct not in (0, 4) and word >> 20 in (1, 2, 3):
+        # FP environment CSRs (fflags, frm, fcsr), used by soft-float routines; timed as serializing.
+        sources, destination = ((x(a),) if funct < 4 else ()), x(rd)
     else:
         raise unsupported(pc, word, mnemonic)
     return Instruction(kind, sources, destination, pc, size=size, encoding=word, mnemonic=mnemonic)
@@ -157,9 +160,16 @@ def records(path: str | Path, hart: int) -> Iterator[tuple[int, int, str, int | 
 
 
 def read_spike(path: str | Path, hart: int = 0, skip: int = 0, limit: int | None = None,
-               *, start_pc: int | None = None, stop_at_self_jump: bool = False) -> list[Instruction]:
-    """Pair disassembly/commit lines and retain the selected dynamic instruction region."""
+               *, start_pc: int | None = None, stop_at_self_jump: bool = False,
+               stop_after_call: int | None = None) -> list[Instruction]:
+    """Pair disassembly/commit lines and retain the selected dynamic instruction region.
+
+    ``stop_after_call`` is a function entry PC: the region ends after the return that leaves the first
+    call of that function (RAS hint table: a pop or pop-push with no unmatched call inside it).
+    """
+    from .image import static  # image imports this module
     started = start_pc is None
+    depth, returned = None, False
     saw_commits = False
     uncommitted: Instruction | None = None
     program = []
@@ -177,9 +187,15 @@ def read_spike(path: str | Path, hart: int = 0, skip: int = 0, limit: int | None
             length = 2 if previous.encoding & 3 != 3 else 4
             taken = pc != previous.pc + length if previous.kind == "branch" else previous.taken
             program[-1] = replace(previous, next_pc=pc, taken=taken)
-        if (stop_at_self_jump and word == 0x0000006f) or len(program) == limit:
+        if (stop_at_self_jump and word == 0x0000006f) or len(program) == limit or returned:
             break
         insn = decode(pc, word, mnemonic)
+        if depth is None and pc == stop_after_call:
+            depth = 0
+        if depth is not None:
+            action = static(insn).action
+            returned = depth == 0 and action in ("pop", "pop_push")
+            depth += {"push": 1, "pop": -1}.get(action, 0)
         previous = replace(insn, address=address, taken=True if insn.kind == "jump" else None)
         if not confirmed and uncommitted is None:
             uncommitted = previous

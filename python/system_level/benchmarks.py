@@ -30,9 +30,10 @@ def list_benchmarks(root: Path, suite: str) -> list[str]:
                   and entry.name not in SUITE_EXCLUSIONS.get(suite, ()))
 
 
-def select_benchmarks(root: Path, suite: str, selection: str) -> list[str]:
+def select_benchmarks(root: Path, suite: str, selection: str, exclude=()) -> list[str]:
+    """Named benchmarks, or the whole suite without ``exclude`` (an explicit name always runs)."""
     available = list_benchmarks(root, suite)
-    names = list(dict.fromkeys(selection.split())) or available
+    names = list(dict.fromkeys(selection.split())) or [name for name in available if name not in exclude]
     if not names:
         raise ValueError(f"no benchmarks available in suite {suite!r}")
     invalid = set(names).difference(available)
@@ -42,13 +43,14 @@ def select_benchmarks(root: Path, suite: str, selection: str) -> list[str]:
 
 
 def select_benchmark_pairs(root: Path, suite: str, selection: str, pairs: list[list[str]],
-                           override: str | None = None, *, pair_mode: str = "same") -> list[tuple[str, str]]:
+                           override: str | None = None, *, pair_mode: str = "same",
+                           exclude=()) -> list[tuple[str, str]]:
     if override is not None:
         pairs = [token.split(":") for token in override.split()]
         if not pairs or any(len(pair) != 2 or not all(pair) for pair in pairs):
             raise ValueError("BENCHMARK_PAIRS must contain space-separated A:B pairs")
     if not pairs:
-        names = select_benchmarks(root, suite, selection)
+        names = select_benchmarks(root, suite, selection, exclude)
         if pair_mode == "all":
             return list(combinations_with_replacement(names, 2))
         if pair_mode == "ordered":
@@ -56,6 +58,19 @@ def select_benchmark_pairs(root: Path, suite: str, selection: str, pairs: list[l
         return [(name, name) for name in names]
     select_benchmarks(root, suite, " ".join(name for pair in pairs for name in pair))
     return list(dict.fromkeys(tuple(pair) for pair in pairs))
+
+
+def instructions_before(trace: Path, start_pc: int, skip: int, target: int) -> int:
+    """Dynamic instructions from the region start (as read_spike selects it) to the first reach of target."""
+    started, count = False, 0
+    for index, (pc, *_) in enumerate(records(trace, 0)):
+        if index < skip or (not started and pc != start_pc):
+            continue
+        started = True
+        if pc == target:
+            return count
+        count += 1
+    raise ValueError(f"{trace}: PC {target:#x} is never reached after {start_pc:#x}")
 
 
 def csr_free_window(trace: Path, start_pc: int, skip: int, limit: int) -> dict | None:
@@ -130,20 +145,31 @@ class SpikeTools:
         workload = deepcopy(config)
         settings = workload["workload"]
         pc = settings["trace_start_pc"]
-        automatic_window = pc is None and benchmark is not None and settings["trace_hart"] == 0
+        region = settings["region"]
+        if region == "benchmark" and (workload["smt"]["mode"] != "disabled"
+                                      or workload["simulation"]["warmup_instructions"]):
+            raise ValueError("workload.region: benchmark sets the warm-up itself; it needs smt.mode: disabled "
+                             "and simulation.warmup_instructions: 0")
+        automatic_window = pc is None and benchmark is not None and settings["trace_hart"] == 0 and region == "main"
+        symbols = {}
+        if pc is None or region == "benchmark":
+            listing = directory / "symbols.txt"
+            self.run([self.riscv_prefix + "-nm", "--defined-only", str(elf)], listing)
+            for fields in map(str.split, listing.read_text().splitlines()):
+                if len(fields) == 3:
+                    symbols.setdefault(fields[2], int(fields[0], 16))
         if pc is None:
-            symbols = directory / "symbols.txt"
-            self.run([self.riscv_prefix + "-nm", "--defined-only", str(elf)], symbols)
-            for line in symbols.read_text().splitlines():
-                fields = line.split()
-                if len(fields) == 3 and fields[-1] == "main":
-                    pc = int(fields[0], 16)
-                    break
+            pc = symbols.get("main")
             if pc is None:
                 raise ValueError(f"no main symbol in {elf}; set workload.trace_start_pc")
+        entry = symbols.get("benchmark") if region == "benchmark" else None
+        if region == "benchmark" and entry is None:
+            raise ValueError(f"no benchmark symbol in {elf}; workload.region: benchmark supports Embench only")
 
         trace = directory / "spike-trace.log"
         options = [self.spike, SPIKE_MEMORY]
+        if region == "benchmark":
+            settings["instructions"] = None  # everything up to the timed call's return
         count = settings["instructions"]
         if count is not None:
             # Check firmware completion at full speed, then log only the requested sampling window.
@@ -158,6 +184,11 @@ class SpikeTools:
         self.run([*options, "--log-commits", f"--log={trace}", "-l", str(elf)], directory / "spike.log")
         settings.update(type="spike", trace=str(trace), trace_start_pc=pc, trace_stop_at_self_jump=True,
                         elf=str(elf))
+        if entry is not None:
+            # Simulate from main so set-up and the warm_caches pass train the predictors and caches, but
+            # measure only the timed benchmark() call, as main does with mcycle/minstret.
+            settings["trace_stop_after_call"] = entry
+            workload["simulation"]["warmup_instructions"] = instructions_before(trace, pc, settings["trace_skip"], entry)
         window = csr_free_window(trace, pc, settings["trace_skip"], count) if automatic_window and count else None
         if window:
             for key in ("instructions", "trace_skip", "trace_start_pc"):

@@ -8,7 +8,7 @@ from unittest.mock import Mock
 
 from system_level.__main__ import ROOT, get_seeds
 from system_level.analysis import BLOCKS, LEN5, NORMAL, experiment
-from system_level.benchmarks import csr_free_window, list_benchmarks, select_benchmarks
+from system_level.benchmarks import csr_free_window, list_benchmarks, select_benchmark_pairs, select_benchmarks
 from system_level.config import configure
 from system_level.plots import COLOR, group_bars, plot_category
 from system_level.results import (benchmark_summary, clean, inside, reports, reserve, save_benchmarks,
@@ -81,17 +81,22 @@ class IntegrationTests(unittest.TestCase):
                          ["matmult-int", "crc32"])
         with self.assertRaisesRegex(ValueError, "unavailable"):
             select_benchmarks(ROOT, "embench", "nonexistent")
+        suite = select_benchmarks(ROOT, "embench", "", ["crc32", "nbody"])
+        self.assertTrue("matmult-int" in suite and not {"crc32", "nbody"} & set(suite))
+        self.assertEqual(select_benchmarks(ROOT, "embench", "crc32", ["crc32"]), ["crc32"])
+        pairs = select_benchmark_pairs(ROOT, "embench", "", [], exclude=["crc32"])
+        self.assertTrue(pairs and ("crc32", "crc32") not in pairs and ("nbody", "nbody") in pairs)
 
     def test_csr_window_selects_contiguous_records_without_hiding_parser_error(self):
         with temporary_build() as temporary:
             trace = Path(temporary) / "spike.log"
             trace.write_text("".join(f"core 0: 3 0x{pc:x} (0x{word:08x})\n"
-                                     for pc, word in ((0x100, 0x73), (0x200, 0x13), (0x204, 0x202773),
+                                     for pc, word in ((0x100, 0x73), (0x200, 0x13), (0x204, 0xf1402573),
                                                       (0x208, 0x13), (0x20c, 0x13), (0x210, 0x6f))))
             with self.assertRaisesRegex(ValueError, "unsupported"):
                 read_spike(trace, start_pc=0x200, stop_at_self_jump=True)
             region = csr_free_window(trace, 0x200, 0, 8)
-            self.assertEqual(region["excluded_csrs"], [{"index": 2, "pc": 0x204, "encoding": 0x202773}])
+            self.assertEqual(region["excluded_csrs"], [{"index": 2, "pc": 0x204, "encoding": 0xf1402573}])
             self.assertEqual((region["instructions"], region["trace_skip"], region["trace_start_pc"]), (2, 3, 0x208))
             loaded = read_spike(trace, skip=region["trace_skip"], limit=region["instructions"],
                                 start_pc=region["trace_start_pc"], stop_at_self_jump=True)

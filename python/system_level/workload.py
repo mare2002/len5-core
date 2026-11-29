@@ -76,7 +76,8 @@ def make_workload(config: dict, seed: int) -> list[Instruction]:
 def load_program(w: dict, seed: int) -> list[Instruction]:
     return (synthetic(w, seed) if w["type"] == "random" else
             read_spike(w["trace"], w["trace_hart"], w["trace_skip"], w["instructions"],
-                       start_pc=w["trace_start_pc"], stop_at_self_jump=w["trace_stop_at_self_jump"]))
+                       start_pc=w["trace_start_pc"], stop_at_self_jump=w["trace_stop_at_self_jump"],
+                       stop_after_call=w["trace_stop_after_call"]))
 
 
 def validate_program(program: list[Instruction], execution: dict) -> None:

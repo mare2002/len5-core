@@ -233,6 +233,8 @@ workload:
   trace_hart: 0
   trace_skip: 0
   trace_start_pc: null
+  exclude_benchmarks: []     # benchmark runs: skipped when the whole suite runs (BENCHMARKS= names still run)
+  region: main               # Spike benchmark runs: main | benchmark (warm up on main, measure Embench's benchmark())
   trace_stop_at_self_jump: false
   # ELF supplying wrong-path instruction encodings (benchmark runs set it automatically).
   elf: null

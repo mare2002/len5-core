@@ -74,6 +74,22 @@ FRONTEND_LABELS = {
     "btq_drop_rate": "Dropped branch-training updates (fraction)",
     "tage_bypass_hit_rate": "TAGE bypass hits per training update",
     "predictor_storage_bits": "Modeled predictor storage (bits)",
+    "direction_accuracy": "GShare/TAGE direction accuracy (fraction)",
+    "l1_redirect_pki": "L1 redirects per 1,000 commits",
+    "predecode_redirect_pki": "Predecode corrections per 1,000 commits",
+    "hdp_redirect_pki": "GShare/TAGE redirects per 1,000 commits",
+    "history_only_correction_pki": "History-only corrections per 1,000 commits",
+    "hdp_replay_pki": "GShare/TAGE replays per 1,000 commits",
+    "correction_cycles_pki": "Frontend correction cycles per 1,000 commits",
+    "prediction_pending_stall": "Cycles with dispatch waiting for GShare/TAGE (fraction)",
+    "history_regeneration_stall": "Cycles with predecode waiting for history regeneration (fraction)",
+    "history_bits_per_bundle": "History bits appended per fetch bundle",
+    "wrong_path_icache_fraction": "Wrong-path instruction memory requests (fraction)",
+    "hdp_latency_from_request": "GShare/TAGE response after the memory request (cycles)",
+    "hdp_latency_from_issue_queue": "GShare/TAGE response after issue-queue insertion (cycles)",
+    "block_history_recovery_pki": "Block history recoveries per 1,000 commits",
+    "tage_provider_base": "TAGE provider: base predictor (fraction)",
+    **{f"tage_provider_t{i}": f"TAGE provider: table {i} (fraction)" for i in range(16)},
 }
 LABELS.update(FRONTEND_LABELS)
 

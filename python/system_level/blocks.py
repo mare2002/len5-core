@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
 from .config import UNLIMITED, head, limit, upto
+from .history import NONE, append, combine
 from .instruction import Instruction, Register
 from .memory import Memory, overlaps
 from .metrics import Metrics
@@ -76,6 +77,9 @@ class Span:
     stores: list[Entry] = field(default_factory=list)
     discarded_destinations: list[Physical] = field(default_factory=list)
     controls: list[Entry] = field(default_factory=list)   # Training-queue ownership by stable uid
+    # Decoupled LEN5 frontend: incoming speculative history and this block's attributed contribution.
+    hist_in: int | None = None
+    hbits: tuple = NONE
 
     @property
     def complete(self) -> bool:
@@ -142,6 +146,7 @@ class Blocks:
         self.reserved = 0
         self.age = 0
         self.btq = None
+        self.frontend = None   # Decoupled frontend whose confirmed history the blocks maintain
 
     @property
     def open_span(self) -> Span | None:
@@ -189,6 +194,10 @@ class Blocks:
             self.reserved += 1
             self.age += 1
             self.stats.counts["blocks_created"] += 1
+        if self.frontend is not None and entry.fetch is not None:
+            if not span.count:
+                span.hist_in = entry.fetch.history
+            span.hbits = combine(span.hbits, entry.fetch.hbits, self.frontend.predictors.history_length)
         span.count += 1
         self.owners[entry.uid] = span
         dest = entry.instruction.destination
@@ -265,6 +274,18 @@ class Blocks:
         assert span.branch is entry
         span.branch = None
 
+    def recovery_history(self, branch: Entry, taken: bool) -> int:
+        """Recovery history from the mispredicted branch's block, sent to the frontend with the redirect.
+
+        The branch ends its block and carries the block's only contribution, so the block checkpoint
+        plus the branch's corrected contribution is the history after it. Older blocks are untouched.
+        """
+        span = self.owners[branch.uid]
+        assert span.branch is branch and span.hbits == branch.fetch.hbits
+        span.hbits = (1, int(taken)) if branch.fetch.static.cfi == "branch" else NONE
+        self.stats.counts["block_history_recoveries"] += 1
+        return append(span.hist_in, span.hbits, self.frontend.predictors.history_length)
+
     def compact(self, group: Group) -> None:
         older = group.spans[0]
         kept = [older]
@@ -274,6 +295,12 @@ class Blocks:
                 older = younger
                 continue
             assert younger.complete
+            if self.frontend is not None and older.hist_in is not None:
+                # Combine contributions in program order from the older block's checkpoint; copying the
+                # younger block's outgoing history would be valid only for a consistent incoming history.
+                length = self.frontend.predictors.history_length
+                assert younger.hist_in is None or younger.hist_in == append(older.hist_in, older.hbits, length)
+                older.hbits = combine(older.hbits, younger.hbits, length)
             for reg, physical in younger.mapping.items():
                 if reg in older.mapping:
                     self.prf.release(older.mapping[reg])
@@ -295,6 +322,8 @@ class Blocks:
                 for store in span.stores:
                     self.memory.authorize(store, cycle)
                 self.prf.publish(span.mapping)
+                if self.frontend is not None and span.hist_in is not None:
+                    self.frontend.confirm_span(span.hist_in, span.hbits)
                 committed += span.count
                 if self.btq is not None:
                     # Publication is the irrevocable commitment that makes training safe.

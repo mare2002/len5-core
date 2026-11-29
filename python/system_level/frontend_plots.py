@@ -10,7 +10,12 @@ from pathlib import Path
 from statistics import fmean
 
 STAGES = ("l0", "l1", "final")
-REDIRECTS = ("l0", "l1", "final", "ras_repair", "backend")
+REDIRECTS = ("l0", "l1", "final", "hdp", "ras_repair", "backend")
+# Decoupled LEN5 models and their baselines with identical tables; "_bundle" variants use bundle history.
+PAIRS = (("gshare_len5", "gshare"), ("tage_len5", "tage"))
+CORRECTIONS = {"L1 redirects": "l1_redirect_pki", "predecode corrections": "predecode_redirect_pki",
+               "GShare/TAGE redirects": "hdp_redirect_pki", "history-only corrections": "history_only_correction_pki",
+               "GShare/TAGE replays": "hdp_replay_pki"}
 RAS_EVENTS = ("ras_wraparounds", "ras_overflows", "ras_underflows", "ras_overflow_losses",
               "ras_overwritten_addresses", "ras_entries_invalidated", "ras_saved_top_restored", "ras_recoveries")
 BTQ_EVENTS = ("btq_allocated", "btq_dropped", "btq_trained", "btq_flushed", "btq_confirmed_flushed")
@@ -114,7 +119,21 @@ def plot_frontend_workload(report: dict, output: Path, labels: dict) -> None:
          {"fetched": get("count:fe_wrong_path_fetched"), "dispatched": get("count:wrong_path_dispatched"),
           "icache requests": get("count:icache_wrong_path_requests")}, "Instructions or requests")
     bars(output / "branch_prediction" / "accuracy_by_stage.png", "Correct-path prediction accuracy by stage", names,
-         {stage: get(f"frontend:{stage}_accuracy") for stage in STAGES}, "Accuracy")
+         {**{stage: get(f"frontend:{stage}_accuracy") for stage in STAGES},
+          "GShare/TAGE direction": get("frontend:direction_accuracy")}, "Accuracy")
+    bars(output / "branch_prediction" / "corrections.png", "Frontend corrections per 1,000 instructions", names,
+         {name: get("frontend:" + metric) for name, metric in CORRECTIONS.items()}, "Events per 1,000 instructions")
+    bars(output / "branch_prediction" / "history.png", "Global history", names,
+         {"bits appended per bundle": get("frontend:history_bits_per_bundle"),
+          "block history recoveries per 1,000 instructions": get("frontend:block_history_recovery_pki")}, "Value")
+    bars(output / "frontend" / "prediction_stalls.png", "Cycles lost to prediction corrections and backpressure", names,
+         {"dispatch waiting for GShare/TAGE": get("frontend:prediction_pending_stall"),
+          "predecode waiting for history regeneration": get("frontend:history_regeneration_stall")},
+         "Fraction of cycles")
+    bars(output / "frontend" / "prediction_latency.png", "GShare/TAGE response time (mean cycles)", names,
+         {"after the instruction memory request": get("frontend:hdp_latency_from_request"),
+          "after issue-queue insertion (negative: earlier)": get("frontend:hdp_latency_from_issue_queue"),
+          "correction cycles per 1,000 instructions": get("frontend:correction_cycles_pki")}, "Cycles")
     bars(output / "branch_prediction" / "mpki.png", "Backend misprediction MPKI", names,
          {kind: get(f"frontend:{kind}_mpki") for kind in ("conditional", "target", "return")}, "MPKI", stacked=True)
     bars(output / "branch_prediction" / "redirects.png", "Frontend redirects by source", names,
@@ -267,6 +286,12 @@ def plot_frontend_suite(report: dict, output: Path, labels: dict) -> None:
             ("branch_prediction", "frontend:mpki", "Backend misprediction MPKI", "{:.1f}"),
             ("branch_prediction", "frontend:conditional_mpki", "Conditional-branch MPKI", "{:.1f}"),
             ("branch_prediction", "frontend:final_accuracy", "Final prediction accuracy", "{:.3f}"),
+            ("branch_prediction", "frontend:direction_accuracy", "GShare/TAGE direction accuracy", "{:.3f}"),
+            ("branch_prediction", "frontend:hdp_redirect_pki", "GShare/TAGE redirects per 1,000 instructions", "{:.1f}"),
+            ("branch_prediction", "frontend:history_only_correction_pki",
+             "History-only corrections per 1,000 instructions", "{:.2f}"),
+            ("frontend", "frontend:prediction_pending_stall", "Dispatch waiting for GShare/TAGE (fraction of cycles)",
+             "{:.2f}"),
             ("ras", "frontend:return_accuracy", "Return target accuracy", "{:.3f}"),
             ("ras", "frontend:ras_coverage", "RAS prediction coverage", "{:.2f}"),
             ("ras", "frontend:return_mpki", "Return-target MPKI", "{:.2f}"),
@@ -279,6 +304,7 @@ def plot_frontend_suite(report: dict, output: Path, labels: dict) -> None:
         heatmap(output / "branch_prediction" / f"{stage}_accuracy_heatmap.png",
                 f"{stage.upper()} stage accuracy", benchmarks, columns, grid(f"frontend:{stage}_accuracy"), "{:.3f}")
     occupancy_figures(rows, output, labels)
+    compare_variants(archs, labels, benchmarks, value, output)
     ideal = [c for a, c in zip(archs, columns) if any(word in a for word in IDEAL_WORDS)]
     if ideal:
         reference = {}
@@ -290,3 +316,27 @@ def plot_frontend_suite(report: dict, output: Path, labels: dict) -> None:
         heatmap(output / "ideal_comparison" / "ipc_ratio_heatmap.png",
                 "IPC relative to the first variant of the same backend", benchmarks, columns, reference, "{:.2f}",
                 cmap="RdBu")
+
+
+def compare_variants(archs: list[str], labels: dict, benchmarks: list[str], value: dict, output: Path) -> None:
+    """IPC ratios for LEN5 versus baseline models and bundle versus full history, per backend."""
+    present = set(archs)
+    for name, title, pairs in (
+            ("len5_vs_baseline", "IPC of the decoupled LEN5 model relative to its baseline",
+             [(a, a.replace("@" + new, "@" + old, 1)) for a in archs for new, old in PAIRS
+              if a.partition("@")[2] in (new, new + "_bundle")]),
+            ("bundle_vs_full", "IPC with bundle history relative to full history",
+             [(a, a.removesuffix("_bundle")) for a in archs if a.endswith("_bundle")])):
+        ratios, columns = {}, []
+        for numerator, baseline in pairs:
+            if baseline not in present:
+                continue
+            column = f"{labels.get(numerator, numerator)} / {labels.get(baseline, baseline)}"
+            columns.append(column)
+            for b in benchmarks:
+                top = value.get((b, labels.get(numerator, numerator), "ipc"))
+                bottom = value.get((b, labels.get(baseline, baseline), "ipc"))
+                if top is not None and bottom:
+                    ratios[b, column] = top / bottom
+        heatmap(output / "branch_prediction" / f"{name}_ipc_heatmap.png", title, benchmarks, columns, ratios,
+                "{:.3f}", cmap="RdBu")

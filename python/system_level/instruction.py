@@ -29,6 +29,12 @@ class Instruction:
         return self.kind in ("branch", "jump")
 
     @property
+    def serializing(self) -> bool:
+        """Zicsr instruction: LEN5 issues it, then stalls issue until it commits."""
+        word = self.encoding
+        return word is not None and word & 127 == 0x73 and (word >> 12) & 7 != 0
+
+    @property
     def raw_rd(self) -> int:
         if self.encoding is not None and self.encoding & 3 == 3:
             return (self.encoding >> 7) & 31

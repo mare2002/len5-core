@@ -74,6 +74,7 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
         return workload, window
 
     if args.command == "benchmarks":
+        excluded = config["workload"]["exclude_benchmarks"]
         if enabled:
             configured = smt["benchmark_pairs"]
             if (not configured and named and not args.benchmarks
@@ -82,9 +83,10 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
                     raise ValueError("set both named SMT workloads or select BENCHMARK_PAIRS")
                 configured = [[named["thread_0"], named["thread_1"]]]
             selections = select_benchmark_pairs(ROOT, args.suite, args.benchmarks, configured,
-                                                args.benchmark_pairs, pair_mode=args.pair_mode or "same")
+                                                args.benchmark_pairs, pair_mode=args.pair_mode or "same",
+                                                exclude=excluded)
         else:
-            selections = [(name,) for name in select_benchmarks(ROOT, args.suite, args.benchmarks)]
+            selections = [(name,) for name in select_benchmarks(ROOT, args.suite, args.benchmarks, excluded)]
         destination = reserve(root, "benchmarks", args.name or args.suite, args.output)
         traces = reserve(root, "trace_artifacts", f"benchmarks-{destination.name}")
         names = dict.fromkeys(name for selection in selections for name in selection)

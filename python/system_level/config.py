@@ -86,7 +86,10 @@ def unit(count: int, latency: int, interval: int, rs: int, width: int) -> dict:
             "rs_size": rs, "rs_issue_width": width}
 
 
-PREDICTORS = ("l0_only", "l1_bim", "gshare", "tage", "len5", "ideal")
+# gshare_len5 / tage_len5: the same tables as gshare / tage, with history generated from predecoded
+# bundles and non-blocking GShare/TAGE lookups that correct the early prediction (frontend.py).
+PREDICTORS = ("l0_only", "l1_bim", "gshare", "tage", "len5", "ideal", "gshare_len5", "tage_len5")
+HISTORY_MODES = {"full": "per_branch", "bundle": "per_bundle"}  # Accepted aliases of history.update
 # BOOM-like TAGE geometry: per-table entries, partial tag width and global history length.
 TAGE_TABLES = [{"entries": e, "tag_bits": t, "history_length": h}
                for e, t, h in ((256, 7, 2), (256, 7, 4), (512, 8, 8), (512, 8, 16), (256, 9, 32), (256, 9, 64))]
@@ -170,6 +173,7 @@ DEFAULTS = {
                "load_buffer_capacity": 16, "store_buffer_capacity": 12, "store_drain_width": 1},
     "workload": {"type": "random", "instructions": 3000, "trace": None, "trace_hart": 0,
                  "trace_skip": 0, "trace_start_pc": None, "trace_stop_at_self_jump": False, "elf": None,
+                 "trace_stop_after_call": None, "region": "main", "exclude_benchmarks": [],
                  "mix": dict(zip(KINDS, [52, 8, 4, 10, 3, 12, 8, 3])),
                  "dependencies": {"probability": .65, "max_count": 3,
                                   "distance": {"type": "uniform", "min": 1, "max": 24},
@@ -377,6 +381,13 @@ def configure(changes: dict | None = None) -> dict:
     if w["trace_start_pc"] is not None:
         integer(w["trace_start_pc"], "workload.trace_start_pc", 0)
     boolean(w["trace_stop_at_self_jump"], "workload.trace_stop_at_self_jump")
+    choice(w["region"], ("main", "benchmark"), "workload.region")
+    if not isinstance(w["exclude_benchmarks"], list):
+        raise ValueError("workload.exclude_benchmarks must be a list of benchmark names")
+    for name in w["exclude_benchmarks"]:
+        workload_name(name, "workload.exclude_benchmarks")
+    if w["trace_stop_after_call"] is not None:
+        integer(w["trace_stop_after_call"], "workload.trace_stop_after_call", 0)
     if w["elf"] is not None and (not isinstance(w["elf"], str) or not w["elf"].strip()):
         raise ValueError("workload.elf must be an ELF path or null")
     integer(w["memory_addresses"], "workload.memory_addresses")
@@ -450,6 +461,9 @@ BUILTIN_VARIANTS = {
     "no_ras": {"frontend": {"ras": {"enabled": False}}},
     "ideal_icache": {"frontend": {"icache": {"perfect": True}}},
     "unlimited_btq": {"frontend": {"btq": {"capacity": UNLIMITED, "training_width": UNLIMITED}}},
+    # One bit per fetch bundle; the plain predictor names use one bit per conditional branch.
+    **{name + "_bundle": {"frontend": {"predictor": name, "history": {"update": "per_bundle"}}}
+       for name in ("gshare", "tage", "gshare_len5", "tage_len5")},
 }
 
 
@@ -513,6 +527,7 @@ def validate_frontend(f: dict, path: str) -> None:
         unlimited_or(ic[key], f"{path}.icache.{key}")
     unlimited_or(f["issue_queue"]["capacity"], path + ".issue_queue.capacity")
     unlimited_or(f["issue_queue"]["enqueue_width"], path + ".issue_queue.enqueue_width")
+    f["history"]["update"] = HISTORY_MODES.get(f["history"]["update"], f["history"]["update"])
     choice(f["history"]["update"], ("per_branch", "per_bundle"), path + ".history.update")
     choice(f["history"]["stale_policy"], ("relookup", "use_stale"), path + ".history.stale_policy")
     replacement = ("lru", "plru", "random", "fifo")

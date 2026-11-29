@@ -102,6 +102,8 @@ class Simulator:
                                      elf if elf is not None else config["workload"]["elf"])
             if self.blocks:
                 self.blocks.btq = self.frontend.btq
+                if self.frontend.decoupled:
+                    self.blocks.frontend = self.frontend  # Blocks own confirmed-history management.
         for instruction in program:
             if UNIT_FOR[instruction.kind] not in self.enabled:
                 raise ValueError(f"instruction {instruction.kind} has no enabled execution unit")
@@ -160,9 +162,11 @@ class Simulator:
             elif self.pending_recovery is not None or backend_flushing:
                 stall = "recovery_backend_pending"
             elif frontend is not None and item is None:
-                stall = "frontend_empty"
+                stall = "frontend_prediction_pending" if frontend.prediction_pending() else "frontend_empty"
             elif instruction is None:
                 stall = "wrong_path_hold"
+            elif self.rob.serializing:
+                stall = "csr_serialize"
             elif self.rob.full:
                 stall = "rob_full"
                 if self.rob.reuse_delayed:
@@ -214,6 +218,7 @@ class Simulator:
             if instruction.control:
                 entry.checkpoint = self.latest.copy()
             self.rob.add(entry)
+            entry.fetch = item  # The block records the instruction's history checkpoint at insertion.
             if self.blocks:
                 self.blocks.insert(entry, self.cycle)
             self.memory.allocate(entry)
@@ -486,7 +491,10 @@ class Simulator:
             self.redirect_started = self.cycle
             self.stats.samples["frontend_recovery_latency"].add(latency)
             if self.frontend is not None:
-                self.frontend.schedule_recovery(branch, self.cycle)
+                history = None
+                if self.blocks and self.frontend.decoupled:
+                    history = self.blocks.recovery_history(branch, self.actual_taken(branch))
+                self.frontend.schedule_recovery(branch, self.cycle, history)
         if self.blocks:
             self.log("mispredict", branch, frontend_ready=self.redirect_until)
         else:
@@ -570,7 +578,9 @@ class Simulator:
 
     def retire(self) -> int:
         if self.blocks:
-            ready = (entry for entry in self.rob.entries.values() if entry.done and not entry.faulted)
+            head = self.rob.head
+            ready = (entry for entry in self.rob.entries.values() if entry.done and not entry.faulted
+                     and (entry is head or not entry.instruction.serializing))
             retire = list(ready if self.ideal_blocks or self.commit_width == inf else islice(ready, self.commit_width))
             for entry in retire:
                 self.local_retire(entry)
@@ -581,12 +591,24 @@ class Simulator:
                 self.commit_entry(entry)
             self.commit_stage.clear()
             self.committed += count
+            self.release_confirmed()
         self.record_retirement(count)
         return count
+
+    def actual_taken(self, entry: Entry) -> bool:
+        insn = self.program[entry.index]
+        return insn.next_pc is not None and insn.next_pc != insn.pc + entry.fetch.static.size
+
+    def release_confirmed(self) -> None:
+        if self.frontend is not None and self.frontend.decoupled:
+            head = self.rob.head
+            self.frontend.release_confirmed(head.uid if head is not None else inf)
 
     def commit_entry(self, entry: Entry) -> None:
         if self.frontend is not None and entry.instruction.control:
             self.frontend.btq.commit(entry.uid, self.cycle)
+            if self.frontend.decoupled:
+                self.frontend.commit_control(entry.uid, entry.fetch, self.actual_taken(entry))
         if entry.timing.mispredict:
             self.recover(entry)
             entry.checkpoint = None
@@ -620,6 +642,8 @@ class Simulator:
                 break
             if entry.instruction.control and entry.timing.mispredict and not ordered:
                 break
+            if entry.instruction.serializing and entry is not self.rob.head:
+                break
             if not entry.done or not ordered:
                 older_memory |= memory
                 if dest is not None:
@@ -634,6 +658,7 @@ class Simulator:
             if entry.timing.mispredict:
                 flushed = True
                 break
+        self.release_confirmed()
         self.record_retirement(count)
         return count, flushed
 
@@ -828,7 +853,9 @@ class Simulator:
     def begin_measurement(self) -> None:
         """End of warm-up: keep all microarchitectural state, restart every statistic."""
         stats = self.stats
-        self.warm = (self.cycle, self.committed, Counter(stats.counts))
+        # Exactly the warm-up instructions are excluded. The boundary cycle stays in the warm-up even when
+        # it also commits a few measured instructions, so per-cycle statistics cover the measured cycles.
+        self.warm = (self.cycle, self.options["warmup_instructions"], Counter(stats.counts))
         stats.counts.clear()
         stats.samples.clear()
         stats.histograms.clear()
@@ -967,6 +994,7 @@ class Simulator:
             "frontend_starvation": c.get("dispatch_stall:frontend_empty", 0) / elapsed,
             "backend_starvation": sum(v for k, v in c.items() if k.startswith("dispatch_stall:") and k not in (
                 "dispatch_stall:frontend_empty", "dispatch_stall:frontend_redirect",
+                "dispatch_stall:frontend_prediction_pending",
                 "dispatch_stall:recovery_backend_pending", "dispatch_stall:wrong_path_hold")) / elapsed,
             "mpki": mpki("mispredictions"), "conditional_mpki": mpki("mispredictions:conditional"),
             "target_mpki": mpki("mispredictions:target"), "return_mpki": mpki("mispredictions:return"),
@@ -988,4 +1016,32 @@ class Simulator:
             summary[f"{stage}_accuracy"] = ratio(f"bp_{stage}_correct", f"bp_{stage}_predictions")
             summary[f"{stage}_direction_accuracy"] = ratio(f"bp_{stage}_direction_correct", f"bp_{stage}_conditional")
             summary[f"{stage}_target_accuracy"] = ratio(f"bp_{stage}_target_correct", f"bp_{stage}_target_predictions")
+
+        def mean(name: str) -> float | None:
+            sample = stats.samples.get(name)
+            return sample.total / sample.count if sample is not None and sample.count else None
+
+        corrections = sum(stats.samples[name].total for name in list(stats.samples)
+                          if name.startswith("fe_redirect_latency:") and not name.endswith(":backend"))
+        summary.update({
+            "history_update": self.config["frontend"]["history"]["update"],
+            # GShare/TAGE direction accuracy on correct-path conditional branches.
+            "direction_accuracy": ratio("bp_dir_correct", "bp_dir_predictions"),
+            "l1_redirect_pki": mpki("fe_redirects:l1"), "predecode_redirect_pki": mpki("fe_redirects:final"),
+            "hdp_redirect_pki": mpki("fe_redirects:hdp"),
+            "history_only_correction_pki": mpki("hdp_history_only_corrections"),
+            "hdp_replay_pki": mpki("hdp_replays"),
+            # Fetch cycles between a bundle's request and its frontend correction, summed over corrections.
+            "correction_cycles_pki": corrections / kilo if kilo else None,
+            "prediction_pending_stall": c.get("dispatch_stall:frontend_prediction_pending", 0) / elapsed,
+            "history_regeneration_stall": c.get("fe_stall:history_regeneration", 0) / elapsed,
+            "history_bits_per_bundle": mean("fe_history_bits_per_bundle"),
+            "wrong_path_icache_fraction": ratio("icache_wrong_path_requests", "icache_requests"),
+            "hdp_latency_from_request": mean("hdp_latency_from_request"),
+            "hdp_latency_from_issue_queue": mean("hdp_latency_from_issue_queue"),
+            "block_history_recovery_pki": mpki("block_history_recoveries"),
+        })
+        providers = stats.histograms.get("tage_provider", {})
+        for table, count in providers.items():
+            summary["tage_provider_" + table] = count / sum(providers.values())
         return summary
