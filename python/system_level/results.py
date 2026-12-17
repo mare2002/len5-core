@@ -15,6 +15,7 @@ from .analysis import IDEAL, LEN5, PAIRS, pairs_for, summarize, write_csv, write
 from .config import (BLOCK_ARCHITECTURES, BRANCH_FORWARDING_ARCHITECTURES, IDEAL_ARCHITECTURES,
                      UNIFIED_RS, WRAPPER_ARCHITECTURES, commit_architecture, frontend_variant, variant_config)
 from .benchmarks import name_component
+from .profiles import display
 
 BLOCK_COUNTERS = ("block_", "blocks_", "flush", "merge", "physical_", "register_pressure",
                   "dispatch_stall_reclamation", "dispatch_stall_with_reclaim", "dispatch_stall:block_capacity",
@@ -26,7 +27,7 @@ OCCUPANCY_FIELDS = ("mean", "mean_percent", "peak", "empty_percent", "full_perce
 FRONTEND_COUNTERS = ("fe_", "bp_", "ras_", "btq_", "icache_", "tage_", "gshare_", "l0_btb", "l1_btb", "iq_",
                      "fetch_fifo", "mispredictions:", "wrong_path", "dispatch_stall:frontend_empty",
                      "dispatch_stall:wrong_path_hold")
-MEASURES = ("ipc", "cycles", "committed", "cdb_utilization", "issue_utilization", "retirement_utilization",
+MEASURES = ("ipc", "cycles", "committed", "fetch_width", "dispatch_width", "commit_width", "cdb_width", "cdb_utilization", "issue_utilization", "retirement_utilization",
             "merge_utilization", "flush_utilization", "smt_throughput_improvement", "weighted_speedup",
             "sequential_cycles", "completion_cycle", "dispatch_share", "slowdown", "isolated_cycles", "isolated_ipc")
 
@@ -91,7 +92,8 @@ def metrics(run: dict) -> dict[str, float]:
         if "occupancy" in field or field in ("speculative_window", "flush_backlog", "merge_candidates"):
             values["peak:" + field] = sample["peak"]
     for field, value in run["counts"].items():
-        values["count:" + field] = value
+        if training_count_applies(field, run):
+            values["count:" + field] = value
     for unit, data in run["execution_units"].items():
         for field in ("issue_utilization", "lane_utilization"):
             if data[field] is not None:
@@ -116,8 +118,22 @@ def metrics(run: dict) -> dict[str, float]:
     return values
 
 
+def training_count_applies(field: str, run: dict) -> bool:
+    if not field.startswith("tage_training_"):
+        return True
+    policy = run.get("frontend", {}).get("tage_training_policy")
+    if field.startswith("tage_training_buffer") or field == "tage_training_resolved_by_buffer":
+        return policy in ("tage_buffer", "btq_hybrid")
+    if field.startswith("tage_training_broadcast") or field.endswith("_forwarding_hits") or field in (
+            "tage_training_resolved_by_broadcast", "tage_training_stale_corrected_after_insertion"):
+        return policy in ("btq_broadcast", "btq_hybrid")
+    return policy is not None
+
+
 def applicable_count(metric: str, run: dict) -> bool:
     field = metric.removeprefix("count:")
+    if field.startswith("tage_training_"):
+        return training_count_applies(field, run)
     if (field.startswith("smt_") or field == "physical_registers_reclaimed") and run.get(
             "smt_mode", "disabled") != "enabled":
         return False
@@ -156,6 +172,8 @@ def metric_rows(report: dict) -> list[dict]:
             groups[run["architecture"], run.get("smt_mode", "disabled"), run.get("isolated_thread")].append((run, values))
         for (arch, mode, isolated), trials in groups.items():
             variant = {"isolated_thread": isolated} if isolated is not None else {}
+            if "@bp." in arch:
+                variant["profile"] = display(frontend_variant(arch))
             for metric in fields:
                 values = []
                 for run, trial in trials:

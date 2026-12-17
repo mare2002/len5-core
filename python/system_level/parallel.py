@@ -1,6 +1,7 @@
 """Run independent simulations in a bounded process pool."""
 
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+from itertools import islice
 from multiprocessing import get_context
 import os
 from pathlib import Path
@@ -88,13 +89,11 @@ def run_jobs(jobs: dict, execute, pool: ProcessPoolExecutor | None, workers: int
     remaining = iter(jobs.items())
 
     def submit() -> None:
-        for key, job in remaining:
+        for key, job in islice(remaining, 2 * workers - len(pending)):
             try:
                 pending[pool.submit(execute, job)] = key, job
             except Exception as error:
                 raise failure(job, error) from error
-            if len(pending) >= 2 * workers:
-                break
 
     try:
         submit()

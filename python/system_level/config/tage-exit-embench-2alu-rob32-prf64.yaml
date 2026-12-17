@@ -1,0 +1,148 @@
+# Full timed Embench calls. Compare each backend against its per-slot TAGE baseline.
+architectures: {enabled: [normal_ooo, basic_block_ooo_commit]}
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+  profiles:
+    # Full TAGE and Version B references. Only tage_normal uses per-slot BTBs.
+    - name: tage_normal
+      l0: {storage: per_slot}
+      l1: {storage: per_slot}
+      predictor: {type: tage_len5}
+    - name: full
+      predictor: {type: tage_len5, pc_mode: fetch_start}
+    - name: vb_raw_first_start_tage
+      predictor: {type: tage_single_table, pc_mode: fetch_start, direction_policy: raw, exit_policy: first}
+    - name: vb_two_raw_first_start_tage
+      predictor: {type: tage_two_record, pc_mode: fetch_start, direction_policy: raw, exit_policy: first}
+
+    # Compact controls with the same geometry as the bounded study.
+    - name: small_merge
+      predictor:
+        type: tage_exit
+        pc_mode: fetch_start
+        nt_mode: prefix_nt
+        hysteresis: 4
+        compact_snapshot: true
+        precise_guard: true
+        merge: true
+      sets: &small [32, 32, 64, 64, 32, 32]
+      bim: &bim64 {entries: 512}
+    - name: vb
+      predictor: {type: tage_single_table, pc_mode: fetch_start, direction_policy: raw, exit_policy: first, hysteresis: 4}
+      sets: *small
+      bim: *bim64
+
+    # Keep the earlier positive experiments opt-in. Run their finalist, refine.
+    - name: exit
+      enabled: false
+      predictor: {type: tage_exit, pc_mode: fetch_start, positive: {selection: longest}}
+      sets: *small
+      bim: *bim64
+    - name: slots
+      enabled: false
+      predictor: {type: tage_single_table, pc_mode: fetch_start, positive: {selection: earliest}}
+      sets: *small
+      bim: *bim64
+    - name: hybrid
+      enabled: false
+      predictor: {type: tage_exit, pc_mode: fetch_start, positive: {selection: rescue}}
+      sets: *small
+      bim: *bim64
+    - name: base
+      enabled: false
+      predictor: {type: tage_single_table, pc_mode: fetch_start, positive: {selection: earliest, base: true}}
+      sets: *small
+      bim: *bim64
+    - name: refine
+      predictor: {type: tage_single_table, pc_mode: fetch_start, positive: {selection: earliest, base: true, fold: true}}
+      sets: *small
+      bim: *bim64
+
+    # Compact sequence predictors. Add transition-aware allocation, then tier ranking.
+    - name: agree
+      predictor:
+        type: tage_exit
+        pc_mode: fetch_start
+        hysteresis: 4
+        merge: true
+        sequence: &agree {partial: true, deepen: true, credit: true, fold: true, agree: true}
+      sets: *small
+      bim: *bim64
+    - name: edge
+      predictor: &edge
+        type: tage_exit
+        pc_mode: fetch_start
+        hysteresis: 4
+        merge: true
+        sequence: &transition {<<: *agree, transition: true}
+      sets: *small
+      bim: *bim64
+    - name: edge_tier
+      predictor: {<<: *edge, policy: tier}
+      sets: *small
+      bim: *bim64
+
+    # Original tagged-table depths and full BIM, 21,504 direction bits.
+    - name: exit_prefix_1w
+      predictor: {type: tage_exit, pc_mode: fetch_start, nt_mode: prefix_nt, ways: 1, policy: longest, retarget_policy: conservative}
+      sets: [128, 128, 256, 256, 128, 128]
+    - name: edge_tier_native
+      predictor: {type: tage_exit, pc_mode: fetch_start, merge: true, policy: tier, sequence: *transition}
+
+analysis: {seeds: [42]}
+simulation:
+  parallel: {workers: 8}
+  seed: 42
+  dispatch_width: 4
+  cdb_width: 4
+  commit_width: 4
+  rob_size: 32
+  max_cycles: 50_000_000
+  record_events: false
+smt: {mode: disabled}
+
+# LEN5 execution units with two ALUs sharing the eight-entry ALU station.
+execution:
+  units:
+    alu:    {count: 2, rs_size: 8, rs_issue_width: 2, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    mul:    {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 1}}
+    # Keep the simulator's DIV timing proxy. RTL serdiv depends on operand values.
+    div:    {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 8, latency: {type: uniform, min: 6, max: 14}}
+    branch: {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    # Pool the load and store address adders and their 8 + 16 slots. Memory limits stay unchanged.
+    lsu:    {count: 2, rs_size: 24, rs_issue_width: 2, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    # Use FPU_PIPE_DEPTH for all FP operations, including variable-latency divide/sqrt.
+    fp:     {count: 1, rs_size: 8, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 4}}
+
+basic_block:
+  registers: {integer_physical: 64, fp_physical: 64}
+  max_active_blocks: 16
+  max_instructions: 32
+  max_stores_per_new_block: 1
+
+frontend:
+  fetch_width: 8
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  # Preserve the comparison's effective BTQ width, otherwise inherited from branch.rs_issue_width.
+  btq: {capacity: 16, allocation_width: 4}
+  bim: {entries: 2048}
+  tage:
+    tables:
+      - {entries: 128, tag_bits: 7, history_length: 2}
+      - {entries: 128, tag_bits: 7, history_length: 4}
+      - {entries: 256, tag_bits: 8, history_length: 8}
+      - {entries: 256, tag_bits: 8, history_length: 16}
+      - {entries: 128, tag_bits: 9, history_length: 32}
+      - {entries: 128, tag_bits: 9, history_length: 64}
+
+workload:
+  # Warm up from main and measure the full timed call through its return.
+  # The Embench runner already excludes minver.
+  region: benchmark
+  exclude_benchmarks: [huffbench, nbody, wikisort, picojpeg, qrduino]

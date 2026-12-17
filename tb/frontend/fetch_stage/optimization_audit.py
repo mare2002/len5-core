@@ -35,7 +35,7 @@ int main(int argc,char** argv) {
         context.timeInc(1);d.eval();
         if(argc>2)for(unsigned k=0;k<4;k++)d.eval(); // settling-control experiment
         std::cout<<row++<<' '<<unsigned(d.instr_valid_o)<<' '<<d.instr_addr_o<<' '<<unsigned(d.instr_ready_o)
-          <<' '<<unsigned(d.issue_valid_o)<<' '<<unsigned(d.early_jump_mem_flush_o)<<' '<<unsigned(d.issue_valid_instr_o);
+          <<' '<<unsigned(d.issue_valid_o)<<' '<<unsigned(d.predecode_discard_younger_o)<<' '<<unsigned(d.issue_valid_instr_o);
         for(unsigned k=0;k<n;k++) std::cout<<' '<<d.issue_words_o[k]<<' '<<d.issue_pc_o[k]<<' '<<d.issue_target_o[k]
           <<' '<<unsigned((d.issue_hit_o>>k)&1)<<' '<<unsigned((d.issue_taken_o>>k)&1)
           <<' '<<unsigned((d.issue_except_raised_o>>k)&1)<<' '<<unsigned(d.issue_causes_o[k]);

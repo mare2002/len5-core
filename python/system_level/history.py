@@ -42,3 +42,48 @@ def total(contributions, length: int) -> tuple[int, int]:
     for contribution in contributions:
         result = combine(result, contribution, length)
     return result
+
+
+class HistoryRing:
+    """Shadow the RTL ring and keep diagnostic ages independently of its physical addresses."""
+
+    def __init__(self, capacity: int, length: int):
+        self.capacity = capacity
+        self.length = length
+        self.next = 0
+        self.cells = [(address - capacity, 0) for address in range(capacity)]
+        self.cycle = None
+        self.old = {}
+        self.repairs = set()
+
+    def begin(self, cycle: int) -> None:
+        if cycle != self.cycle:
+            self.cycle = cycle
+            self.old.clear()
+            self.repairs.clear()
+
+    def window(self, end: int, *, read_old=False) -> int | None:
+        value = 0
+        for address in range(end - self.length, end):
+            index = address % self.capacity
+            age, bit = self.old.get(index, self.cells[index]) if read_old else self.cells[index]
+            if age != address:
+                return None
+            value = (value << 1) | bit
+        return value
+
+    def append(self, contribution: tuple[int, int]) -> None:
+        count, value = contribution
+        for shift in reversed(range(count)):
+            if self.next % self.capacity not in self.repairs:
+                self.write(self.next, (value >> shift) & 1)
+            self.next += 1
+
+    def repair(self, address: int, taken: bool) -> None:
+        self.repairs.add(address % self.capacity)
+        self.write(address, taken)
+
+    def write(self, address: int, taken: bool) -> None:
+        index = address % self.capacity
+        self.old.setdefault(index, self.cells[index])
+        self.cells[index] = (address, int(taken))

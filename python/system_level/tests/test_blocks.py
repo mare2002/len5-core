@@ -1,7 +1,7 @@
 from collections import Counter
 import unittest
 
-from system_level.config import ARCHITECTURES, BLOCK_ARCHITECTURES, unit
+from system_level.config import ARCHITECTURES, BLOCK_ARCHITECTURES, BLOCK_PRF, unit
 from system_level.instruction import Instruction as I
 from system_level.workload import Timing
 
@@ -71,7 +71,14 @@ class BlockTests(unittest.TestCase):
                     sim.run()
                 result = sim.report()
                 self.assertTrue(events(result, "store_prepare", 0))
-                self.assertFalse(events(result, "store_authorize"))
+                if architecture == BLOCK_PRF:
+                    # Only the replay copy can become visible, exactly once.
+                    replay, = events(result, "replay_start")
+                    store, = events(result, "store_authorize")
+                    self.assertGreater(store["cycle"], replay["cycle"])
+                    self.assertEqual(sim.committed, 1)
+                else:
+                    self.assertFalse(events(result, "store_authorize"))
 
     def test_backend_flush_does_not_wait_for_older_divide(self):
         p = [I("div", destination=x(1)), I("branch"), I("alu")]

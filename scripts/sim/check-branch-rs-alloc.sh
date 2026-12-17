@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 mkdir -p build/branch-rs-alloc
-verilator --binary --timing --assert -j 4 -MAKEFLAGS "OBJCACHE= CXX=/usr/bin/g++" \
+verilator --binary --timing --assert -j "${JOBS:-1}" -MAKEFLAGS "OBJCACHE= CXX=/usr/bin/g++" \
   --top-module branch_rs_alloc_tb +incdir+rtl/packages -Wno-fatal -Werror-UNOPTFLAT -Werror-LATCH -Werror-MULTIDRIVEN -Werror-IMPLICIT -Werror-SELRANGE --Mdir build/branch-rs-alloc \
   rtl/vendor/pulp-common-cells/src/cf_math_pkg.sv \
   rtl/vendor/pulp-common-cells/src/lzc.sv \

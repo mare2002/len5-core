@@ -120,7 +120,7 @@ targets:
         - -Wall
         - -Wpedantic
         - -j
-        - '4'
+        - '1'
         - '-MAKEFLAGS "OBJCACHE= CXX=/usr/bin/g++"'
   sim:
     flags:
@@ -200,7 +200,7 @@ targets:
         make_options:
         - OBJCACHE=
         - CXX=/usr/bin/g++
-        - -j4
+        - -j1
         - OPT_FAST=-O2
         - OPT_GLOBAL=-O2
         - CXXFLAGS+=-std=c++17

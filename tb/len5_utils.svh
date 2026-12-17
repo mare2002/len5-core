@@ -41,7 +41,7 @@ typedef struct packed {
 // GLOBAL VARIABLES
 // ----------------
 // Instruction reordering
-expipe_pkg::rob_entry_t [Len5Cfg.ROB_DEPTH-1:0] commit_buffer;
+expipe_pkg::commit_entry_t [Len5Cfg.ROB_DEPTH-1:0] commit_buffer;
 bit [Len5Cfg.ROB_DEPTH-1:0] rf_valid;
 bit [Len5Cfg.ROB_DEPTH-1:0] buffer_valid;
 rob_idx_t commit_idx = 0;
@@ -65,8 +65,8 @@ function logic [len5_pkg::XLEN-1:0] tb_len5_get_cpu_id();
   return `TOP.u_backend.u_csrs.mhartid;
 endfunction : tb_len5_get_cpu_id
 
-// Get committing ROB entry
-function expipe_pkg::rob_entry_t tb_len5_get_commit_entry();
+// Get committing instruction data
+function expipe_pkg::commit_entry_t tb_len5_get_commit_entry();
   return `TOP.u_backend.u_commit_stage.comm_reg_data.data;
 endfunction : tb_len5_get_commit_entry
 
@@ -106,7 +106,7 @@ function automatic void tb_len5_update_commit(bit dump_trace, int fd);
           $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h) x%1d 0x%16h", tb_len5_get_cpu_id(),
                     commit_buffer[i].rd_idx, commit_buffer[i].instr_pc,
                     commit_buffer[i].instruction.raw, commit_buffer[i].rd_idx,
-                    commit_buffer[i].res_value);
+                    commit_buffer[i].result.res_value);
         end else begin
           $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h)", tb_len5_get_cpu_id(),
                     commit_buffer[i].rd_idx, commit_buffer[i].instr_pc,

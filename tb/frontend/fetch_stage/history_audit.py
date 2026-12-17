@@ -59,11 +59,73 @@ def check_attribution(event, snapshots, dispatched, controls, hlen=4):
         dynamic, pc, event['resolution_history'], event['update_index'], event['counter_before']), 'wrong resolution attribution'
 
 
+def audit_hierarchy(directory, updates, events):
+    """Check saved training coordinates against direct folding and public inputs."""
+    with (directory/'logs/report.json').open() as stream:
+        report = json.load(stream)
+    lanes = report['config']['LEN5_MULTIPLE_ISSUES']
+    initial = report.get('direction_initial', 2)
+    training = {}
+    with (directory/'logs/samples.jsonl').open() as stream:
+        for sample in map(json.loads, stream):
+            if sample['phase'] != 'pre':
+                continue
+            payload = sample['inputs']['confirmed_train']
+            if payload[0] and payload[1] == 1 and payload[5]:
+                training[sample['instance'], sample['cycle']] = payload
+
+    def coordinate(pc, history):
+        folded = 0
+        for shift in range(0, 64, 8):
+            folded ^= (history >> shift) & 255
+        return (((pc // (4 * lanes)) & 255) ^ folded) * lanes + (pc // 4) % lanes
+
+    rows = []
+    window = None
+    bypass = [None, None]
+    victim = 0
+    counters = {}
+    for event in updates:
+        key = event['instance'], event.get('window', 0)
+        if key != window:
+            window = key
+            bypass = [None, None]
+            victim = 0
+            counters.clear()
+        pc = int(event['pc'], 16)
+        saved = coordinate(pc, event['prediction_history'])
+        live = coordinate(pc, event['training_history'])
+        assert event['prediction_index'] == event['update_index'] == saved, 'training changed saved index'
+        payload = training.pop((event['instance'], event['update_cycle']))
+        assert (payload[0], int(payload[2], 16), bool(payload[4]), payload[6], payload[7]) == (
+            event['id'], pc, bool(event['taken']), saved // lanes, event['prediction_counter']
+        ), 'public training differs from prediction snapshot'
+        found = next((i for i, entry in enumerate(bypass) if entry and entry[0] == saved), None)
+        before = bypass[found][1] if found is not None else event['prediction_counter']
+        after = max(0, min(3, before + (1 if event['taken'] else -1)))
+        assert (event['counter_before'], event['counter_after']) == (before, after), 'wrong bypass update'
+        assert counters.get(saved, initial) == event['lookup_counter_before'], 'wrong pre-edge counter'
+        assert event['lookup_counter_after'] == after, 'wrong updated counter'
+        if found is None:
+            found = victim
+            victim ^= 1
+        bypass[found] = (saved, after)
+        counters[saved] = after
+        rows.append(dict(event, current_history_index=live, reused_saved_index=live != saved))
+    assert not training, 'public training missing history attribution'
+    result = dict(policy='bundle-row-snapshot-with-two-entry-bypass', rows=rows,
+                  differing_current_history_indices=sum(row['reused_saved_index'] for row in rows),
+                  thresholds=[e for e in events if e['event'] == 'public-threshold-witness'])
+    (directory/'history-policy-comparison.json').write_text(json.dumps(result, indent=2)+'\n')
+    return result
+
 def audit(directory, hlen=4):
     events = [json.loads(line) for line in (directory/'logs/training.jsonl').open()]
     updates = [e for e in events if e['event'] == 'history-attribution']
     if not updates:
         raise AssertionError('no attributed updates')
+    if 'training_history' in updates[0]:
+        return audit_hierarchy(directory, updates, events)
     public = public_histories(directory, hlen)
     a, b, history, window = [], [], 0, None
     rows, candidates = [], []

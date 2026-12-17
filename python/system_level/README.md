@@ -47,9 +47,79 @@ Paths passed to Make are relative to the checkout root unless absolute. `BUILD_D
 | `predictors.py`, `ras.py`, `btq.py` | BTBs, bimodal, GShare, TAGE, SRAM ports and bypass; RAS; branch training queue |
 | `frontend_plots.py` | Frontend, prediction, RAS, training and occupancy figures |
 
+### Select a frontend
+
+Use `frontends: [ideal]`, `frontends: [branch_prediction]` or both. Choose backends
+separately in `architectures.enabled`. Omitting both new sections preserves older
+YAML and the simulator's default abstract branch model. The historical comparison
+sections below retain their legacy IDs so their recorded commands still work.
+
+```yaml
+architectures: {enabled: [normal_ooo]}
+frontends: [branch_prediction]
+frontend: {fetch_width: 8}
+branch_prediction:
+  profiles:
+    - {name: tagged, predictor: {type: tage_len5}}
+    - {name: global, predictor: {type: gshare_len5}}
+    - {name: exit, predictor: {type: tage_exit}}
+```
+
+Each enabled profile describes one complete predictor. The planner takes a fresh
+copy of `branch_prediction.defaults`, merges each profile recursively, then applies
+the result to its native predictor preset. Lists replace entire values. Use
+`enabled: false` to omit an entry. Names must be unique. Ideal skips this expansion
+and adds just one ideal frontend per backend, workload and seed. The existing SMT
+calibration and isolated runs remain separate. A selected BPU needs at least one
+enabled profile or a nonempty sweep.
+
+- Use `l0` and `l1` independently with `storage: per_slot` or `single_exit`,
+  `pc_mode: bundle` or `fetch_start`, and native BTB keys such as `entries`
+  for L0, `sets` for L1, `ways` and `tag_bits`. L1 also supports `shared` and
+  `rtl`. Native `bim`, `ras`, `btq` and `history` settings use their existing keys.
+- `predictor.type` selects `gshare`, `tage`, `len5`, `l0_l1` (cached counters),
+  `gshare_len5` (bundled GShare), `tage_len5` (bundled G1, optional
+  `tag_group_size`), `tage_single_table`, `tage_two_record`, `tage_exit` or
+  `tage_exit_legacy`. Use native predictor parameters under `predictor`, such
+  as Version B's `direction_policy` and `exit_policy`. `predictor.pc_mode` sets
+  the tagged key. Top-level profile `sets` specifies all tagged depths together.
+  Native variant names can also be used as predictor types. `legacy_gshare_len5`
+  and `legacy_tage_len5` preserve the older plain overlays. `perfect_direction`
+  selects the legacy predictor oracle. The top-level ideal option also makes
+  fetch resources ideal.
+- Only `branch_prediction.sweep` multiplies alternatives. Each dotted axis takes a
+  nonempty list. The last varies fastest. To vary depths, use a list of complete
+  vectors. The product starts from defaults alone and follows the explicit profiles.
+  Generated duplicates are skipped after resolution. Defaults never add a job.
+  The planner prints axis sizes, skipped duplicates, labels and final job count.
+  `--max-runs` rejects an oversized expanded plan. The profile, retarget policy
+  and settings fingerprint identify results. Plot labels omit the fingerprint.
+
+Run these previews from the repository root. They require no benchmark traces.
+
+```sh
+export PYTHONPATH=python
+py=python/system_level/.venv/bin/python
+cfg=python/system_level/config
+"$py" -m system_level --dry-run --config "$cfg/profile-mixed.yaml" --frontends ideal branch_prediction
+"$py" -m system_level --dry-run --config "$cfg/exit-retarget.yaml"
+"$py" -m system_level --dry-run --config "$cfg/exit-layouts.yaml"
+make -C python sim-run CONFIG=python/system_level/config/exit-layouts.yaml DRY_RUN=1 FRONTENDS="ideal branch_prediction"
+```
+
+The mixed example has three profiles. Selecting ideal alone, prediction alone or
+both yields 1, 3 or 4 jobs per workload, backend and seed. The retarget example
+previews three training policies. The layouts example previews four L0/L1 pairs,
+five with ideal. Adding `predictor.ways: [1, 2, 4]` and
+`predictor.policy: [longest, tier, confidence]` to that sweep gives 36 profiles.
+The six-element depths remain fixed. CLI overrides `--exit-tage-ways`,
+`--exit-tage-policy`, `--exit-tage-nt-mode` and `--exit-tage-retarget-policy` apply to packed Exit
+profiles. An override cannot also be a sweep axis. Use `--backends` for backend
+IDs. See [the limited study](#packed-exit-tage) for the bounded runner.
+
 ### Configuration
 
-The [example YAML](config.yaml) lists the supported keys. Partial YAML files inherit these defaults. `simulation.dispatch_width` controls how many instructions enter the backend per cycle and corresponds to LEN5's RTL `ISSUE_WIDTH`. A `null` `cdb_width` or `commit_width` inherits `dispatch_width`. Set either width explicitly to study it independently. [RTL dispatch routing](../../rtl/expipe/exec-units/exec_stage.sv)
+The [base YAML](config.yaml) lists the original simulation settings. Partial YAML files inherit these defaults. `simulation.dispatch_width` controls how many instructions enter the backend per cycle and corresponds to LEN5's RTL `ISSUE_WIDTH`. A `null` `cdb_width` or `commit_width` inherits `dispatch_width`. Set either width explicitly to study it independently. [RTL dispatch routing](../../rtl/expipe/exec-units/exec_stage.sv)
 
 Each execution-unit class has its own reservation station (RS) with a configurable `rs_size` and `rs_issue_width`. Its `count` and `initiation_interval` determine when execution lanes can accept work. Each station selects its oldest ready instructions independently, so several stations can start instructions in one cycle even with `dispatch_width: 1`. Latency controls how long execution takes after a start. The optional `execution.shared_rs` mapping, such as `{size: 24, issue_width: 4}`, selects a single station with its own issue width. Set the unit count and corresponding synthetic mix weights to zero to disable a unit. [RTL reservation-station scheduling](../../rtl/expipe/exec-units/arith_rs.sv)
 
@@ -198,6 +268,989 @@ Statistical mode keeps the same seeded execution/memory samples, finite RS and m
 
 Loads independently sample the configured conditional L1, L2 and LLC miss rates. Latencies add for levels visited, including DRAM on an LLC miss, plus a sampled queue delay. They reserve a load-buffer entry at dispatch and an outstanding slot and, on an L1 miss, an MSHR at issue. The shared response bandwidth can add queueing beyond the sampled delay. The load buffer releases after its result broadcasts. A younger overlapping load waits for an older store's memory response. Unknown addresses conservatively alias. There is no store-to-load forwarding. Stores prepare their address/data, broadcast readiness, receive architectural authorization, and launch in program order through a bounded store queue. Responses preserve store visibility order. Simulation includes draining the final authorized stores.
 
+## Independent frontend and unified PRF experiments (legacy IDs)
+
+Use [config/independent.yaml](config/independent.yaml) for the proposed experiments. Each
+`backend@frontend` creates an independent simulation. The bare backend names, old frontend
+variants and default YAML retain their original policies. The new backend also works with
+the old frontend variants. Select one or several IDs in `architectures.enabled` or on the CLI.
+
+| Frontend ID | L0 | L1 | Direction |
+|---|---|---|---|
+| `fe_rtl` | per slot | current packed 14-bit column | GShare |
+| `fe_per_slot` | per slot | distinct jumps, 16-bit column | reference |
+| `fe_single_l0` | single | per slot | reference |
+| `fe_single_l1` | per slot | single | reference |
+| `fe_single_both` | single | single | reference |
+| `fe_shared_offset` | per slot | shared extension | reference |
+| `fe_tage_g1`, `fe_tage_g2`, `fe_tage_g4`, `fe_tage_g8` | per slot | per slot | TAGE, 1/2/4/8 slots per tag |
+| `fe_tage_mixed` | per slot | per slot | TAGE, [4,4,4,4,2,2] |
+| `fe_combined` | single | shared extension | TAGE, groups of 4 |
+| `fe_tage_g2_budget`, `fe_tage_g4_budget`, `fe_tage_g8_budget` | per slot | per slot | larger grouped tagged banks |
+
+Reference means `gshare_len5` unless the parent selects `tage_len5`. The table presets
+inherit geometry. The example uses the RTL predictor sizes from
+`rtl/packages/len5_config_pkg.sv` at `31649e1171932d9a76ac9d5477f80a901e805fc3`.
+Experimental defaults include perfect instruction memory, 8-wide fetch, 4-wide
+dispatch/CDB/commit, 32 ROB entries, seed 42, 16 blocks, 32 instructions and one
+store per newly formed block, and 128 unified registers per thread. Production
+`ISSUE_WIDTH` is 1. Change widths independently. Use F = 1, 2, 4 or 8 and set
+BIM/GShare entries to F times the desired rows. Select only group sizes dividing F.
+
+### Timing and table state
+
+The new profiles model the compact steering evidence from `fetch_stage.sv`,
+`fetch_target_encoder.sv` and `fetch_prediction_unit.sv`. L0 selects immediately.
+The synchronous L1 and EBTB read the old state together. A hit reads its own way.
+Selection starts at the physical entry slot before truncating the predicted prefix.
+Predecode can use the followed indirect or one earliest eligible cached alternate.
+A usable RAS prediction wins. Direct targets come from instruction immediates.
+The model retains hit vectors for reporting and direction snapshots. Additional
+indirect targets in those vectors are inaccessible to final selection. The existing
+78-bit F=8 target packet is common to the experiments. No transport saving is claimed.
+
+Direction lookup starts at raw response acceptance. A changed prefix with the same
+successor rebinds younger trace positions without an extra redirect. For example,
+a JAL from 0 to 16 in a four-slot block consumes one trace record instead of four.
+Legacy variants can lose the trace position here. Direction errors still count
+when PCs match. The new profiles also select the current weak-tagged alternate
+policy (weak provider retained if a tagged alternate exists) and defer bank aging
+on a training write. Older profiles keep their earlier defaults. CDB-time branch
+resolution, sampled memory service, trace availability and opaque result tokens
+remain simulator abstractions. Spike does not supply arbitrary wrong-path outcomes.
+Identical seeds do not guarantee identical access sequences.
+
+* `frontend.l0_btb.layout` and `l1_btb.layout` select persistent contents. A single
+  exit learns the last usable taken CFI. A matching conditional updates on either
+  outcome. Unrelated not-taken branches leave the resident alone. An unusable
+  update clears the affected slot. L1 single keeps slot, kind and counter beside
+  the directory to qualify training without another SRAM read. Its payload count
+  includes those register bits once. Replacing a row clears all columns.
+* Short offsets store [12:2] of signed modular instruction-PC displacements.
+  Shared L1 uses 14 bits per slot and a separately masked 10-bit high part,
+  owner slot and valid bit in each way. Its jump states merge JAL/JALR. It uses
+  short, then signed [22:2], then EBTB. Only the owner can reconstruct the
+  middle range (−4,194,304 through +4,194,300 bytes). Stale owners miss.
+  `extension_displacements` counts changes of extension owner and
+  `extension_owner_misses` counts stale lookup attempts.
+* The separate direct-mapped EBTB uses the residual set bits and actual way,
+  plus the slot for per-slot L1. At 128 sets, two ways, 64 words and F=8 the
+  owner costs 5 bits per slot-based word or 2 for single. Full targets add 62.
+  Set `frontend.l1_btb.split_target: true` to put absolute [12:2] in the L1
+  payload and [63:13] in the EBTB. The packed RTL column needs its low field
+  for kind/counter and rejects split mode. Zero entries disables the EBTB.
+* `frontend.tage.tag_group_size` accepts a scalar or one integer per table.
+  The new profiles require two U bits per resident tag. Slot j belongs to
+  group floor(j/G) in its hashed row. Only the valid mask and 3-bit counters
+  are private. A matching tag admits an invalid sibling even at U=3. A new
+  tag requires an empty group or U=0, invalidates siblings and starts at U=0.
+  Qualifying disagreements update U in training order. On a failed allocation
+  above a provider the reference clears higher-bank U. Each aging write clears
+  one plane of one row per bank once per 2,048 cycles after scrub, postponed
+  while the write port is busy.
+* Two recent writes per bank forward group tag/U and only the matching slot's
+  counter. Saved resident tags plus group presence and allocation U are charged
+  through the pipeline and BTQ. Another tag in the window suppresses a stale
+  provider write or clear. Beyond eviction an old write can affect a new owner.
+  `tage_stale_group_writes`, `tage_stale_allocations` and `tage_stale_clears`
+  compare the chosen masks against an observational oracle. They never repair
+  the prediction or add read bandwidth. This is a bounded approximation.
+
+### Basic-block unified PRF
+
+`basic_block_unified_prf` uses one free list per thread for x1–x31 and f0–f31.
+Configure `basic_block.registers.unified_physical` (minimum 64), `max_active_blocks`,
+`max_instructions` and `max_stores_per_new_block`. A branch closes its own
+block. Dispatch splits before a store overflow, conflicting load or resource
+deadlock. A sparse local map inherits without ownership. First write allocates,
+subsequent writes revoke the previous writer and reuse the destination. Readers
+latch the matching dynamic producer's result, including superseded producers.
+CDB acceptance checks the live ROB identity and releases that slot. The writeback
+stage checks pending ownership again next cycle. A CSR blocks younger dispatch until publication.
+
+Per core, at most one eligible adjacent pair merges and one invalidated block
+is reclaimed each cycle. A merge requires a validated older exit, a completed
+younger block, no outstanding conflicting destination write, safe stores and
+no known fault. It retains the older starting checkpoint. Recovery cuts the
+younger suffix immediately. Reclamation can stall later allocation independently
+of redirect latency. `commit_width` limits groups published per cycle, including
+across SMT threads. Store authorization and safe BTQ release wait for publication.
+The older basic-block backend remains selectable with its own retirement model.
+
+An injected fault at the oldest block restarts at its first instruction from
+the confirmed maps, history and RAS. Replay conservatively serializes conventional
+renaming through one speculative map and an in-order ROB. Each older instruction
+commits once. For [store, faulting load], only the replayed store is authorized,
+and it drains before the precise exception. The simulator stops with a precise
+exception rather than executing a trap handler. The exception tests inject faults,
+since a successful trace does not contain faulting speculative instructions.
+
+### Reproduce and compare
+
+Run from the checkout root. The CLI accepts any of the names in the table.
+The example is a focused 19-run matrix, including fixed geometry, three
+approximate budget matches, backend controls and a combined design.
+
+```sh
+cfg=python/system_level/config/independent.yaml
+make sim-test
+PYTHONPATH=python python3 -m unittest discover -s python/system_level/tests -p test_independent.py -v
+make sim-run CONFIG="$cfg" JOBS=4 RUN_NAME=independent
+PYTHONPATH=python python3 -m system_level simulate --config "$cfg" --jobs 4 \
+  --architectures len5_ooo_commit@fe_tage_g1 len5_ooo_commit@fe_tage_g4_budget \
+  basic_block_unified_prf@fe_combined --name budget-example
+make sim-plots INPUT=build/simulation/single/independent/statistics.json
+# Full workload campaign requires the firmware toolchain and Spike.
+make sim-run-benchmarks CONFIG="$cfg" SUITE=embench JOBS=4 SEEDS=3 RUN_NAME=independent-suite
+```
+
+Use the actual printed directory if an existing name acquired a numeric suffix.
+The raw JSON contains per-seed counters, samples, occupancy and storage. See
+`configs/point-0/<backend>@<frontend>.yaml` for resolved parameters,
+`comparison.csv` for aggregated metrics, `dashboard.html` for the offline comparison
+and `plots/independent/` for IPC and MPKI versus modeled total storage.
+
+For the bounded trace checks below, point `root` at the matching prebuilt artifacts.
+
+```sh
+python3 - <<'PYTHON'
+from pathlib import Path
+import yaml
+root = Path("build/simulation/trace_artifacts/benchmarks-embench-12").resolve()
+for name, count in [("wikisort", 3000), ("sglib-combined", 10500)]:
+    c = yaml.safe_load(Path("python/system_level/config/independent.yaml").read_text())
+    c["workload"] = dict(type="spike", instructions=count, trace_start_pc=66088,
+                         trace_stop_at_self_jump=True, trace=str(root/name/"spike-trace.log"),
+                         elf=str(root/name/"spike/main.elf"))
+    Path(f"build/simulation/{name}-window.yaml").write_text(yaml.safe_dump(c))
+PYTHON
+for name in wikisort sglib-combined; do
+  make sim-run CONFIG=build/simulation/$name-window.yaml JOBS=4 RUN_NAME=$name-window
+done
+```
+
+### Storage and bounded qualification
+
+Use `predictor_hardware.layouts.selected.memories` for the chosen implementation.
+The older `current` and `optimized` layouts remain historical comparisons.
+Each memory reports logical word width, instances, depth, array bits and held
+outputs. Directories, replacement, bypass, pipeline and control registers are
+separate items. The EBTB word splits into owner and target. A single-exit L1
+sums `l1_exit` and `l1_data`. Its `logical_payload_bits` is an inclusive subtotal.
+Shared L1 uses 14F + 11 + log2(F) logical bits per way per set. The optional
+equal-column padding is reported separately. Assumed macro rounding and area
+estimates are separate from the logical bit comparisons. The integrated
+`storage.total_bits` includes the backend, with the branch station counted
+once by the generic station model. Block control, checkpoints and PRF
+writeback are modeled layouts. Python object references, diagnostic shadow
+state and dynamic token values do not add hardware bits.
+
+For F=8, L0 data costs 960 bits per-slot or 144 single. L1 data costs 32,768
+per-slot, 4,864 single, 32,256 shared, or 28,672 for the existing packed RTL.
+The shared-offset proposal is therefore **larger** than the packed RTL L1.
+Tagged bank bits are rows × ((F/G) × (tag width + 2) + F × (1 + counter width)).
+Add the 4,096-bit BIM once. The grouped update model charges one saved
+tag and presence bit per grouped bank plus two allocation U bits per
+conditional snapshot. These affect the BTQ union width only when it grows
+past the jump payload. With the six default banks the extra snapshot is 56 bits.
+
+The following are single-seed checks with LEN5 OoO commit, 3,001 available
+sglib-combined instructions starting at 0x10228, no warm-up. All rows use
+the same trace, hardware resources and measurement boundary except for the
+named table changes. The last three rows change bank depths in adjacent
+pairs. Their total-bit differences from G1 are −151, −3,324 and −2,863.
+Deeper tables also change scrub time.
+
+| Frontend | U bits | Direction array bits | Total bits | Cycles | IPC | Branch MPKI |
+|---|---:|---:|---:|---:|---:|---:|
+| fe_per_slot | — | 4,096 | 95,527 | 8,795 | 0.3412 | 152.95 |
+| fe_single_l0 | — | 4,096 | 94,711 | 8,794 | 0.3413 | 152.95 |
+| fe_single_l1 | — | 4,096 | 67,167 | 8,797 | 0.3411 | 152.95 |
+| fe_single_both | — | 4,096 | 66,351 | 8,793 | 0.3413 | 152.95 |
+| fe_shared_offset | — | 4,096 | 95,011 | 8,795 | 0.3412 | 152.95 |
+| fe_tage_g1 | 16,384 | 118,784 | 211,941 | 4,608 | 0.6513 | 50.98 |
+| fe_tage_g2 | 8,192 | 77,824 | 174,917 | 4,608 | 0.6513 | 50.98 |
+| fe_tage_g4 | 4,096 | 57,344 | 154,317 | 4,627 | 0.6486 | 51.65 |
+| fe_tage_g8 | 2,048 | 47,104 | 144,017 | 4,608 | 0.6513 | 51.32 |
+| fe_tage_mixed | 5,120 | 62,976 | 159,993 | 4,627 | 0.6486 | 51.65 |
+| fe_combined | 4,096 | 57,344 | 152,985 | 4,624 | 0.6490 | 51.32 |
+| fe_tage_g2_budget (128/512/128) | 12,288 | 114,688 | 211,790 | 4,734 | 0.6339 | 53.65 |
+| fe_tage_g4_budget (256/256/512) | 8,192 | 111,616 | 208,617 | 4,620 | 0.6496 | 51.65 |
+| fe_tage_g8_budget (256/512/512) | 5,120 | 112,128 | 209,078 | 4,658 | 0.6443 | 51.65 |
+
+* On this window G4 replaced 17 groups, lost 10 valid siblings and
+  recorded three blocked candidates. G4-budget and G8-budget each recorded
+  one stale allocation. No stale provider writes or clears were observed
+  here. The directed test deliberately exceeds the forwarding window.
+* Holding `fe_per_slot` fixed, normal OoO took 8,907 cycles. Both block
+  backends took 7,790 cycles (0.3852 IPC, 150.62 MPKI). The unified backend
+  used 108,169 modeled bits versus 119,603 for the existing block model.
+  With `fe_combined` the unified backend took 3,925 cycles (0.7646 IPC,
+  54.32 conditional and total MPKI). L0/L1 coverage was 50.8%/96.8%
+  and stage accuracy 82.0%/85.1%. There were 319 L1 corrections, 191
+  predecode corrections, 163 backend flushes and 50 dropped BTQ admissions
+  out of 1,006. Mean occupancy was 69.30 PRF registers, 5.68 ROB entries
+  and 3.44 blocks. There were 30 ROB-full and five block-capacity stalls,
+  464 merges, zero physical block reclaims and no exception replay.
+  The default frontend holds wrong-path work out of dispatch. Use directed
+  recovery tests to exercise physical reclamation.
+* On the 3,000-instruction wikisort prefix the LEN5 per-slot and shared
+  profiles both took 2,708 cycles. All 371 EBTB writes moved to the
+  shared extension, with no displacement of another owner. The directed
+  80-transfer `far_loop(40)` on the unified backend instead produced
+  78 physical conflicts and 80 EBTB writes, including with shared offsets.
+  For the 3,000-instruction synthetic mix, LEN5 per-slot took 6,984 cycles
+  and unified PRF per-slot took 6,219. These short checks do not establish
+  sustained performance or clock frequency.
+
+IPC divides measured commits by cycles. MPKI uses 1,000 times mispredictions
+of measured dynamic CFIs divided by all measured commits. BTB coverage is
+available hits per measured CFI with a known outcome. Stage accuracy includes
+fallback, counting direction and taken-target agreement. TAGE speculative
+hit/provider rates use valid conditional lookups, including replayed lookups.
+Distinct valid/useful tag counts at G1 are final unique (row, tag) pairs per
+physical row. Conflict and redirect counts are activity, including speculative
+work. BTQ drop rate divides dropped by allocated plus dropped. Pressure uses
+cycle samples and dispatch stalls. Replay work counts replay dispatches.
+Block retirement utilization counts published groups per available commit slot.
+
+Starting regression passed 256 tests. The extended suite passed 278.
+The focused RTL benches `bp_l0_tb`, `bp_l1_tb`, `bp_tage_tb`,
+`bp_tage_aging_tb` and `fetch_compact_targets_tb` passed separately.
+With legacy weak selection and aging held fixed, the seeded G1 control
+matched the starting revision's events, tagged contents and training counters
+on 2,234 instructions (3,931 cycles, 485 training operations, 242 allocations).
+This checks a specific stream. It does not prove cycle equivalence for every
+input. Rebuilding firmware was unavailable without `riscv64-unknown-elf-gcc`.
+The comparison used saved ELF and Spike trace pairs.
+
+### Version B and fetch-start keys
+
+These are optional simulator experiments. The existing unsuffixed designs still use
+their original keys. Version B keeps all six tagged banks and the full per-slot BIM.
+Select `fe_tage_single_table_<direction>_<exit>`. The alias `fe_tage_single_table`
+always resolves to `fe_tage_single_table_weak_alt_first`. To choose the policies
+separately in YAML, use `fe_tage_single_table_configured`. For example, these two
+runs use the same policy with different keys.
+
+```yaml
+architectures:
+  enabled:
+    - len5_ooo_commit@fe_tage_single_table_configured
+    - len5_ooo_commit@fe_tage_single_table_configured__all_fetch_start
+frontend:
+  fetch_width: 8
+  tage: {direction_policy: weak_alt, exit_policy: first}
+```
+
+The example uses the simulator's default table depths. Use `config/independent.yaml`
+for the 128/128/256/256/128/128-row geometry below. Individual fields under
+`frontend` are `l0_pc_mode`, `l1_pc_mode` and `tage_pc_mode`. Each defaults to
+`bundle` and also accepts `fetch_start`. Explicit suffixes set all three modes
+and take precedence over the parent. Named runs normalize to a policy, optional
+layout and optional PC suffix before scheduling. Equivalent aliases share one run.
+
+| Suffix | L0 | L1 | Tagged banks |
+|---|---|---|---|
+| none, default settings | bundle | bundle | bundle |
+| `__l0_l1_fetch_start` | start | start | bundle |
+| `__tage_fetch_start` | bundle | bundle | start |
+| `__all_fetch_start` | start | start | start |
+
+Use `__l0_fetch_start`, `__l1_fetch_start`, `__l0_tage_fetch_start` or
+`__l1_tage_fetch_start` for the other combinations. `fe_l0_l1_fetch_start`,
+`fe_tage_fetch_start` and `fe_all_fetch_start` abbreviate `fe_tage_g1` with
+the corresponding suffix. For G1 or version B, put `__single_both`,
+`__single_l0`, `__single_l1`, `__shared_offset` or `__combined` before the
+PC suffix to select those BTB layouts. Here `__combined` selects single L0
+and shared-offset L1 only. The existing `fe_combined` retains its grouped TAGE.
+
+**Keys and retention.** For F aligned 32-bit slots the RTL-compatible tables
+use `fetch_pc >> (2 + log2(F))` or `fetch_pc >> 2`. The original `Bundle.pc`
+survives via `Fetched.source` through BTQ drain. The branch PC still selects
+the physical slot and displacement base. For example, `0x1000` and `0x1014`
+share bundle key `0x80` at F=8 but select start keys `0x400` and `0x405`.
+A branch at `0x1018` uses slot 6 in both. The saved lookup coordinates use
+one incoming history and the selected request key. BIM and GShare indexing
+stay unchanged. The older exploratory hash retains its original per-instruction
+input in baseline mode.
+
+With fixed index and tag widths, using the three low bits drops the top three
+previously distinguished PC bits. For the measured configuration, L0 changes
+from bits [16:5] to [13:2] and L1 from [29:5] to [26:2]. Fully aligned starts
+can select just 16 of 128 L1 sets. TAGE applies its existing folded-history XOR
+after choosing the input, so row concentration also depends on history.
+Physical EBTB ownership uses the selected L1 set and actual way, plus the
+physical slot for per-slot L1. The full-source experiment also retains the
+start bits in the owner when L1 uses start keys.
+
+**Direction and prefix.** Each version B table reads one record per request.
+Its combined tag and slot identify a single provider candidate. Different banks
+can serve different slots. A wrong slot competes for replacement like a tag miss.
+The two recent writes per bank forward by row and compare the combined identity
+for provider writes. Allocation uses the forwarded resident U. As in G1,
+failed-allocation pressure and periodic maintenance clear U by physical location.
+No extra live read or generation table is assumed. Beyond the bypass window,
+stale writes remain possible and the existing diagnostic counters report them.
+
+* `raw` uses the longest matching provider. `weak_alt` takes the next shorter
+  matching bank's raw prediction or BIM when the provider is 3 or 4. `weak_u0`
+  additionally requires U=0. Without a provider all three use BIM.
+* `first` chooses the earliest locally taken conditional. `longest` ranks
+  by the history length actually used (BIM zero). `confidence` ranks unsigned
+  counter values in ascending order by scores [3,2,1,0,0,1,2,3] for TAGE
+  and [3,0,0,3] for BIM. Ties favor the earlier physical slot. This heuristic
+  does not use U. Jumps and faults bound the search.
+* Earlier conditionals remain in the prefix with effective NT. History, recovery
+  and committed MPKI follow that prefix. Allocation and usefulness comparisons
+  retain the original local direction. Only reached branches can score or train.
+  The model assumes unchanged lookup latency for the key mux, bank-to-slot
+  comparisons, priority selection and optional rank comparison.
+
+**Logical bits.** At F=8 the record contains valid, tag, 3 slot bits, a 3-bit
+counter and 2 U bits. Slot width is zero at F=1. Row widths 16/16/17/17/18/18
+give 17,408 tagged bits including 2,048 U bits. BIM adds 4,096 bits for
+21,504 array bits (2.625 KiB) in every policy. The selected direction ledger
+also includes 118 registered output bits and 653 other register bits, versus
+688 and 653 for G1. The bypass reuses its column ID for the stored slot.
+The 78-bit steering packet stays unchanged.
+
+The original start PC remains available through the bundle spills. After
+decode we charge one extra start slot per lane in the two decoded spills,
+each IQ record and each BTQ record whenever any active table uses start keys.
+At F=8, IQ=16, BTQ=16 this costs 3 × (16 + 16 + 16) = 144 bits once across
+levels. Longest and confidence reserve one local-direction bit per lane in
+the six fetch/decode spill bundles and per IQ entry (64 bits here). The BTQ
+conditional payload grows by one bit within the existing jump union width.
+Scores, source histograms, full alias shadows and simulator object references
+add no hardware storage. These are logical counts, with no timing or area claim.
+
+#### Reproduction
+
+From the repository root, the fixture emits a directed Spike-format trace
+and a YAML file derived from `config/independent.yaml`. The optional
+`--sglib-dir` uses the same prebuilt binary and region as the preceding
+qualification. Omit that option and the second run when those files are absent.
+
+```sh
+make sim-test
+py=python/system_level/.venv/bin/python
+$py python/system_level/tests/version_b_trace.py --events \
+  --sglib-dir build/simulation/trace_artifacts/benchmarks-embench-12/sglib-combined
+make sim-run CONFIG=build/simulation/vb.yaml RUN_NAME=tage-b-interior JOBS=4 NO_PLOTS=1
+make sim-run CONFIG=build/simulation/vb-sglib.yaml RUN_NAME=tage-b-sglib JOBS=4 NO_PLOTS=1
+for name in tage-b-interior tage-b-sglib; do
+  make sim-plots INPUT=build/simulation/single/$name/statistics.json PLOT_PRESET=essential
+done
+# One mixed-key example
+PYTHONPATH=python $py -m system_level simulate --config build/simulation/vb.yaml \
+  --architectures len5_ooo_commit@fe_tage_single_table_raw_longest__single_l0__l1_tage_fetch_start \
+  --name vb-mixed --no-plots
+# Optional 9 × 4 plus G1, regenerating the build-local YAML
+$py python/system_level/tests/version_b_trace.py --full
+make sim-run CONFIG=build/simulation/vb.yaml RUN_NAME=vb-full JOBS=4
+```
+
+Each standard matrix schedules 13 runs, reusing the bundle-key weak_alt_first
+result. The runner writes per-ID resolved YAML in `configs/point-0`, per-seed
+CSV, JSON and the storage scatter plot in `plots/independent`. Repeated run
+names gain a numeric suffix. With `--events`, check dynamic identities in
+each output directory, allowing for work-pointer retirement order.
+
+```python
+from pathlib import Path
+import json
+for name, length in (("tage-b-interior", 3585), ("tage-b-sglib", 3001)):
+    runs = list(Path("build/simulation/single", name, "individual_runs").rglob("*.json"))
+    assert len(runs) == 13
+    for path in runs:
+        r = json.loads(path.read_text())
+        assert r["committed"] == length
+        assert sorted(e["index"] for e in r["events"] if e["event"] == "commit") == list(range(length))
+```
+
+#### Bounded results
+
+Both matrices used seed 42, `len5_ooo_commit`, single-exit L0 (8 fully
+associative entries), single-exit L1 (128 sets × 2 ways), EBTB 64, a perfect
+I-cache and the widths above. D is the synthetic trace with 3,585 instructions.
+S is the available `sglib-combined` Spike window with 3,001 instructions,
+ending at the stop marker. No warm-up was excluded. All 26 runs passed the
+commit-index check. These single-seed results describe the two windows only.
+
+Each performance cell gives **cycles / IPC / committed conditional MPKI**.
+Redirects count L1 / predecode / backend events. Total logical model bits
+include the backend and the extra metadata column. The last three rows use
+weak_alt_first with the indicated start keys. All preceding rows use bundle keys.
+
+| Design | D | D redirects | S | S redirects | Bits | Extra |
+|---|---|---|---|---|---:|---:|
+| g1 | 14763 / 0.2428 / 151.74 | 0 / 954 / 1344 | 4634 / 0.6476 / 51.65 | 146 / 250 / 155 | 182765 | 0 |
+| raw_first | 14723 / 0.2435 / 150.91 | 0 / 949 / 1341 | 4729 / 0.6346 / 53.32 | 147 / 303 / 160 | 84915 | 0 |
+| raw_longest | 14409 / 0.2488 / 140.59 | 0 / 968 / 1304 | 4637 / 0.6472 / 51.65 | 137 / 281 / 155 | 84979 | 64 |
+| raw_confidence | 14300 / 0.2507 / 136.4 | 0 / 988 / 1289 | 4680 / 0.6412 / 53.32 | 134 / 295 / 160 | 84979 | 64 |
+| weak_alt_first | 14427 / 0.2485 / 139.19 | 0 / 1015 / 1299 | 4542 / 0.6607 / 49.98 | 141 / 275 / 150 | 84915 | 0 |
+| weak_alt_longest | 14556 / 0.2463 / 142.82 | 0 / 1019 / 1312 | 4561 / 0.658 / 50.32 | 143 / 275 / 151 | 84979 | 64 |
+| weak_alt_confidence | 14160 / 0.2532 / 130.26 | 0 / 1034 / 1267 | 4584 / 0.6547 / 50.98 | 139 / 241 / 153 | 84979 | 64 |
+| weak_u0_first | 14473 / 0.2477 / 140.86 | 0 / 1016 / 1305 | 4542 / 0.6607 / 49.98 | 141 / 275 / 150 | 84915 | 0 |
+| weak_u0_longest | 14384 / 0.2492 / 137.8 | 0 / 1015 / 1294 | 4561 / 0.658 / 50.32 | 143 / 275 / 151 | 84979 | 64 |
+| weak_u0_confidence | 14165 / 0.2531 / 131.1 | 0 / 1017 / 1270 | 4584 / 0.6547 / 50.98 | 139 / 241 / 153 | 84979 | 64 |
+| start l0_l1 | 13736 / 0.261 / 133.61 | 0 / 571 / 1279 | 4468 / 0.6717 / 48.32 | 272 / 235 / 145 | 85059 | 144 |
+| start tage | 14251 / 0.2516 / 132.5 | 0 / 1049 / 1275 | 4487 / 0.6688 / 48.65 | 159 / 262 / 146 | 85059 | 144 |
+| start all | 13665 / 0.2623 / 130.26 | 0 / 640 / 1267 | 4329 / 0.6932 / 45.65 | 261 / 198 / 137 | 85059 | 144 |
+
+For the directed trace, weak_alt_confidence had the highest bundle-key IPC.
+On S the two weak policies tied for the highest IPC with first. Enabling
+all start keys with weak_alt_first reduced S by 213 cycles, despite more L1
+corrections. Aligned L1 set use fell from 30 to 16 while interior L1 coverage
+rose from 44.3% to 58.4%. The direct-mapped EBTB had no measured ownership
+miss in either matrix. The split-target collision test exercises that path.
+
+<details>
+<summary>Local direction and exit decisions</summary>
+
+Multiple counts decisions with at least two local T candidates over finalized
+bundles with at least one eligible conditional and a usable lookup. Forced
+counts earlier T-to-NT overrides. Both include speculative work. Slot conflicts
+count same-tag, different-slot bank comparisons at conditional lookup.
+All other columns score only measured reached conditionals with direction
+metadata. Good/bad is the subset of forced decisions that helped/hurt.
+Weak counts weak provider disagreements with the raw alternate. Alt is correct
+over selected alternates. Errors are local/effective direction errors, excluding
+initialization fallback. A branch that actually takes ends outcome attribution.
+
+| Run | Design | Multiple | Forced | Good/bad | Weak | Alt | Errors | Slot conflicts |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| D | raw_first | 1494/4439 | 0 | 0/0 | 255 | — | 529/529 | 18780 |
+| D | raw_longest | 1714/4220 | 1273 | 25/17 | 216 | — | 500/492 | 17740 |
+| D | raw_confidence | 1264/4081 | 766 | 80/43 | 206 | — | 514/477 | 17017 |
+| D | weak_alt_first | 1413/4219 | 0 | 0/0 | 214 | 237/415 | 487/487 | 16422 |
+| D | weak_alt_longest | 1301/4191 | 1061 | 15/10 | 236 | 248/460 | 505/500 | 18048 |
+| D | weak_alt_confidence | 1331/4012 | 827 | 58/47 | 205 | 217/379 | 466/455 | 16623 |
+| D | weak_u0_first | 1376/4207 | 0 | 0/0 | 217 | 240/421 | 493/493 | 16955 |
+| D | weak_u0_longest | 1291/4136 | 1053 | 13/12 | 210 | 242/421 | 483/482 | 17583 |
+| D | weak_u0_confidence | 1315/4031 | 827 | 56/47 | 216 | 215/370 | 467/458 | 16636 |
+| D | start l0_l1 | 1277/4321 | 0 | 0/0 | 209 | 258/426 | 468/468 | 17878 |
+| D | start tage | 1701/4217 | 0 | 0/0 | 212 | 262/411 | 463/463 | 8755 |
+| D | start all | 1284/4244 | 0 | 0/0 | 214 | 268/431 | 456/456 | 7680 |
+| S | raw_first | 146/1323 | 0 | 0/0 | 54 | — | 158/158 | 1820 |
+| S | raw_longest | 132/1322 | 18 | 4/3 | 58 | — | 154/153 | 1710 |
+| S | raw_confidence | 124/1332 | 29 | 5/7 | 58 | — | 156/158 | 1867 |
+| S | weak_alt_first | 106/1333 | 0 | 0/0 | 72 | 88/146 | 148/148 | 1673 |
+| S | weak_alt_longest | 106/1341 | 5 | 1/0 | 71 | 83/141 | 150/149 | 1712 |
+| S | weak_alt_confidence | 104/1361 | 24 | 5/10 | 90 | 92/147 | 146/151 | 1678 |
+| S | weak_u0_first | 106/1333 | 0 | 0/0 | 72 | 88/146 | 148/148 | 1673 |
+| S | weak_u0_longest | 106/1341 | 5 | 1/0 | 71 | 83/141 | 150/149 | 1712 |
+| S | weak_u0_confidence | 104/1361 | 24 | 5/10 | 90 | 91/146 | 146/151 | 1678 |
+| S | start l0_l1 | 111/1314 | 0 | 0/0 | 91 | 105/158 | 142/142 | 2034 |
+| S | start tage | 132/1323 | 0 | 0/0 | 81 | 82/132 | 144/144 | 843 |
+| S | start all | 121/1292 | 0 | 0/0 | 66 | 96/135 | 134/134 | 852 |
+
+</details>
+
+<details>
+<summary>Entry mix and conflicts for weak_alt_first</summary>
+
+A/I denotes aligned/interior. Frequency is the share of accepted requests,
+including speculative work. L0/L1 hits divide usable hits by reached CFIs.
+TAGE hits divide provider hits by post-scrub conditional lookups, including
+speculation. Exit is the percentage of reached taken transfers predicted taken
+to the correct target. Sets count distinct L1 indices (L0 has one set). Rows
+list distinct readable TAGE rows in bank order. Replacements list L0/L1 row
+evictions then L0/L1 changes of exit within a row, attributed to the training
+request. T conflicts count occupied nonmatching tagged records across bank and
+conditional-slot comparisons, including the slot conflicts shown above.
+No BTB diagnostic partial-tag aliases were observed. All rates are percentages.
+
+| Run | Start keys | Entry | Requests | Frequency | L0/L1/TAGE hits | Exit | Sets | Rows | Replacements | T conflicts |
+|---|---|---|---:|---:|---|---:|---:|---|---|---:|
+| D | none | A | 9915 | 81.9 | 59.3/59.3/48.8 | 10.8 | 8 | 4/16/244/256/128/128 | 0/0/233/233 | 16742 |
+| D | none | I | 2189 | 18.1 | 24.5/24.5/65.9 | 86.1 | 2 | 4/16/235/255/128/128 | 0/0/405/405 | 3424 |
+| D | l0_l1 | A | 9202 | 77.5 | 75.2/75.2/48.0 | 10.1 | 8 | 4/16/247/256/128/128 | 0/0/155/155 | 16193 |
+| D | l0_l1 | I | 2676 | 22.5 | 90.2/90.2/56.1 | 90.4 | 4 | 4/16/242/256/128/128 | 0/0/44/44 | 4521 |
+| D | tage | A | 9792 | 82.2 | 58.7/58.7/38.3 | 11.2 | 8 | 8/30/229/256/128/128 | 0/0/241/241 | 16870 |
+| D | tage | I | 2126 | 17.8 | 25.0/25.0/86.5 | 92.4 | 2 | 6/16/223/256/128/128 | 0/0/397/397 | 2440 |
+| D | all | A | 9127 | 77.7 | 75.5/75.5/37.7 | 11.6 | 8 | 8/30/235/256/128/128 | 0/0/159/159 | 15147 |
+| D | all | I | 2622 | 22.3 | 94.0/94.0/77.6 | 93.5 | 4 | 6/16/236/256/128/128 | 0/0/24/24 | 2811 |
+| S | none | A | 1436 | 47.7 | 61.4/69.8/37.9 | 90.0 | 30 | 18/24/90/219/127/128 | 40/0/11/20 | 2011 |
+| S | none | I | 1574 | 52.3 | 42.6/44.3/52.1 | 68.8 | 18 | 19/28/131/217/128/128 | 17/0/32/39 | 971 |
+| S | l0_l1 | A | 1406 | 48.6 | 57.9/73.6/31.1 | 90.9 | 16 | 18/24/89/211/128/128 | 58/0/7/12 | 2040 |
+| S | l0_l1 | I | 1485 | 51.4 | 44.0/58.5/51.8 | 71.9 | 39 | 19/28/131/224/128/128 | 47/0/5/7 | 1209 |
+| S | tage | A | 1402 | 47.9 | 61.8/69.5/36.7 | 91.9 | 30 | 29/43/105/204/127/128 | 40/0/11/20 | 1165 |
+| S | tage | I | 1527 | 52.1 | 42.7/44.3/50.1 | 67.5 | 18 | 43/58/129/225/128/128 | 17/0/32/39 | 800 |
+| S | all | A | 1363 | 49.4 | 57.0/73.3/33.7 | 93.2 | 16 | 29/42/94/198/127/127 | 58/0/7/12 | 1200 |
+| S | all | I | 1398 | 50.6 | 43.9/58.4/51.6 | 72.5 | 39 | 43/59/125/225/128/128 | 47/0/5/7 | 848 |
+
+</details>
+
+The two-entry bypass is a material modeling limit. Across S, 27 provider
+writes differed from the fresh-state diagnostic (three in G1, 24 across the
+12 B runs). Seven BTQ drops occurred across S. Both counts were zero on D.
+The oracle neither corrects stale writes nor authorizes new ones. The focused
+tests cover the same-tag slot race inside and outside the window. The original
+278 tests and 15 follow-up tests passed. A 650-instruction seed-42 comparison
+against the pre-edit working tree at `31649e1171932d9a76ac9d5477f80a901e805fc3`
+matched cycle counts and full event streams for all 19 prior configurations
+in `independent.yaml`. This comparison checks simulator regression only.
+
+### Two-record Version B and Exit TAGE
+
+Select either family in `architectures.enabled` or pass its full ID to
+`--architectures`. Both use the same layout and PC suffixes as Version B.
+For example, this selects bundle keys for the first design and changes only
+the tagged key for the second.
+
+```yaml
+architectures:
+  enabled:
+    - basic_block_ooo_commit@fe_tage_two_record_raw_first__single_both
+    - basic_block_ooo_commit@fe_tage_exit__single_both__tage_fetch_start
+frontend:
+  fetch_width: 8
+```
+
+Both presets use the six reference banks (128/128/256/256/128/128 rows,
+histories 2/4/8/16/32/64, tags 7/7/8/8/9/9) and a full 256 × 8 × 2 BIM.
+Use the reference geometry explicitly for an older Version B control, as in
+[the study YAML](config/tage-b-embench-len5-eu-rob64-prf96.yaml).
+Each bank supplies one row at the existing lookup latency. The request PC
+and incoming history determine the saved coordinates, including after a
+redirect. The PC inputs are `fetch_pc >> 5` or `fetch_pc >> 2`. The BIM index
+and target path are unchanged. The parity, slot comparisons and longest-hit
+selection are assumed to fit the same cycle.
+
+**Two records.** `fe_tage_two_record` resolves the configured direction and exit
+policies (default `weak_alt_first`). Explicit `fe_tage_two_record_<direction>_<exit>`
+supports the same nine choices as Version B. In increasing history order, masks
+1, 2, 4, 3, 5, 6 select a record by parity of the masked physical slot. The
+parity recovers the lowest masked bit omitted from its two-bit code. Both
+records may hit, sharing one tag and one U. A same-tag empty record inherits U.
+An occupied collision requires U=0. Replacing the tag invalidates the entire
+old pair. Local decisions train each reached conditional even when path
+selection suppressed a local taken prediction.
+
+**Exit TAGE.** `fe_tage_exit` selects the longest tagged hit naming a conditional
+in the active suffix before a jump or fault. Confidence never gates a hit.
+The next eligible tag, or earliest BIM taken slot if absent, supplies the
+alternate. With no eligible hit BIM chooses the exit. Earlier branches predict
+NT. The resolving BTQ record carries the original bundle through
+`Fetched.source`, the physical slot, winning and alternate exits, and whether
+this is the last legal conditional. Each reached, admitted conditional trains
+BIM. Only the first actual taken branch, the predicted exit proving NT, or
+the final NT in a no-exit traversal trains the tagged banks. These cases
+are mutually exclusive on the delivered path. A shorter unresolved prefix
+produces no tagged update. BTQ confirmation, safe-head service and existing
+client completion enforce ordering and single service. Dropping that decisive
+record loses the update. Neither discarded records nor redirected requests
+can finish it on the original bundle's behalf.
+
+Confidence starts at 1, rises to 7 on a correct exit and drops once on error.
+At zero the provider switches to the known earlier taken exit at 1 regardless
+of U, or invalidates when no taken exit is known. Only a wrong prediction
+with an actual taken exit can allocate, using the ordinary longer-bank mask
+unless already retargeted. U changes only when exactly one of provider and
+alternate is proven correct. A truncated suffix cannot prove a later exit
+or no exit. Each bank retains two recent writes. They forward U across
+siblings and check tag and slot for provider updates. A zero-confidence
+invalidation remains visible only in that bounded bypass. Writes outside
+the window can still be stale. Backing-table hazard checks are diagnostic.
+
+**Logical storage in the limited comparison** includes 4,096 BIM bits in
+the array column. The six row widths include two U bits per tag. Two-record
+rows use tag width + 14 and the other two designs use tag width + 9.
+
+| Design | Direction arrays | Read outputs | Other direction registers | Extra snapshot per conditional | BTQ entry | Extra transport and BTQ bits |
+|---|---:|---:|---:|---:|---:|---:|
+| Version B | 21,504 | 118 | 653 | 0 | 103 | 144 |
+| Two-record | 26,624 | 148 | 653 | 74 | 159 | 5,776 |
+| Exit | 21,504 | 118 | 653 | 83 | 168 | 6,496 |
+
+The last column includes 144 start-slot bits in all three designs.
+Conservative delayed-write snapshots reserve six resident identities
+(tag plus four bits per bank) and two allocation U bits. Two-record saves
+group validity and the selected record's valid/code. Exit saves validity
+and physical slot, plus two optional exit IDs and a last-conditional flag.
+The charge is 64 lane records times snapshot width plus the actual widening
+of 16 BTQ unions. The BTQ column overlaps this total. The two-record test
+with 128 rows in every bank uses 20,992 array bits. These are model counts,
+with no area or timing inference.
+
+#### Limited cold comparison
+
+From the repository root, use the existing cached `symbols.txt`, Spike
+logs and ELFs in `build/simulation/trace_artifacts/benchmarks-tage-b-embench-len5-eu-rob64-prf96`.
+The wrapper bypasses the full-call firmware runner. It refuses an existing
+output directory. Use a fresh path for an intentional reproduction.
+
+```sh
+(cd python/system_level && PYTHONPATH=..:tests .venv/bin/python -B -m unittest $(printf 'test_%s ' record_tage version_b independent frontend decoupled tage_training predictor_hardware audit_corrections ebtb))
+timeout -s KILL 600s env PYTHONPATH=python python/system_level/.venv/bin/python -B -m system_level.limited_records --output build/simulation/limited-records-reproduction
+```
+
+The run under `build/simulation/limited-records` saved `samples.csv` and
+`status.json`. One worker processed all 39 samples in 23.23 seconds including
+setup. The wrapper stops at 590 seconds inside the 600-second deadline.
+No retries, detailed event logs, warm-up, fast-forward simulation or trace
+generation. Each cold input begins at the first cached `benchmark` call
+and stops at its return or 3,000 instructions. Each matched group reused
+seed 42, the same input and timing samples, block OoO commit, ROB 64,
+96 integer and 96 FP physical registers, single-exit bundle-key L0/L1,
+fetch-start tagged keys and one-cycle direction latency. Both direction
+models used raw/first. Contiguous published trace spans and matching
+input digests verified equal work across designs (34,168 commits each).
+
+**Preliminary results** in each cell follow Version B / two-record / Exit.
+Conditional MPKI uses all commits. Exit accuracy scores reached decisive
+requests with usable post-scrub metadata. Tag conflicts count occupied
+mismatches per bank read on conditional-bearing requests. Slot counts
+for the direction models count matching-tag wrong-slot comparisons per
+conditional. Exit instead counts matching tags naming an ineligible slot.
+Both conflict metrics include speculation. Redirects sum L1, final and
+backend events. BIM pairs give helpful and harmful override counts when
+only one exit choice was correct. A dash means no resolved comparisons.
+Unseen suffixes never supply a ground truth.
+
+| Benchmark | Commits | IPC | Cond. MPKI | Exit % | Tag conflicts | Slot conflicts | Redirects | BIM help∶harm |
+|---|---:|---|---|---|---|---|---|---|
+| aha-mont64 | 3000 | 0.7907/0.7907/0.8143 | 56.00/56.00/52.33 | 72.2/72.2/75.0 | 525/525/45 | 673/326/0 | 541/541/517 | 43∶42/43∶42/28∶10 |
+| crc32 | 3000 | 0.9960/0.9960/0.9960 | 0.67/0.67/0.67 | 100.0/100.0/100.0 | 0/0/0 | 0/0/0 | 5/5/5 | —/—/— |
+| cubic | 3000 | 1.3575/1.3575/1.3587 | 10.67/10.67/10.67 | 89.0/89.0/89.0 | 24/24/4 | 19/13/0 | 249/249/246 | 0∶1/0∶1/— |
+| edn | 3000 | 1.3870/1.3870/1.3870 | 2.67/2.67/2.67 | 99.3/99.3/99.3 | 0/0/0 | 0/0/0 | 29/29/29 | —/—/— |
+| matmult-int | 3000 | 1.8856/1.8856/1.8856 | 0.67/0.67/0.67 | 99.8/99.8/99.8 | 0/0/0 | 0/0/0 | 10/10/10 | —/—/— |
+| nettle-aes | 3000 | 1.1128/1.1128/1.0830 | 6.67/6.67/9.67 | 88.2/88.2/81.2 | 0/0/2 | 210/85/0 | 48/48/51 | 6∶2/6∶2/— |
+| nettle-sha256 | 3000 | 1.0608/1.0608/1.0608 | 3.33/3.33/3.33 | 66.7/66.7/66.7 | 0/0/0 | 0/0/0 | 17/17/17 | —/—/— |
+| nsichneu | 2184 | 0.2885/0.2885/0.2866 | 185.44/185.44/186.36 | 28.3/28.3/28.0 | 1542/1543/52 | 157/76/0 | 2087/2087/2100 | 2∶0/2∶0/— |
+| sglib-combined | 3000 | 0.8102/0.8062/0.7817 | 51.67/51.67/55.33 | 77.5/77.4/76.3 | 547/535/136 | 1027/504/0 | 518/534/572 | 29∶34/30∶37/18∶26 |
+| slre | 3000 | 0.9363/0.9363/0.9146 | 31.33/31.33/32.67 | 72.5/72.5/71.4 | 216/216/28 | 175/59/0 | 523/523/551 | 16∶5/16∶5/7∶0 |
+| st | 3000 | 0.9967/0.9967/0.9967 | 4.33/4.33/4.33 | 96.8/96.8/96.8 | 0/0/0 | 0/0/0 | 60/60/60 | 1∶2/1∶2/1∶2 |
+| statemate | 401 | 0.6499/0.6499/0.6499 | 67.33/67.33/67.33 | 48.4/48.4/48.4 | 3/3/0 | 1/0/0 | 91/91/91 | —/—/— |
+| ud | 1583 | 1.0006/1.0006/1.0360 | 49.27/49.27/46.11 | 65.2/65.2/68.1 | 22/22/1 | 25/14/0 | 226/226/204 | 8∶10/8∶10/6∶1 |
+
+Geometric IPC was 0.94329 / 0.94293 / 0.94128. Relative to Version B
+the others scored 0.99963× and 0.99787×. Pooled conditional MPKI was
+29.68 / 29.68 / 29.97. Exit accuracy was 3046/3965, 3044/3963 and
+3076/4005. The trace windows include initialization and two of the
+benchmarks have fewer than 40 scored exits. They cannot establish a
+steady-state ranking. The direction designs each flagged six provider
+writes differing from the diagnostic live state (four on sglib-combined,
+two on ud). Exit flagged zero identity mismatches, a narrower check that
+does not exclude stale confidence or U. No additional table read repairs
+these discrepancies.
+
+## Packed Exit TAGE
+
+Use `predictor.type: tage_exit` for the configurable model. The original
+`fe_tage_exit` remains reproducible as `tage_exit_legacy`. The packed model
+defaults to one way, longest history and conservative retargeting. The compact
+keys `ways`, `policy`, `retarget_policy` and `nt_mode` resolve under `frontend.tage` as
+`exit_tage_ways`, `exit_tage_policy`, `exit_tage_retarget_policy` and `exit_tage_nt_mode`.
+The following rules describe the default `taken_only` control. See
+[signed Exit TAGE](#signed-exit-tage) for the three experimental modes.
+
+Each history bank reads one row at the existing lookup latency. Its W ways are
+parallel independent records with valid, tag, physical exit slot, C and U.
+There are W parallel valid/tag checks and at most one match. A matching tag
+blocks duplicate installation even when the exit is outside the active suffix,
+past a mandatory jump or fault, or not decoded as a conditional. There is no
+direction field. Every valid eligible C from 1 to 7 predicts its stored exit.
+The provider overrides BIM, earlier branches predict NT and the suffix is cut.
+Rank by history alone, exact confidence then history, or confidence tier then
+history. Tiers group C values 1–2, 3–5 and 6–7. Earlier slot and then lower bank
+ID settle any ties. The next ranked candidate or earliest BIM-taken exit is
+the alternate. With no hit, BIM, jumps, RAS and normal fall-through still apply.
+
+At eight slots the hash input is the original request PC shifted by 5 for
+`bundle` or 2 for `fetch_start`. BIM and both BTB keys stay independent.
+For each table of 2^k sets the index XORs the low k input bits with k-bit
+folded incoming history. The tag XORs the next tag-width bits with history
+folded to that width. Halving the sets reduces k by one, so the index history
+fold narrows and the tag starts one PC bit lower. The tag history fold retains
+its width. Different-tag set misses are
+visible to the hardware. Equal partial tags from distinct contexts are
+indistinguishable. A diagnostic shadow of normalized PC and the bank's history
+window counts those aliases without steering selection or writes.
+
+Each conditional carries the saved provider, alternate, winner, last-conditional
+flag and table evidence from its dynamic fetch. Normal BTQ ownership and safe
+confirmation still gate updates. Each reached admitted branch trains BIM.
+The first taken conditional, a predicted exit resolving NT, or the final
+reached NT when no exit was taken decides tagged training once. A dropped
+deciding record loses that update. Canceled or younger squashed entries cannot
+substitute for it. A later request has its own snapshot. Truncation provides
+negative feedback but cannot establish an unseen later alternate or fall-through.
+
+- Correct providers increment C up to 7. Wrong providers decrement once.
+  U saturates at 0 and 3, increasing only on a provider-only win and decreasing
+  only on an alternate-only win. Two wrong exits, agreement and unresolved
+  comparisons leave U alone.
+- With a different confirmed taken exit, exhaustion always switches the same
+  tag and way to the new slot at C=1. Balanced also switches at C≤2 and U=0.
+  Aggressive also switches at any C with U=0. These tests use forwarded values
+  before feedback. The original prediction's U update survives the switch.
+  Without a replacement exit, exhaustion invalidates the way.
+- Only a wrong prediction with a known taken exit can allocate. Retargeting
+  skips allocation. Eligible longer histories, or all banks on a miss, use
+  the existing masked bank choice. Each row nominates its first invalid way,
+  then its first U=0 way. New tags start at C=1 and U=0. No replacement pointer
+  is needed. Failed allocation after a provider can clear the nominated U in
+  each higher blocked row, excluding matching tags. The existing miss policy
+  does not clear other banks without a provider.
+- One read and one write address per table per cycle. Read-old snapshots hold
+  through stalls. Writes mask one way or individual U bits. Periodic maintenance
+  clears one U plane across all ways in one row write and defers to training.
+  The timing model assumes parallel comparison and ranking fit the existing stage.
+- The two-entry per-bank bypass forwards by row and way. Each in-flight snapshot
+  has a stale flag per bank. Installs, slot changes, invalidations, U maintenance
+  and loss of bypass evidence mark matching outstanding rows. Training suppresses
+  stale provider, victim and clear writes in that bank. This conservative guard
+  can skip a safe write when another way changed. It requires comparators and
+  saved indices, with no new SRAM read or generation array.
+
+### Logical cost
+
+The full BIM uses 4,096 bits. Add `sets × ways × (tag_bits + 9)` per bank. Each
+8-bit-tag row reads 17, 34 or 68 bits. Original, half and quarter depths at 1,
+2 and 4 ways respectively all give 21,504 bits. Two ways at original depths give
+38,912. These are logical capacities with no macro rounding or timing estimate.
+
+For the measured geometries, one way needs 44 set bits and zero way bits
+across the six banks. Two ways need 38 set bits and six way bits. Both add six
+stale bits to 83 existing snapshot bits, giving 133 per conditional, plus three
+request slot bits after compaction. There is no additional request ID or policy
+state. The ledger charges 64 frontend/IQ lanes and 16 BTQ entries, including
+480 stale bits. Each selected BTQ slot is 218 bits. Extra pipeline and queue
+metadata together cost 10,496 bits against the compact non-record layout,
+including 1,888 extra BTQ bits after accounting for union slack. Relative to
+legacy Exit the increase is 4,000 bits. Both have 310 tagged bypass bits.
+Direction SRAM held outputs including BIM cost 118 / 220 bits and other direction
+registers including bypass cost 653 / 637 bits for one / two ways.
+
+### Preliminary cold comparison
+
+Use only the bounded runner for this study. It checks the three profiles
+against the old study configuration, reads cached traces from
+`build/simulation/trace_artifacts/benchmarks-tage-b-embench-len5-eu-rob64-prf96`
+and never invokes Spike. It limits the entry search to 500,000 cached records,
+starts cold at the first benchmark call and stops on return or 3,000 commits.
+It validates contiguous block publication against the same input stream.
+The output directory must be fresh. The commands below run from the repo root.
+
+```sh
+export PYTHONPATH=python
+py=python/system_level/.venv/bin/python
+cfg=python/system_level/config/exit-limited.yaml
+PYTHONPATH=python:python/system_level/tests "$py" -B -m unittest test_record_tage test_version_b test_independent test_frontend test_decoupled test_predictor_hardware test_tage_training test_exit_packed test_profiles test_audit_corrections test_integration test_matrix test_reporting
+timeout -s KILL 600s bash -ec '
+  "$1" -B -m system_level.limited_records --config "$2" --dry-run
+  "$1" -B -m system_level.limited_records --config "$2" --output build/simulation/limited-exit
+' _ "$py" "$cfg"
+```
+
+The 39 samples ran in 23.36 seconds, 28 seconds including setup and previews.
+One worker ran three consecutive samples per workload, seed 42, zero warm-up,
+no event logs, no retries or incomplete samples. The 13 pairs of comparisons
+matched program digests and committed counts, 34,168 instructions per design.
+The study fixes basic-block OoO commit, the previous ROB64 and 96+96 register
+settings, single-exit bundle-keyed L0 and L1, fetch-start tagged lookups and
+conservative training. A, B and C below are one-way longest, two-way longest
+and two-way tier. Full per-sample counters and resolved settings are in
+`samples.csv` and the profile JSON files alongside `status.json`.
+
+| Benchmark | Commits | IPC A / B / C | B/A | C/B | Conditional MPKI A / B / C | Exit accuracy (%) A / B / C |
+|---|---:|---|---:|---:|---|---|
+| aha-mont64 | 3000 | 0.8058 / 0.8324 / 0.8324 | 1.0330 | 1.0000 | 54.33 / 49.67 / 49.67 | 73.96 / 76.28 / 76.28 |
+| crc32 | 3000 | 0.9960 / 0.9960 / 0.9960 | 1.0000 | 1.0000 | 0.67 / 0.67 / 0.67 | 100.00 / 100.00 / 100.00 |
+| cubic | 3000 | 1.3587 / 1.3587 / 1.3587 | 1.0000 | 1.0000 | 10.67 / 10.67 / 10.67 | 89.05 / 89.05 / 89.05 |
+| edn | 3000 | 1.3870 / 1.3870 / 1.3870 | 1.0000 | 1.0000 | 2.67 / 2.67 / 2.67 | 99.29 / 99.29 / 99.29 |
+| matmult-int | 3000 | 1.8856 / 1.8856 / 1.8856 | 1.0000 | 1.0000 | 0.67 / 0.67 / 0.67 | 99.79 / 99.79 / 99.79 |
+| nettle-aes | 3000 | 1.0830 / 1.0830 / 1.0830 | 1.0000 | 1.0000 | 9.67 / 9.67 / 9.67 | 81.20 / 81.20 / 81.20 |
+| nettle-sha256 | 3000 | 1.0608 / 1.0608 / 1.0608 | 1.0000 | 1.0000 | 3.33 / 3.33 / 3.33 | 66.67 / 66.67 / 66.67 |
+| nsichneu | 2184 | 0.2866 / 0.2866 / 0.2866 | 1.0000 | 1.0000 | 186.36 / 186.36 / 186.36 | 27.98 / 27.98 / 27.98 |
+| sglib-combined | 3000 | 0.7754 / 0.7768 / 0.7768 | 1.0018 | 1.0000 | 56.00 / 56.00 / 56.00 | 75.96 / 76.03 / 76.03 |
+| slre | 3000 | 0.9146 / 0.9146 / 0.9146 | 1.0000 | 1.0000 | 32.67 / 32.67 / 32.67 | 71.38 / 71.38 / 71.38 |
+| st | 3000 | 0.9967 / 0.9967 / 0.9967 | 1.0000 | 1.0000 | 4.33 / 4.33 / 4.33 | 96.77 / 96.77 / 96.77 |
+| statemate | 401 | 0.6499 / 0.6499 / 0.6499 | 1.0000 | 1.0000 | 67.33 / 67.33 / 67.33 | 48.39 / 48.39 / 48.39 |
+| ud | 1583 | 1.0360 / 1.0360 / 1.0360 | 1.0000 | 1.0000 | 46.11 / 46.11 / 46.11 | 68.13 / 68.13 / 68.13 |
+
+| Metric | A | B | C |
+|---|---:|---:|---:|
+| Geometric mean IPC | 0.93993 | 0.94242 | 0.94242 |
+| Pooled conditional MPKI | 30.204 | 29.794 | 29.794 |
+| Correct exits / decided requests | 3067/4004 | 3078/4001 | 3078/4001 |
+| Occupied different-tag misses / queried banks | 286/42780 | 476/42438 | 476/42438 |
+| Diagnostic partial aliases / ineligible slots | 30/0 | 9/9 | 9/9 |
+| Blocked allocations | 0 | 0 | 0 |
+| Exhaustion / early retargets | 1/0 | 1/0 | 1/0 |
+| Invalidations | 70 | 65 | 64 |
+| Suppressed provider writes / allocations | 10/0 | 6/0 | 6/0 |
+| Selected C counts, 1 through 7 | 345,99,57,23,29,26,25 | 320,124,83,35,16,13,18 | 319,124,83,35,16,14,18 |
+| Tier vs longest exit disagreements / multiple hits | 0/30 | 0/9 | 0/9 |
+| Confidence vs longest exit disagreements / multiple hits | 0/30 | 0/9 | 0/9 |
+| BIM overrides helpful / harmful / compared | 51/40/92 | 63/41/105 | 63/41/105 |
+| Unresolved BIM comparisons | 44 | 39 | 39 |
+| L1 / final / backend redirects | 351/3088/1038 | 342/3077/1024 | 342/3077/1024 |
+
+MPKI uses committed instructions. Exit and BIM accuracy use reached outcomes
+only. Missing comparisons are blank in CSV and unavailable for rates.
+Bank conflicts, C and disagreements count speculative eligible-request lookups.
+Disagreements compare slots on the same snapshot. Policies may select different
+providers for the same slot. Confidence ranking here is a diagnostic, with no
+separate timed run.
+
+The paired geometric IPC ratios were 1.002642 for B/A and 1.000000 for C/B.
+Only aha-mont64 and sglib-combined finished sooner. The former accounted for all
+14 fewer conditional misses. The latter had nine fewer L1 redirects. Halving
+sets also changed the hash. The 256-cycle BIM initialization limited both
+configurations even though the smaller tagged banks finished earlier. These
+short cold samples cannot separate associativity from hashing or establish a
+steady-state winner.
+
+### Signed Exit TAGE
+
+Choose `predictor.nt_mode` in the shared defaults, a named profile or a sweep.
+The [dry-run YAML](config/exit-nt-modes.yaml) covers all twelve mode/way pairs
+at **fixed sets**. Its 1, 2 and 4 way capacities including BIM are 21,504,
+38,912 and 73,728 bits. Only the [three-profile limited YAML](config/exit-nt-limited.yaml)
+selects the timed, equal-capacity comparison. Each uses the same predictor type.
+
+| Mode | Negative hit at physical slot s |
+|---|---|
+| `taken_only` (default) | Unsigned C, original rules above |
+| `prefix_nt` | Suppress BIM through s, then take the first remaining BIM exit |
+| `slot_nt` | Suppress s only, including when BIM selects an earlier branch |
+| `bundle_nt` | Suppress all conditional exits, ignoring the anchor on lookup |
+
+Predecode supplies the entire eligible conditional suffix up to the first jump
+or fault. A nonnegative C selects its eligible slot. Prefix and slot hits also
+require an eligible anchor. A negative bundle hit requires at least one
+conditional. When no conditional wins, the mandatory boundary or normal
+fall-through still applies. Lookup and training retain the original request
+coordinates and incoming history. Interior entry does not renumber slots.
+
+The three signed modes interpret the same three C bits as two's complement.
+C=0 predicts weakly taken and C=−1 predicts weakly NT. The way valid bit
+controls invalidation. Confidence is C+1 for taken and −C for NT, so the
+pairs (0, −1), (1, −2), (2, −3), (3, −4) rank equally at levels 1 through 4.
+Tiers group levels 1, 2 and 3–4. The provider and alternate each apply
+their own decision to the full BIM vector before delivery. Only their effective
+exits need to survive selection. Signed reinforcement saturates at +3 and −4.
+A proven error weakens C one step toward the boundary between −1 and 0.
+Balanced and aggressive use forwarded pre-update U and confidence, with the
+same early-retarget rules as above. At a direction crossing, install the
+proven correction at its weakest state or invalidate if none is known.
+A sign flip invalidates outstanding row evidence just like a slot change.
+
+A commit-safe deciding branch proves all earlier eligible branches of this
+request fell through. An earlier taken outcome supplies 0. A predicted exit
+resolving NT supplies −1 for prefix or slot mode. Bundle mode requires the
+original last-conditional marker too. A later redirected request supplies no
+evidence. Missing markers cannot establish whole-bundle NT. A provider is
+graded only on covered slots. An unreached slot has unknown feedback. A
+correct prefix still gains C and can gain U over an alternate inside that
+prefix even when a later BIM prediction misses. A separate final mistake can
+allocate once in a longer history bank. The original BTQ decision gate still
+handles drops and squashes.
+
+In the directed `0x103c0` fixture, eligible and BIM-taken masks are both
+`0x88`. Slot 3 at `0x103cc` resolves NT. Prefix mode allocates bank 0,
+slot 3, C=−1 and U=0. Repeating the request with the same history gives
+effective mask `0x80` and selects slot 7 at `0x103dc`. Bundle mode has
+insufficient evidence and leaves the row empty.
+
+Signed mode adds zero persistent bits, snapshot bits, bypass bits or request
+IDs. The existing provider C carries sign. The eligibility and suppressed BIM
+masks are combinational. Timing assumes the masking and priority selection
+fit the same stage. Equal-budget two-way indexing removes one set bit per
+bank, changes the row history fold and moves the tag slice down one bit.
+Quarter depths remove two. Both keep the tag width and tag fold unchanged.
+
+#### Reproduction from the repository root
+
+```sh
+export PYTHONPATH=python
+py=python/system_level/.venv/bin/python
+cfg=python/system_level/config
+PYTHONPATH=python:python/system_level/tests "$py" -B -m unittest test_exit_signed test_record_tage test_version_b test_independent test_frontend test_decoupled test_predictor_hardware test_tage_training test_exit_packed test_profiles test_audit_corrections test_integration test_matrix test_reporting
+"$py" -B -m system_level --dry-run --config "$cfg/exit-nt-modes.yaml"
+timeout -s KILL 600s bash -ec '
+  "$1" -B -m system_level.limited_records --config "$2" --dry-run
+  "$1" -B -m system_level.limited_records --config "$2" --output build/simulation/limited-exit-nt-reproduction
+' _ "$py" "$cfg/exit-nt-limited.yaml"
+```
+
+#### Historical cold results with zero reserved
+
+These measurements predate the weak-taken zero encoding. Signed profile
+fingerprints now distinguish the new counter rules from these older runs.
+
+The runner processed 39/39 samples serially in 23.36 seconds (30 seconds
+including preview and setup), seed 42, no warm-up, one-cycle direction lookup.
+It used the same cached ELF/trace inputs and 64-entry ROB block backend as the
+earlier limited study. All three input digests and contiguous published counts
+matched per benchmark. The control matched every common numerical field in
+the earlier limited one-way results. No benchmark sweep ran.
+
+A/B/C below denote taken-only 1 way, prefix 1 way and prefix 2 ways with
+half the sets. The last column shows misses on actual taken + actual NT.
+Each profile committed 34,168 instructions.
+
+| Benchmark | Commits | IPC A / B / C | B vs A | C vs B | Misses A / B / C |
+|---|---:|---|---:|---:|---|
+| aha-mont64 | 3000 | 0.8058 / 0.7905 / 0.7862 | -1.90% | -0.55% | 60+103 / 89+80 / 97+72 |
+| crc32 | 3000 | 0.9960 / 0.9960 / 0.9960 | +0.00% | +0.00% | 2+0 / 2+0 / 2+0 |
+| cubic | 3000 | 1.3587 / 1.3575 / 1.3526 | -0.09% | -0.36% | 2+30 / 3+29 / 3+30 |
+| edn | 3000 | 1.3870 / 1.3870 / 1.3870 | +0.00% | +0.00% | 4+4 / 4+4 / 4+4 |
+| matmult-int | 3000 | 1.8856 / 1.8856 / 1.8856 | +0.00% | +0.00% | 1+1 / 1+1 / 1+1 |
+| nettle-aes | 3000 | 1.0830 / 1.1257 / 1.1257 | +3.94% | +0.00% | 11+18 / 8+9 / 8+9 |
+| nettle-sha256 | 3000 | 1.0608 / 1.0608 / 1.0608 | +0.00% | +0.00% | 5+5 / 5+5 / 5+5 |
+| nsichneu | 2184 | 0.2866 / 0.2902 / 0.2919 | +1.26% | +0.59% | 19+388 / 19+383 / 20+379 |
+| sglib-combined | 3000 | 0.7754 / 0.7922 / 0.7889 | +2.17% | -0.42% | 58+110 / 77+83 / 75+85 |
+| slre | 3000 | 0.9146 / 0.9080 / 0.9135 | -0.73% | +0.61% | 22+76 / 29+71 / 29+69 |
+| st | 3000 | 0.9967 / 0.9967 / 0.9967 | +0.00% | +0.00% | 5+8 / 5+8 / 5+8 |
+| statemate | 401 | 0.6499 / 0.6499 / 0.6499 | +0.00% | +0.00% | 11+16 / 11+16 / 11+16 |
+| ud | 1583 | 1.0360 / 1.0000 / 0.9931 | -3.47% | -0.69% | 27+46 / 41+40 / 43+38 |
+
+| Metric | A | B | C |
+|---|---:|---:|---:|
+| Geometric IPC | 0.93993 | 0.94065 | 0.94005 |
+| Pooled conditional MPKI | 30.204 | 29.940 | 29.823 |
+| Misses on actual T / NT | 227 / 805 | 294 / 729 | 303 / 716 |
+| Correct exits / decisions | 3067 / 4004 | 3040 / 3968 | 3031 / 3955 |
+| Negative allocations / retargets | 0 / 0 | 637 / 67 | 629 / 65 |
+| Selected negative hits / speculative lookups | 0 / 7130 | 1209 / 7095 | 1274 / 7048 |
+| BIM exit overrides helped / hurt / compared | 51 / 40 / 92 | 93 / 88 / 183 | 99 / 99 / 203 |
+| Unresolved BIM exit comparisons | 44 | 26 | 21 |
+| Blocked allocations | 0 | 0 | 0 |
+| Suppressed provider writes / allocations | 10 / 0 | 70 / 5 | 78 / 3 |
+| Correct-path BTQ drops | 22 | 28 | 30 |
+| L1 / final / backend redirects | 351 / 3088 / 1038 | 337 / 3049 / 1029 | 345 / 3061 / 1025 |
+
+The paired geometric IPC ratios were 1.000762 B/A and 0.999359 C/B.
+B removed 76 NT misses but added 67 taken misses. Positive saturation also
+changed from 7 to 3. C changes both associativity and indexing. Cold startup
+dominates some windows. Only 4,373 of 5,106 reached conditionals had direction
+metadata. The short matmult-int window had no negative hits. Per-benchmark
+comparisons without observations are blank in `samples.csv`. A zero count
+means no such event occurred. No steady-state gain is established.
+
+#### Interpreting earlier BIM counts separately
+
+The earlier 32-entry ROB, two-ALU study measured 62,958 reached conditionals
+with direction metadata in each design. The prior per-instruction comparison
+used each slot's saved raw BIM bit versus the effective delivered direction.
+Raw BIM errors equal final errors plus helpful flips minus harmful flips.
+Version B gave 5,193 + 6,173 − 2,166 = 9,200. Exit gave
+8,184 + 3,539 − 2,684 = 9,039. The new `bp_slot_bim_*` counters record this
+population directly. Whole-exit comparisons use different denominators and
+exclude unresolved suffixes.
+
+The saved summaries show 834 vs 674 correct-path BTQ drops, 24,926 vs
+24,979 BIM bypass hits, 7,517 vs 6,482 stale snapshots and 3,261 vs 1,672
+updates using stale values after bypass misses. Different recovery timing
+changes which counter writes reach subsequent lookups. These activity counts
+include warm-up boundary effects and all-CFI drops. They cannot attribute
+each of the 161 errors to specific writes. No long run was repeated.
+
 ## Retirement and recovery
 
 - **Normal OoO** accepts consecutive ready entries from the ROB head into the commit stage, up to the configured width.
@@ -225,7 +1278,7 @@ Basic-block OoO commit invalidates younger work at detection before any of that 
 
 With event logging enabled, `commit_accept` records conventional ROB handoff, `commit` records architectural retirement, and `mispredict` and `backend_flush` record branch detection and flush. `commit_stage_occupancy` samples accepted entries awaiting retirement. `rob_reuse_delayed_cycles` counts dispatch stalls on slots handed off in the same cycle. LEN5 reports `rob_clear_wait_cycles` for a blocked clear cursor and `rob_clear_cdb_bypasses` for advances enabled by the current broadcast. `recovery_pending_cycles` counts cycles awaiting a backend flush. `recovery_wait_for_rob_head_cycles` counts only those cycles with older instructions still in the ROB. `recovery_detection_to_flush` gives the delay for each branch that reaches the head, and `recovery_pending_rob_occupancy` samples outstanding entries during the wait. `recovery_dispatch_extra_delay` measures how long dispatch takes to resume after the frontend timer expires.
 
-## Frontend and branch prediction
+## Frontend and branch prediction (legacy configuration)
 
 The optional cycle-level frontend replaces the abstract `branch.misprediction_probability` and `branch.recovery_latency` model with real fetch, prediction and refill timing. It is off by default, so existing configurations and results are unchanged. Enable it for every architecture with `frontend.enabled: true`, or per architecture with a variant name such as `basic_block_ooo_commit@tage` in `architectures.enabled`. A variant is a configuration overlay of the `frontend`, `simulation`, `execution`, `basic_block`, `memory` and `branch` sections and always enables the frontend. Define your own under `frontend.variants`, or use a built-in one:
 
@@ -277,11 +1330,73 @@ Backend recovery follows the existing commit policies. The conventional ROBs det
 | `gshare_len5`, `tage_len5` | L0 BTB | L1 BTB + bimodal | Early direction; GShare/TAGE corrects it later (below) |
 | `ideal` | Correct-path oracle | | Oracle |
 
-The L0 is a register-based, set-associative BTB with direction counters and the configured replacement. The L1 BTB is a set-associative SRAM with short target offsets plus a direct-mapped extended-target table, so partial tags and extended-target overwrites can produce wrong targets. Both can be keyed per slot or per fetch block. Each stage's prediction arrives at its own latency. A later stage that changes the followed exit or target redirects fetch and kills all younger bundles. GShare and TAGE lookups start when the instruction response arrives (`start: response`) or in parallel with the I-cache (`start: pc`). The final prediction waits for both the lookup and predecode. Predecode identifies conditional branches, JAL/JALR, calls, returns and coroutine swaps; computes direct targets; removes predictions on non-control slots; and selects the oldest reachable taken control-flow instruction. A JALR without a target falls through.
+The L0 is a register-based, set-associative BTB with direction counters and the configured replacement. The L1 BTB is a set-associative SRAM with short target offsets plus a direct-mapped extended-target table. Both have per-fetch-block rows with separate instruction columns by default. The per-slot organization remains available for modeling alternatives. Short targets can alias on partial tags. An extended reference whose full bundle owner, way or slot differs from the current occupant misses and leaves the corresponding L0 evidence available. Each stage's prediction arrives at its own latency. A later stage that changes the followed exit or target redirects fetch and kills all younger bundles. GShare and TAGE lookups start when the instruction response arrives (`start: response`) or in parallel with the I-cache (`start: pc`). The final prediction waits for both the lookup and predecode. Predecode identifies conditional branches, JAL/JALR, calls, returns and coroutine swaps; computes direct targets; removes predictions on non-control slots; and selects the oldest reachable taken control-flow instruction. A JALR without a target falls through.
 
 The speculative global history is updated in fetch order at the final stage, one bit per conditional branch (`per_branch`, alias `full`) or one per bundle (`per_bundle`, alias `bundle`; nothing without a conditional branch, otherwise 1 if one is predicted taken). A lookup that started before older bundles finalized used stale history. `history.stale_policy: relookup` re-reads the tables with the repaired history (a history-only correction); `use_stale` keeps the prediction and counts it. Backend recovery restores the branch's own history plus its actual outcome.
 
-#### Decoupled LEN5 prediction (`gshare_len5`, `tage_len5`)
+### EBTB configuration and paired experiments
+
+The L0 and L1 `offset_bits` settings count signed **byte** displacement bits and default to 13. The usable aligned interval is −4096 through +4092 bytes. The model subtracts and adds modulo 2⁶⁴ and requires four-byte target alignment. The L1 `extended_entries` setting is independent of both short offset widths. Set it to zero to disable the EBTB. Set `extended_offset_bits` to `full` for the RTL's absolute 64-bit target or give a signed byte width from 2 through 64. A compressed extended target is relative to its instruction PC. If the selected representation cannot hold a resolved target, the existing L1 column is cleared and any other columns in that row are preserved. Replacement overwrites only the indexed EBTB cell. Owners of old references then fail the lookup. A stale EBTB cell still occupies its SRAM row until overwritten, as in RTL.
+
+Set `l1_btb.rtl_compatible: true` for finite power-of-two sets and ways and an EBTB depth of zero or a power of two no larger than the set count. This mode uses bundled rows, round-robin replacement (`fifo`), a one-cycle 1R1W read captured at request time, read-old on simultaneous training and lookup, and the L1 column counter with a saved value and two recent writes. The separate simulator BIM continues to serve as the TAGE base in this mode. Existing flexible configurations can still choose capacities such as `unlimited`, different replacement, per-slot rows, latency and port counts. Their L1 lookup is scheduled by the existing latency model. An early RAS access configuration remains available for experiments. The RTL uses predecode access, where the model applies the JALR immediate to the full RAS address, clears bit zero and validates alignment before falling back to compatible L1 or L0 evidence.
+
+Spike traces retain the instruction encoding and the trace successor. For direct branches and JAL, training decodes the potential target from the instruction even when the branch fell through. A taken successor can supply a target if the encoding is unavailable. A record without either source skips target-table training and increments `btb_training_unknown_target`. Direction training still takes place. For Spike traces, a conditional whose destination equals fall-through has an ambiguous outcome because both paths have the same successor. Synthetic workloads may still use synthetic predecode targets for timing. Missing targets are excluded from the displacement distribution and reported separately.
+
+`config/ebtb.yaml` runs 42 points across `gshare_len5` and `tage_len5` using the same LEN5 OoO commit backend, traces and paired seeds. Each predictor has one disabled baseline and twenty enabled points crossing depths 16, 32, 64 and 128 with 21-, 24-, 32-, 40-bit displacements and the full address. Both short offsets are 13 bits and the RAS, BTQ, target geometry and training policy stay fixed within each predictor's sweep. The Embench configuration uses the existing timed `benchmark()` region after warm-up.
+
+```sh
+source private/init.sh
+make sim-run-benchmarks CONFIG=python/system_level/config/ebtb.yaml RUN_NAME=ebtb JOBS=2 NO_PLOTS=1
+make sim-plots INPUT=build/simulation/benchmarks/ebtb/summary.json
+```
+
+The runner writes per-benchmark reports, `summary.json` and the normal CSV tables. Plots in `plots/ebtb/` show each workload and a suite aggregate using equal-weight means of the benchmark seed means. The depth plot reuses the single disabled baseline for each width. Rates with no observations are left blank. Coverage uses the 64-entry full-target run when available. It counts aligned known targets that fit each candidate width, including targets that never reached training due to BTQ pressure. Raw `target_displacement:<kind>` histograms use a signed minimum-width bucket (negative keys represent negative displacements) and a separate `misaligned` bucket. The four kinds are `branch`, `jal`, `jalr` and `ret` (including pop-then-push RAS hints).
+
+The `ebtb_*` counters separate lookup requests, extended candidates, owner hits/misses, occupied-owner mismatches, writes, first allocation, overwrite, owner replacement and same-index read/write collisions. Range rejection rate is rejected writes divided by aligned far-target training attempts. EBTB target accuracy compares the taken L1 extended candidate with the traced successor. RAS served fallbacks and retained taken L0 predictions after EBTB misses are reported separately. Occupancy reports occupied cells and utilization is average occupancy divided by depth. `ebtb_reads_per_cycle` gives activity independently of occupancy. Compare these metrics with the usual BTQ drop rate and confirmation/residence latency samples to distinguish target range, collisions and delayed training.
+
+### Final branch predictor optimization experiments
+
+Choose `frontend.l1_btb.extended_owner` from `full` (default), `l1` or `physical`. The last two require `l1_btb.rtl_compatible: true`. The `l1` mode compares the partial L1 tag as well as the residual set, way and slot. The `physical` mode compares only the residual set, way and slot. Row replacement clears every old column and a far publication updates both tables at one edge. This allows physical ownership to use the L1 match and removes the EBTB valid bits from the optimized hardware estimate. The simulator stores full source identity for attribution. Physical ownership never uses it to select a prediction. `extended_offset_bits: 64` is an arithmetic displacement. `extended_offset_bits: full` is an absolute target. On high-source aliases, the relative target moves with the lookup PC.
+
+| Config under `python/system_level/config/` | Paired comparison |
+|---|---|
+| `bp-a.yaml` | Full, L1-precision and physical ownership with absolute and modular-relative formats |
+| `bp-b.yaml` | Disabled and 16/32/64/128 entries, with 21/24/32/40/64-bit relative or full absolute |
+| `bp-c.yaml` | 64 vs 128 L1 sets, with matching 16- and 64-entry EBTBs |
+| `bp-d.yaml` | Fetch/issue widths 8/8, 8/4, 4/4 and 1/1 with predictor row counts fixed |
+| `bp-e.yaml` | GShare, T4, T6, doubled-row T6 and T8 with 128/256-bit additional history windows |
+| `bp-combined.yaml` | Three representative geometry and target-format combinations |
+
+Run from the checkout root. Each YAML selects the timed Embench `benchmark()` call. Startup runs as warm-up. A bounded startup experiment uses a copy with `workload.region: main` and `INSTRUCTIONS=1200`; the timed region intentionally runs through its return. Choose `BENCHMARKS` explicitly to limit an expensive run.
+
+```sh
+source private/init.sh
+for group in a b c d e combined; do
+  make sim-run-benchmarks CONFIG="python/system_level/config/bp-${group}.yaml" \
+    RUN_NAME="bp-${group}" BENCHMARKS="wikisort picojpeg nsichneu statemate crc32" JOBS=1 NO_PLOTS=1 || break
+  make sim-plots INPUT="build/simulation/benchmarks/bp-${group}/summary.json" || break
+done
+```
+
+Plots are under `plots/bp_optimization/<group>/<benchmark>/` and `<group>/aggregate/`. Bars retain the full architecture variant as the grouping key, and the aggregate averages the workloads shared by all variants. Capacity scans keep relative 64 and absolute separate. The central area versus IPC plot marks the non-dominated points. Area charts report the low, central and high assumptions independently.
+
+`ebtb_physical_conflicts` counts occupied owner misses with different physical coordinates. `ebtb_source_alias_hits` counts accepted predictions whose full source differs. `ebtb_alias_final_wrong` counts wrong alias targets still selected after predecode/RAS on the correct path. The narrower `ebtb_alias_wrong_vs_full_fallback` counts cases where the RAS/BTB-selected alias survived and the L0 or sequential fallback would have matched the trace. It is a one-prediction counterfactual, without replaying the different downstream trajectory. Referenced occupancy counts residents whose column is still extended; orphaned occupancy is written residents minus referenced residents. Both use cycle-weighted sampling.
+
+For finite RTL-compatible hierarchical geometries the detailed result includes `predictor_hardware.layouts`. `current` uses the production RTL declarations at that geometry, including the 10-bit L0 and full-source absolute EBTB. `optimized` uses physical ownership and the selected target width. `selected` uses the configured ownership and prices any additional full-source bits in the inline BTQ. The `btq` section includes current, prior inline, proposed, conservative with ROB index, and selected layouts. The simulator keeps its existing abstract BTQ semantics and resolves training information from the trace. This estimator describes hardware, independently of Python object sizes. `frontend.hardware` optionally specifies whether to account for decode and commit spills and a longer history ring using `decode_spill`, `commit_spill` and `history_bits`.
+
+Each layout reports disjoint array bits, held read-output bits and other registers, plus the grouping by predictor, frontend, BTQ, RS and recovery. Array entries and width include maskable TAGE tags/counters and usefulness separately. `predictor_area.scenarios.{low,central,high}` overrides `sram_bit`, `sram_fixed`, `rf_bit`, `rf_fixed`, `reg_bit` and the additional `control` fraction. Override memory rounding through `predictor_area.sram_min_depth`, `rf_min_depth` and `width_quantum`. Coefficients and outputs are in µm². The defaults reproduce the architectural sensitivity model for 65 nm and are engineering assumptions. [Architecture and area methodology](../../BRANCH_PREDICTOR_METADATA_OPTIMIZATION.md)
+
+The new YAMLs enable `frontend.tage.rtl_compatible` for TAGE. It uses the RTL bundle-PC hash, per-lane columns, weak-provider alternate, a bundle-wide 8-bit LFSR allocation mask, saved provider/alternate decisions for usefulness, a saved BIM counter with two-entry forwarding, and periodic single-row/single-plane aging. The bank list supports up to eight power-of-two depths and optional per-bank `counter_bits` and `useful_bits` overriding table-wide defaults. TAGE `tables[].entries` are rows. BIM and bundled GShare `entries` are flat counters, so use rows × fetch width. The RTL-oriented frontend starts a synchronous direction lookup at raw memory response acceptance. It holds the response through predecode backpressure. During initialization, lookup validity and training readiness follow the scrub duration of each array. A TAGE bank ages one row and one usefulness plane every 2,048 cycles after that bank's scrub. The LFSR advances on each accepted lookup. Exploratory configurations without the RTL-compatible frontend retain the older early lookup and replay scheduler.
+
+BTQ resolution, observation and irrevocable safety are separate. Conventional out-of-order commit advances safety only across the actual committed prefix, including older instructions without BTQ records. Basic-block publication advances safety after ordered publication. An eligible head can write L0 and L1 while the direction client waits for maintenance. Those writes complete once. Admission then uses the available credit including a same-cycle pop. Set `frontend.btq.allocation_width` to override the RTL-profile default from the branch unit's issue width. The ordinary queue-full drop remains independent of execution, commit and recovery.
+
+The compatible frontend needs an instruction word, an ELF supplying it or an explicit static target for a direct CFI. Synthetic generation supplies its own PC+16 destination. Spike successor-only traces cannot disambiguate a conditional whose target equals fall-through unless the outcome is known independently, such as a branch comparing a register with itself. The simulator counts ambiguous measured records in `bp_ambiguous_branch_direction` and excludes them from directional accuracy. In the absence of direction evidence the replay proceeds with the fall-through outcome.
+
+Set `frontend.hardware.history_capacity` to a power of two to override the automatically sized diagnostic history ring. Zero selects automatic sizing. The shadow records finite-address aliasing and compares lookup, recovery, confirmed and training windows with the integer model. Training checks a pre-edge window. Positive `bp_ring_overwritten:*` or training/recovery mismatch counts require investigation before interpreting the run. A lookup can see a raw ring bit that was repaired while direction logic still carries speculative history pending recovery. The shadow tracks this difference separately. It does not replace the predictor's functional history snapshots.
+
+Prediction accuracy counts use retiring or published dynamic CFIs in the measured trace region. Cycle-based activity, including lookups, ownership failures, maintenance and speculative RAS activity, follows the cycle boundary. EBTB availability, early selection and final source counts are separate. Range rejection rate uses aligned far training requests. Ownership rates use extended lookup candidates. D-group issue comparisons pin CDB and commit at four and report effective widths. Plotting partitions the optimization panels by sweep and SMT context. For a comparison without access-dependent instruction-memory random draws, set `frontend.icache.perfect: true` in a copy of the experiment. Equal random seeds otherwise pair initial random streams, and different speculative requests advance those streams differently.
+
+## Decoupled LEN5 prediction (`gshare_len5`, `tage_len5`)
 
 These models use exactly the tables, sizes, ports and latencies of `gshare` and `tage`; only history generation and lookup scheduling differ. L0, L1, the bimodal table and the RAS run in the early frontend as before. Predecode (the RTL early-jump unit, after the answer spill cell) generates the speculative history once per bundle, from the predecoded conditional branches up to the first predicted-taken control-flow instruction, with the directions available then: a GShare/TAGE response computed with this bundle's incoming history, otherwise the L0/L1 + bimodal prediction, or the bimodal entry for a branch that neither BTB holds. JAL, JALR, calls and returns append no bits. In bundle mode the bit is attributed to the bundle's last delivered conditional branch, so it is counted once even when the bundle spans several basic blocks. Predecode never waits for GShare/TAGE.
 

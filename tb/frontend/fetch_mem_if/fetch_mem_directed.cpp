@@ -24,7 +24,7 @@ static const char* titles[]={
     "flush with a buffered result and a returning younger request",
     "reset with completed-full and mixed pending/completed requests",
     "repeated full-ring reuse with distinct metadata and faults"};
-static void live(Offer& o,const Config& c){for(unsigned k=0;k<c.lanes;++k)o.predictions[k].hit=false;o.mask=request_mask(o.start,o.predictions,c);}
+static void live(Offer& o,const Config& c){for(unsigned k=0;k<c.lanes;++k)o.predictions[k].hit=false;o.mask=raw_request_mask(o.start,c);}
 static void single(Simulator& s,const Offer& o){s.tick(&o,false);s.tick();s.drain();}
 static Offer full(Simulator& s,bool first_error=false,bool early_head=false){
     const auto c=s.config();auto a=s.offer(0x100,0,first_error?c.mask():0,0);live(a,c);
@@ -60,10 +60,10 @@ static void scenario(Simulator& s,unsigned n){const auto c=s.config();
     case 1:{s.tick();auto a=s.offer(0);single(s,a);s.reset();single(s,s.offer(0x100));break;}
     case 2:{for(unsigned k=0;k<12;++k){Stimulus x;x.inputs.consumer_ready=k%2;x.inputs.grant=k%3;x.inputs.mask=c.mask();x.inputs.response.errors=c.mask();for(unsigned j=0;j<c.lanes;++j){x.inputs.predictions[j]={UINT64_MAX-j,UINT64_C(0x1234567800000000)+k,true,true};x.inputs.response.words[j]=0xffffffff;x.inputs.response.causes[j]=31;}s.step(x);}break;}
     case 3:single(s,s.offer(0x100,2));break;
-    case 4:{auto a=s.offer(0x100);for(unsigned k=0;k<24;++k){a.predictions[0].target=0x800+k*4;a.predictions[0].hit=k&1;a.predictions[0].taken=k&2;a.mask=request_mask(a.start,a.predictions,c);s.tick(&a,false,true,false);}single(s,a);break;}
+    case 4:{auto a=s.offer(0x100);for(unsigned k=0;k<24;++k){a.predictions[0].target=0x800+k*4;a.predictions[0].hit=k&1;a.predictions[0].taken=k&2;a.mask=raw_request_mask(a.start,c);s.tick(&a,false,true,false);}single(s,a);break;}
     case 5:for(unsigned k=0;k<c.lanes;++k){auto a=s.offer(0x400+k*4);live(a,c);single(s,a);}break;
-    case 6:for(unsigned lane=0;lane<c.lanes;++lane)for(unsigned pred=0;pred<4;++pred){auto a=s.offer(0x800);live(a,c);a.predictions[lane].hit=pred&2;a.predictions[lane].taken=pred&1;a.mask=request_mask(a.start,a.predictions,c);single(s,a);}break;
-    case 7:for(unsigned start=0;start<c.lanes;++start)for(unsigned variant=0;variant<5;++variant){auto a=s.offer(0x1000+start*4);for(unsigned k=0;k<c.lanes;++k){a.predictions[k].hit=true;a.predictions[k].taken=variant==0?false:variant==1?true:k%2==0;a.predictions[k].target=variant==4?0x2000:0x3000+k*16;}a.mask=request_mask(a.start,a.predictions,c);single(s,a);}break;
+    case 6:for(unsigned lane=0;lane<c.lanes;++lane)for(unsigned pred=0;pred<4;++pred){auto a=s.offer(0x800);live(a,c);a.predictions[lane].hit=pred&2;a.predictions[lane].taken=pred&1;a.mask=raw_request_mask(a.start,c);single(s,a);}break;
+    case 7:for(unsigned start=0;start<c.lanes;++start)for(unsigned variant=0;variant<5;++variant){auto a=s.offer(0x1000+start*4);for(unsigned k=0;k<c.lanes;++k){a.predictions[k].hit=true;a.predictions[k].taken=variant==0?false:variant==1?true:k%2==0;a.predictions[k].target=variant==4?0x1ffc:0x1800+k*16;}a.mask=raw_request_mask(a.start,c);single(s,a);}break;
     case 8:{auto a=s.offer(0x100),b=s.offer(0x208,2);a.latency=7;b.latency=3;s.tick(&a,false);s.tick(&b,false);for(unsigned k=0;k<5;++k)s.tick(nullptr,false);s.drain();break;}
     case 9:pipe(s,12);break;
     case 10:pipe(s,80);break;
@@ -73,7 +73,7 @@ static void scenario(Simulator& s,unsigned n){const auto c=s.config();
     case 14:{auto a=s.offer(0x100,1),b=s.offer(0x200,3);a.latency=4;s.tick(&a,false);s.tick(&b,false);for(unsigned k=0;k<12;++k){Stimulus x=s.environment().compose(nullptr,s.cycles(),true,false);for(unsigned j=0;j<c.lanes;++j)x.inputs.predictions[j]={0xffff0000+k*64+j*4,UINT64_MAX-k-j,bool(k&1),bool(k&2)};s.step(x);}s.drain();break;}
     case 15:for(unsigned k=0;k<c.lanes;++k){auto a=s.offer(0x100,0,1u<<k,1);live(a,c);single(s,a);}break;
     case 16:for(unsigned k=0;k<c.lanes;++k){auto a=s.offer(0x200,0,1u<<k,0);live(a,c);single(s,a);}break;
-    case 17:for(unsigned start=0;start<c.lanes;++start){auto a=s.offer(0x400+start*4,0,c.mask(),0);for(unsigned k=0;k<c.lanes;++k){a.memory_data.causes[k]=k&1;a.predictions[k].hit=false;}a.mask=request_mask(a.start,a.predictions,c);single(s,a);}break;
+    case 17:for(unsigned start=0;start<c.lanes;++start){auto a=s.offer(0x400+start*4,0,c.mask(),0);for(unsigned k=0;k<c.lanes;++k){a.memory_data.causes[k]=k&1;a.predictions[k].hit=false;}a.mask=raw_request_mask(a.start,c);single(s,a);}break;
     case 18:for(unsigned k=0;k<12;++k){auto a=s.offer(0x100+k*c.bytes(),0,k%3?c.mask():0,k&1);live(a,c);single(s,a);}break;
     case 19:full(s,true);for(unsigned k=0;k<36;++k)s.tick(nullptr,true,false);s.drain();break;
     case 20:{auto a=s.offer(0x100,0,c.mask(),0);live(a,c);s.tick(&a,false);auto b=s.offer(0x200);s.tick(&b);auto d=s.offer(0x300,0,c.mask(),1);live(d,c);s.tick(&d);s.drain();break;}
@@ -106,7 +106,7 @@ static void scenario(Simulator& s,unsigned n){const auto c=s.config();
     case 35:late(s);single(s,s.offer(0x800));break;
     case 36:{auto a=s.offer(0x100);Stimulus x;x.malformed=true;x.question="FQ02";x.reason="raw-flush";x.request_id=a.id;x.start=a.start;x.inputs.flush=x.inputs.fetch_valid=x.inputs.grant=true;x.inputs.predictions=a.predictions;x.inputs.mask=a.mask;x.inputs.consumer_ready=false;s.step(x);s.reset();single(s,s.offer(0x800));break;}
     case 37:{Stimulus x;x.malformed=true;x.question="FM18:unsolicited";x.inputs.response_valid=true;x.inputs.response.errors=c.mask();s.step(x);s.reset();auto a=s.offer(0x100),b=s.offer(0x200);s.tick(&a,false,false);s.tick(&b,false,false);auto d=s.offer(0x300);x=Stimulus{};x.malformed=true;x.question="FM18:overcapacity";x.inputs.fetch_valid=x.inputs.grant=true;x.request_id=d.id;x.start=d.start;x.inputs.predictions=d.predictions;x.inputs.mask=d.mask;x.inputs.consumer_ready=false;s.step(x);s.reset();single(s,s.offer(0x800));break;}
-    case 38:{for(unsigned mask=0;mask<=c.mask();++mask){auto a=s.offer(0x100,mask,c.mask(),31);a.mask=mask;for(unsigned k=0;k<c.lanes;++k){a.predictions[k].pc=0x1234567800000001+37*k;a.predictions[k].target=UINT64_MAX-k;}single(s,a);}break;}
+    case 38:{for(unsigned mask=0;mask<=c.mask();++mask){auto a=s.offer(0x100,mask,c.mask(),31);a.mask=mask;for(unsigned k=0;k<c.lanes;++k){a.predictions[k].target=a.predictions[k].pc-4096+4*k;}single(s,a);}break;}
     case 39:late(s);s.tick(nullptr,false,false,false,"branch");single(s,s.offer(0x800));break;
     case 40:{pipe(s,16);s.tick(nullptr,false,false,false,"branch");s.tick(nullptr,false,false,false,"exception");pipe(s,16);const auto& n=s.state();if(n.totals.accepted!=n.totals.delivered+n.totals.canceled)throw std::logic_error("FM07: completed directed obligations do not conserve");break;}
     case 41:completed_full(s,0x2000);release_full(s,0x3000);break;

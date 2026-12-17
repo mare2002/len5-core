@@ -1,13 +1,14 @@
 from copy import deepcopy
+from concurrent.futures import Future
 import csv
 import json
 from pathlib import Path
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from system_level.analysis import experiments
 from system_level.config import ARCHITECTURES, configure
-from system_level.parallel import available_cpus, worker_count
+from system_level.parallel import available_cpus, run_jobs, worker_count
 from system_level.plots import plot
 from system_level.results import benchmark_summary, save_benchmarks, save_experiment
 from system_level.simulator import Simulator
@@ -17,6 +18,26 @@ from test_integration import temporary_build
 
 
 class ParallelTests(unittest.TestCase):
+    def test_wait_timeouts_do_not_overfill_pending_jobs(self):
+        jobs = {i: i for i in range(10)}
+        queue_sizes = []
+
+        def submit(execute, job):
+            future = Future()
+            future.set_result(execute(job))
+            return future
+
+        def wait(pending, **_):
+            queue_sizes.append(len(pending))
+            return (set(), set(pending)) if len(queue_sizes) <= 3 else (set(pending), set())
+
+        pool = Mock()
+        pool.submit.side_effect = submit
+        with patch("system_level.parallel.wait", side_effect=wait):
+            result = run_jobs(jobs, lambda job: job, pool, workers=2)
+        self.assertEqual(queue_sizes, [4, 4, 4, 4, 4, 2])
+        self.assertEqual(result, jobs)
+
     def requests(self, workers):
         cfg = configure({"smt": {"mode": "both", "workloads": {
             "thread_0": {"name": "long", "instructions": 35}, "thread_1": {"name": "short", "instructions": 12}}},

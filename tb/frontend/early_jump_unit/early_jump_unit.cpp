@@ -50,26 +50,27 @@ int main() {
                 auto& p=predicted.inputs.predictions[lane]; p.hit=p.taken=true;
                 for(uint64_t target:{p.pc+8,p.pc+0x100}) {
                     p.target=target; const auto selection=m.select(predicted.inputs);
-                    require(selection.correction.known && selection.correction.value==0
-                        && selection.correction.evidence=="D","EQ04 approved suppression ignores taken JAL target equality");
-                    require(selection.offered==Operation::Push,"EQ04 suppression does not remove approved call operation");
+                    require(selection.correction.known && selection.correction.value==(target!=p.pc+8)
+                        && selection.correction.evidence=="D","a learned JAL target must match the decoded successor");
+                    require(selection.offered==Operation::Push,"the call pushes independently of correction");
                 }
                 p.taken=false;
-                require(m.select(predicted.inputs).correction.value==1,"not-taken JAL hit still needs correction under existing contract");
+                const bool leaves_sequential=p.pc+8!=predicted.inputs.predictions[width-1].pc+4;
+                require(m.select(predicted.inputs).correction.value==leaves_sequential,"not-taken JAL follows the sequential path");
                 p.hit=false; p.taken=true;
-                require(m.select(predicted.inputs).correction.value==1,"raw taken on a miss is not approved suppression");
+                require(m.select(predicted.inputs).correction.value==leaves_sequential,"raw taken on a miss follows the sequential path");
             }
             for(unsigned lane=0;lane<width;++lane) {
                 auto s=bundle(cfg,0x100+4*lane); s.inputs.words[lane]=jal(1,8); edge(m,s,1);
                 require(m.state().predictive.top().value==0x104+4*lane,"call own PC+4, no bundle-relative error");
-                auto excluded=bundle(cfg,0x200); excluded.inputs.words[0]=jalr(0,5,0); edge(m,excluded,2);
+                auto excluded=bundle(cfg,0x200); excluded.inputs.words[0]=jalr(0,2,0); edge(m,excluded,2);
                 require(m.state().predictive.top().value==0x104+4*lane,"D excluded JALR leaves P intact");
                 auto ret=bundle(cfg,0x300); ret.inputs.words[0]=jalr(0,1,0); const auto s0=m.select(ret.inputs);
                 require(s0.target.known && s0.target.value==0x104+4*lane,"return uses pre-acceptance top"); edge(m,ret,3);
             }
             edge(m,reset); edge(m,Stimulus{});
             auto a=bundle(cfg,0x104); a.inputs.words[1%width]=jal(1,8); if(width==1) a.request_pc=0x104;
-            a.inputs.mask=request_mask(a.request_pc,a.inputs.predictions,cfg); edge(m,a,4);
+            a.inputs.mask=request_mask(a.request_pc,cfg); edge(m,a,4);
             auto confirm=Stimulus{}; confirm.inputs.call_confirm=true; confirm.inputs.link=0xabc; edge(m,confirm,5);
             require(m.state().confirmed.top().value==0xabc && m.state().predictive.top().value!=0xabc,"confirmed does not duplicate into predictive");
             auto f=Stimulus{}; f.inputs.flush=true; f.reason="misprediction"; edge(m,f,6);
@@ -98,12 +99,22 @@ int main() {
             for(unsigned lane=0;lane<width;++lane) {
                 auto b=bundle(cfg,0x400+4*lane);
                 for(auto& p:b.inputs.predictions) p.hit=p.taken=true;
-                require(request_mask(b.request_pc,b.inputs.predictions,cfg)==(1u<<lane),"inclusive first taken and start exclusion");
+                require(request_mask(b.request_pc,cfg)==(cfg.all_lanes() & ~((1u<<lane)-1)),"raw mask retains suffix after a learned exit");
                 for(auto& p:b.inputs.predictions) { p.hit=true; p.taken=false; }
-                require(request_mask(b.request_pc,b.inputs.predictions,cfg)==(cfg.all_lanes() & ~((1u<<lane)-1)),"NT is not prediction absence or cutoff");
+                require(request_mask(b.request_pc,cfg)==(cfg.all_lanes() & ~((1u<<lane)-1)),"NT is not prediction absence or cutoff");
             }
         }
         Config cfg; cfg.lanes=2; Environment env(cfg);
+        {
+            ReferenceModel predecode(cfg,Contract{});
+            auto fetch=bundle(cfg,0x100);
+            fetch.inputs.words[0]=jal(1,8);
+            fetch.inputs.words[1]=jal(5,8);
+            fetch.inputs.fault_mask=1;
+            const auto selected=predecode.select(fetch.inputs);
+            require(selected.retained==1 && selected.target.value==0x104 && !selected.final_taken &&
+                    selected.offered==Operation::None,"a fetch fault keeps its lane and cuts younger RAS hints");
+        }
         auto s=bundle(cfg,0x100,env.allocate_bundle()); s.campaign=Campaign::Architectural;
         s.requested_cycle=0; s.available_cycle=2; s.inputs.words[0]=jal(1,8);
         env.request(s);
@@ -147,8 +158,10 @@ int main() {
             Config cfg; cfg.lanes=2; Environment causal(cfg); ReferenceModel m(cfg,Contract{});
             Stimulus reset; reset.inputs.rst_n=false; edge(m,reset); edge(m,Stimulus{});
             auto oldest=bundle(cfg,0x100,causal.allocate_bundle()); oldest.campaign=Campaign::Architectural;
-            oldest.inputs.words[0]=jal(1,8); oldest.inputs.predictions[0]={0x100,0x900,true,true};
-            oldest.inputs.mask=request_mask(oldest.request_pc,oldest.inputs.predictions,cfg); oldest.available_cycle=2;
+            oldest.inputs.words[0]=jalr(1,2,0); oldest.inputs.predictions[0]={0x100,0x900,true,true};
+            oldest.rs1_value[0]=oldest.executed_target[0]=0x108;
+            oldest.executed_taken[0]=oldest.execution_known[0]=true;
+            oldest.inputs.mask=request_mask(oldest.request_pc,cfg); oldest.available_cycle=2;
             causal.request(oldest); causal.validate(oldest,2); auto t=m.plan(oldest,2); causal.consume(oldest,t,2); m.rising_edge(t);
             const auto older_id=causal.pending(4).at(0).id;
             auto younger=bundle(cfg,0x200,causal.allocate_bundle()); younger.campaign=Campaign::Architectural;

@@ -1,0 +1,15 @@
+CAPI=2:
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+name: polito:len5:tb-fetch-pkg:0.1.0
+description: Fetch prediction verification helpers
+filesets:
+  helpers:
+    depend:
+    - polito:len5:packages
+    files:
+    - tb_fetch_pkg.sv
+    file_type: systemVerilogSource
+targets:
+  default:
+    filesets:
+    - helpers

@@ -23,15 +23,18 @@ def configuration():
              metadata_depth=int(os.environ.get('MEM_DEPTH', '2'),0),request_skip=selected['FETCH_REQ_SPILL_SKIP'],answer_skip=selected['FETCH_ANS_SPILL_SKIP'],
              cause_bits=architecture['EXCEPT_TYPE_LEN'],iq=selected['IQ_DEPTH'],rob=selected['ROB_DEPTH'],branch_capacity=selected['BU_RS_DEPTH'],alu_capacity=selected['ALU_RS_DEPTH'])
     c['initial']=selected['BPU_INIT_C2B']
+    c['drain_on_flush']=int(selected['FETCH_MEM_DRAIN_ON_FLUSH'])
     if (c['metadata_depth'],c['request_skip'],c['answer_skip'],c['ras_depth'])!=(2,1,0,4) or c['hlen']<=c['issue_bits'] or not 2<=c['hlen']<=16 or not 1<=c['btb_bits']<=16 or boot%4:
         raise ValueError('FE01/FEQ11: unsupported selected timing/predictor configuration')
     return c
 
 def sources():
     paths=set((ROOT/'rtl/packages').glob('*.sv*'))
-    paths.update([ROOT/'scripts/gen-memory-map.py', ROOT/'scripts/sim/config-args.sh', ROOT/'tb/config/len5_config_probe.sv', ROOT/'tb/tb_bare.sv', ROOT/'tb/packages/tb_config_pkg.sv'])
-    paths.update((ROOT/'rtl/frontend').glob('*.sv'))
-    for name in ['modn_counter','modn_counter_updown','completion_fifo','spill_cell_flush','spill_cell_flush_cu','prio_enc']:
+    paths.update([ROOT/'scripts/gen-memory-map.py', ROOT/'scripts/sim/config-args.sh', ROOT/'tb/config/len5_config_probe.sv', ROOT/'tb/tb_bare.sv', ROOT/'tb/packages/tb_config_pkg.sv',
+                  ROOT/'tb/packages/tb_fetch_pkg.sv', ROOT/'tb/packages/tb_fetch_pkg.core'])
+    paths.update((ROOT/'rtl/frontend').rglob('*.sv'))
+    paths.add(ROOT/'tb/memory/sram_1r1w.sv')
+    for name in ['modn_counter','modn_counter_updown','completion_fifo','spill_cell_flush','spill_cell_flush_cu','prio_enc','prio_enc_multi']:
         paths.add(ROOT/('rtl/common/'+name+'.sv'))
     for name in ['pc_gen/pc_gen_model','early_jump_unit/early_jump_model','early_jump_unit/early_jump_instructions','fetch_mem_if/fetch_mem_model']:
         for suffix in ['.hh','.cpp']: paths.add(HERE.parent/(name+suffix))

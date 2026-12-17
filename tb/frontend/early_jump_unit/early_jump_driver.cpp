@@ -7,14 +7,35 @@
 #include <verilated_fst_c.h>
 #include <filesystem>
 #include <inttypes.h>
+#include <iterator>
 namespace len5::early {
+// Kind metadata carried by the standalone test port. This comes from the
+// independent instruction decoder and is supplied with each generated hit.
+static unsigned prediction_kind(uint32_t word) {
+    switch(decode(word).kind) {
+    case Kind::Branch: return 1;
+    case Kind::Call:
+    case Kind::Jal: return 2;
+    case Kind::Return:
+    case Kind::Jalr: return 3;
+    default: return 0;
+    }
+}
 void Simulator::drive(const Inputs& i) {
     dut_->rst_ni=i.rst_n; dut_->flush_i=i.flush; dut_->instr_valid_i=i.valid; dut_->issue_ready_i=i.ready;
     dut_->call_confirm_i=i.call_confirm; dut_->ret_confirm_i=i.ret_confirm;
     dut_->res_link_addr_i=i.link; dut_->early_jump_target_i=i.feedback; dut_->valid_instr_i=i.mask;
+    dut_->ras_action_id_i=next_action_;
+    dut_->ras_safe_frontier_i=safe_frontier_;
+    dut_->ras_restore_i=0;
+    dut_->ras_restore_sp_i=0;
+    dut_->ras_restore_count_i=0;
+    dut_->ras_restore_top_i=0;
+    dut_->ras_restore_top_valid_i=0;
     dut_->pred_hit_i=0; dut_->pred_taken_i=0;
     for(unsigned k=0;k<config_.lanes;++k) {
         dut_->words_i[k]=i.words[k]; dut_->pred_pc_i[k]=i.predictions[k].pc; dut_->pred_target_i[k]=i.predictions[k].target;
+        dut_->pred_kind_i[k]=prediction_kind(i.words[k]);
         dut_->pred_hit_i|=unsigned(i.predictions[k].hit)<<k; dut_->pred_taken_i|=unsigned(i.predictions[k].taken)<<k;
     }
 }
@@ -28,8 +49,8 @@ Inputs Simulator::read_inputs() const {
     return i;
 }
 Outputs Simulator::read_outputs() const {
-    Outputs o; o.early=dut_->early_jump_valid_o; o.mem_flush=dut_->mem_flush_o; o.base=dut_->early_jump_base_o;
-    o.offset=dut_->early_jump_offs_o; o.mask=dut_->valid_instr_o;
+    Outputs o; o.early=dut_->redirect_valid_o; o.mem_flush=dut_->discard_younger_o; o.redirect_pc=dut_->redirect_pc_o;
+    o.mask=dut_->valid_instr_o;
     for(unsigned k=0;k<config_.lanes;++k) o.predictions[k]={dut_->issue_pc_o[k],dut_->issue_target_o[k],bool((dut_->issue_hit_o>>k)&1),bool((dut_->issue_taken_o>>k)&1)};
     return o;
 }
@@ -54,8 +75,8 @@ Simulator::Simulator(const RunOptions& options,int argc,char** argv):options_(op
     TB_CONFIG("LEN5_MULTIPLE_ISSUES=%u RAS_DEPTH=%u XLEN=%u instruction_bytes=%u (source/elaboration verified)",config_.lanes,config_.depth,config_.xlen,config_.instruction_bytes);
     TB_CONFIG("Configuration source=%s fingerprint=%s",config_.source.c_str(),config_.fingerprint.c_str());
     TB_CONFIG("PRG seed: %" PRIu64 "; contract=%s; log level=%u",options.seed,options.contract.json().c_str(),logger.getLogLvl());
-    TB_CONFIG("Approved D: x1 JAL push; exact 0x00008067 pop; other JAL/JALR RAS no-op; independent confirmed/predictive histories");
-    TB_CONFIG("EQ04 RET suppression and EQ07 confirm-before-restore are approved D; EQ05 lifecycle, EQ08 exception survival and remaining EQ questions retain I/Q provenance");
+    TB_CONFIG("Raw fetch suffix, decoded CFI successors, and x1/x5 RAS hints");
+    TB_CONFIG("Legacy confirm stimuli still exercise the historical recovery contract pending checkpoint-port migration");
     TB_CONFIG("Cycle: zero-based consuming rising edge including reset; logger timestamp: context tick");
     TB_CONFIG("Reports=%s/report.json coverage.json samples.jsonl; waves=%s",directory.c_str(),options.waves?"ENABLED":"DISABLED");
 }
@@ -73,13 +94,13 @@ void Simulator::sample(const Stimulus& stimulus,const State& previous,const Tran
             s.actual.early=false; injected=true;
         } else if(injection=="false-jal" && stimulus.inputs.valid && s.expected.early.known && !s.expected.early.value && s.expected.selection.lane<0) {
             s.actual.early=true; injected=true;
-        } else if((injection=="immediate" || injection=="lane") && s.expected.offset.known && s.expected.selection.instruction.kind!=Kind::Return) {
-            if(injection=="immediate") s.actual.offset^=4; else s.actual.base^=4; injected=true;
+        } else if((injection=="immediate" || injection=="lane") && s.expected.redirect_pc.known && s.expected.selection.instruction.kind!=Kind::Return) {
+            s.actual.redirect_pc^=4; injected=true;
         } else if(injection=="target" && s.expected.selection.lane>=0 && s.expected.predictions[s.expected.selection.lane].target.known) {
             s.actual.predictions[s.expected.selection.lane].target^=4; injected=true;
         } else if((injection=="predictive" || injection=="confirmed" || injection=="restore" || injection=="return")
-            && s.expected.selection.instruction.kind==Kind::Return && s.expected.offset.known) {
-            s.actual.offset^=4; injected=true;
+            && s.expected.selection.instruction.kind==Kind::Return && s.expected.redirect_pc.known) {
+            s.actual.redirect_pc^=4; injected=true;
         } else if(injection=="arbitration" && s.expected.mask.known && s.expected.selection.lane>=0) {
             s.actual.mask^=1; injected=true;
         }
@@ -87,7 +108,7 @@ void Simulator::sample(const Stimulus& stimulus,const State& previous,const Tran
     }
     scoreboard_->sample(s);
 }
-void Simulator::step(Stimulus s) {
+Transition Simulator::step(Stimulus s) {
     if(cycles_>=options_.max_cycles) throw Timeout("Simulation timeout expired. Exiting...");
     if(dut_->clk_i) throw std::logic_error("input setup requires clock low");
     const State previous=model_->state();
@@ -98,7 +119,41 @@ void Simulator::step(Stimulus s) {
     try { environment_->validate(s,cycles_); } catch(const EnvironmentError& e) {
         throw EnvironmentError(std::string(e.what())+" scenario="+s.scenario+" cycle="+std::to_string(cycles_));
     }
+    if(s.campaign==Campaign::Architectural && (s.inputs.call_confirm || s.inputs.ret_confirm))
+        s.confirmation_bundle=environment_->instruction(s.confirmation_id).bundle_id;
     const auto transition=model_->plan(s,cycles_);
+    const bool owned_checkpoint=s.campaign==Campaign::Architectural || s.owned_checkpoint;
+    if(!s.inputs.rst_n) {
+        next_action_=0;
+        safe_frontier_=UINT64_MAX;
+        ras_actions_.clear();
+    } else if(owned_checkpoint) {
+        if(s.inputs.call_confirm != s.inputs.ret_confirm) {
+            const auto action=ras_actions_.find(s.confirmation_bundle);
+            if(action==ras_actions_.end()) throw EnvironmentError("confirmed RAS action has no accepted owner");
+            safe_frontier_=action->second;
+            ras_actions_.erase(ras_actions_.begin(),std::next(action));
+        }
+        const auto& confirmed=transition.next.confirmed;
+        if(s.inputs.flush && confirmed.known) {
+            // The independent backend supplies only the compact saved top.
+            // The DUT must keep any older surviving cells itself.
+            dut_->ras_restore_i=1;
+            dut_->ras_restore_sp_i=confirmed.top_slot;
+            dut_->ras_restore_count_i=confirmed.entries.size();
+            dut_->ras_restore_top_i=confirmed.entries.empty()?0:confirmed.entries.back().address;
+            dut_->ras_restore_top_valid_i=!confirmed.entries.empty() && confirmed.entries.back().valid;
+            ras_actions_.clear();
+            next_action_=safe_frontier_+1;
+        }
+        dut_->ras_safe_frontier_i=safe_frontier_;
+    }
+    if(transition.accepted && transition.speculative!=Operation::None) {
+        if(owned_checkpoint && !ras_actions_.emplace(s.bundle_id,next_action_).second)
+            throw EnvironmentError("duplicate accepted RAS action owner");
+        ++next_action_;
+    }
+    dut_->eval();
     if(logger.getLogLvl()>=LOG_HIGH) TB_LOG(LOG_HIGH,"REQ > id=%s cycle=%" PRIu64 " phase=pre inputs=%s",s.scenario.c_str(),cycles_,inputs_json(s.inputs,config_.lanes).c_str());
     sample(s,previous,transition,"pre"); dump();
     if(options_.inject=="framework") throw std::logic_error("intentional framework injection");
@@ -107,6 +162,7 @@ void Simulator::step(Stimulus s) {
     context_->timeInc(1); dut_->clk_i=1; dut_->eval(); sample(s,previous,transition,"post"); dump();
     context_->timeInc(1); dut_->clk_i=0; dut_->eval(); sample(s,previous,transition,"falling"); ++cycles_;
     environment_->prune(cycles_);
+    return transition;
 }
 void Simulator::probe(Stimulus s) {
     if(dut_->clk_i) throw std::logic_error("clock-stopped probe requires clock low");

@@ -22,6 +22,7 @@ def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument('--width',type=int,choices=[2,4],required=True)
     p.add_argument('--output',type=Path,default=ROOT/'build/early-jump/recovery')
+    p.add_argument('--firmware-root',type=Path)
     a=p.parse_args(); a.output.mkdir(parents=True,exist_ok=True)
     (a.output/'FUSESOC_IGNORE').touch()  # Keep private libraries out of parent scans.
     out=Path(tempfile.mkdtemp(prefix='n%d-'%a.width,dir=a.output.resolve()))
@@ -34,12 +35,15 @@ def main():
     shutil.copy2(ROOT/'len5.core',copy/'len5.core')
     shutil.copy2(ROOT/'makefile',copy/'makefile')
     (copy/'fusesoc.conf').write_text('[library.len5]\nlocation = .\nsync-type = local\n')
-    env={**os.environ,'LEN5_MULTIPLE_ISSUES':str(a.width)}
+    overrides={'LEN5_MULTIPLE_ISSUES':str(a.width), 'BOOT_PC':'0x1000', 'IMEM_BASE_ADDR':'0'}
+    env={**os.environ, **overrides}
     config_args=[arg for kind in ('rtl','tb') for arg in build_arguments(kind,env)]
     (out/'configuration.json').write_text(json.dumps({'width':a.width,'production_config_sha256':protected['rtl/packages/len5_config_pkg.sv'],
-        'elaboration_overrides':{'LEN5_MULTIPLE_ISSUES':a.width},'source_configuration_unchanged':True},indent=2))
+      'elaboration_overrides':overrides,'source_configuration_unchanged':True},indent=2))
     run([env.get('FUSESOC','fusesoc'),'run','--target','sim','--tool','verilator','--build-root',out/'model','--setup','--build','polito:len5:recovery-audit',*config_args],copy,out/'build.log',env=env)
-    run(['python3',HERE/'exercise.py','--root',out],out,out/'exercise.log',env=env)
+    exercise=['python3',HERE/'exercise.py','--root',out]
+    if a.firmware_root: exercise.extend(['--firmware-root',a.firmware_root.resolve()])
+    run(exercise,out,out/'exercise.log',env=env)
     changed=[p for p,h in protected.items() if hashlib.sha256((ROOT/p).read_bytes()).hexdigest()!=h]
     (out/'integrity.json').write_text(json.dumps({'changed':changed,'production_unchanged':not changed},indent=2))
     assert not changed

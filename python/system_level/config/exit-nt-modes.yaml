@@ -1,0 +1,12 @@
+architectures: {enabled: [basic_block_ooo_commit]}
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+    predictor: {type: tage_exit, pc_mode: fetch_start, policy: longest, retarget_policy: conservative}
+    sets: [128, 128, 256, 256, 128, 128]
+  sweep:
+    predictor.nt_mode: [taken_only, prefix_nt, bundle_nt, slot_nt]
+    predictor.ways: [1, 2, 4]
+analysis: {seeds: [42]}

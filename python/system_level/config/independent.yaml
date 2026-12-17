@@ -1,0 +1,49 @@
+# Proposed fixed-capacity comparisons. Width and timing controls stay paired.
+architectures:
+  enabled:
+    - len5_ooo_commit@fe_rtl
+    - len5_ooo_commit@fe_per_slot
+    - len5_ooo_commit@fe_single_l0
+    - len5_ooo_commit@fe_single_l1
+    - len5_ooo_commit@fe_single_both
+    - len5_ooo_commit@fe_shared_offset
+    - len5_ooo_commit@fe_tage_g1
+    - len5_ooo_commit@fe_tage_g2
+    - len5_ooo_commit@fe_tage_g4
+    - len5_ooo_commit@fe_tage_g8
+    - len5_ooo_commit@fe_tage_mixed
+    - len5_ooo_commit@fe_combined
+    - normal_ooo@fe_per_slot
+    - basic_block_ooo_commit@fe_per_slot
+    - basic_block_unified_prf@fe_per_slot
+    - basic_block_unified_prf@fe_combined
+    # Approximate whole-model bit matches to len5_ooo_commit@fe_tage_g1.
+    - len5_ooo_commit@fe_tage_g2_budget
+    - len5_ooo_commit@fe_tage_g4_budget
+    - len5_ooo_commit@fe_tage_g8_budget
+simulation: {dispatch_width: 4, cdb_width: 4, commit_width: 4, rob_size: 32, seed: 42}
+basic_block:
+  registers: {unified_physical: 128}
+  max_active_blocks: 16
+  max_instructions: 32
+  max_stores_per_new_block: 1
+frontend:
+  fetch_width: 8
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  btq: {capacity: 16}
+  bim: {entries: 2048}
+  gshare: {entries: 2048, history_length: 64}
+  tage:
+    tables:
+      - {entries: 128, tag_bits: 7, history_length: 2}
+      - {entries: 128, tag_bits: 7, history_length: 4}
+      - {entries: 256, tag_bits: 8, history_length: 8}
+      - {entries: 256, tag_bits: 8, history_length: 16}
+      - {entries: 128, tag_bits: 9, history_length: 32}
+      - {entries: 128, tag_bits: 9, history_length: 64}
+workload:
+  instructions: 3000
+  mix: {alu: 36, mul: 6, div: 2, branch: 30, jump: 5, load: 10, store: 8, fp: 3}

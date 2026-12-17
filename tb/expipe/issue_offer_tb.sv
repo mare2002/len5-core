@@ -31,7 +31,7 @@ module issue_offer_tb #(
   logic fetch_valid = 0, fetch_ready, fetch_flush;
   logic                   [FetchWidth-1:0]       fetch_mask = '0;
   logic                   [FetchWidth-1:0][31:0] instructions = '0;
-  fetch_pkg::prediction_t [FetchWidth-1:0]       predictions = '0;
+  `LEN5_FETCH_PRED_T(Cfg) predictions = '0;
   logic [ISSUE_WIDTH-1:0] execute_ready = '0, requests, offers, rob_ready = '0, grants;
   logic [ISSUE_WIDTH-1:0] int_updates, fp_updates;
   logic [ISSUE_WIDTH-1:0][REG_IDX_LEN-1:0] destination, rs1_index, rs2_index;
@@ -82,6 +82,10 @@ module issue_offer_tb #(
     .fetch_valid_instr_i      (fetch_mask),
     .fetch_instr_i            (instructions),
     .fetch_pred_i             (predictions),
+    .fetch_cfi_base_i('0),
+    .fetch_ras_checkpoint_i('0), .comm_ras_checkpoint_o(),
+    .fetch_bp_meta_i('0), .fetch_history_ptr_i('0), .comm_history_ptr_o(), .comm_bp_meta_o(),
+    .comm_cfi_id_o(),
     .fetch_except_raised_i    ('0),
     .fetch_except_code_i      ('0),
     .fetch_mis_flush_o        (fetch_flush),
@@ -129,7 +133,6 @@ module issue_offer_tb #(
     .ex_imm_value_o           (),
     .ex_rob_idx_o             (execute_tags),
     .ex_curr_pc_o             (execute_pc),
-    .ex_pred_target_o         (),
     .ex_pred_taken_o          (),
     .comm_ready_i             (rob_ready),
     .comm_valid_o             (grants),
@@ -168,7 +171,7 @@ module issue_offer_tb #(
       if (fetch_valid && fetch_ready)
         for (int k = 0; k < FetchWidth; k++)
         if (fetch_mask[k])
-          expected.push_back('{instruction: instructions[k], pc: predictions[k].pc});
+          expected.push_back('{instruction: instructions[k], pc: predictions.first_pc + 64'(4*k)});
       assert ((grants & ~rob_ready) == '0)
       else $fatal(1, "ROB allocation ignored readiness");
       assert ((offers & execute_ready) == (grants & requests))
@@ -242,10 +245,7 @@ module issue_offer_tb #(
     sent         = 0;
     instructions = words;
     fetch_mask   = FetchWidth'((1 << count) - 1);
-    for (int k = 0; k < FetchWidth; k++) begin
-      predictions[k]    = '0;
-      predictions[k].pc = next_pc + 64'(4 * k);
-    end
+    predictions = '{first_pc: next_pc, default: '0};
     fetch_valid = 1;
     for (int tries = 0; tries < 80 && !sent; tries++) begin
       #1;

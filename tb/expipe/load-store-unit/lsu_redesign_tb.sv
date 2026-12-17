@@ -54,6 +54,7 @@ module lsu_redesign_tb #(
   logic         [IW-1:0] lane_fault;
   except_code_t [IW-1:0] lane_code;
   logic permission = 1, accept_load = 1, accept_store = 1;
+  logic ordered_permission = 0, store_authorized;
   rob_idx_t permission_idx;
   logic     broadcast_valid = 0;
   result_t broadcast, load_result, store_result;
@@ -99,7 +100,6 @@ module lsu_redesign_tb #(
   // Independent, non-wrapping store positions model each load's older prefix.
   longint unsigned reference_store_head, reference_store_tail;
   longint unsigned reference_load_boundary[LD];
-  int unsigned reference_head_base;
   bit reference_load_live[LD];
 
   // Model the same oldest-first grant contract as issue_stage, independently
@@ -120,6 +120,15 @@ module lsu_redesign_tb #(
     assign controls[i].lsu = width[i];
   end
   assign store_result_ready = accept_store;
+  // Random batches use program-ordered ROB IDs. The commit side may authorize
+  // a store only after older memory instructions have finished.
+  always_comb begin : random_store_authorization
+    store_authorized = permission;
+    if (ordered_permission)
+      for (int id = 1; id <= IW; id++)
+        if (id < int'(permission_idx) && expected_valid[id])
+          store_authorized = 1'b0;
+  end
   assign load_result_ready  = accept_load && !(store_result_valid && accept_store);
   load_store_unit #(
     .Len5Cfg(Cfg)
@@ -135,7 +144,7 @@ module lsu_redesign_tb #(
     .issue_rs2_i              (rs2),
     .issue_imm_i              (imm),
     .issue_dest_rob_idx_i     (rob),
-    .comm_sb_mem_clear_i      (permission),
+    .comm_sb_mem_clear_i      (store_authorized),
     .comm_sb_mem_idx_o        (permission_idx),
     .cdb_valid_i              (broadcast_valid),
     .cdb_data_i               (broadcast),
@@ -176,22 +185,22 @@ module lsu_redesign_tb #(
     if (!rst_n) begin
       reference_store_head = 0;
       reference_store_tail = 0;
-      reference_head_base = 0;
       foreach (reference_load_live[i]) begin
         reference_load_live[i] = 0;
         reference_load_boundary[i] = 0;
       end
     end else if (flush) begin
-      // An accepted write may survive flush at an arbitrary physical head.
-      reference_head_base = dut.u_store_buffer.data[dut.sq_head].write_sent ? int'(dut.sq_head) : 0;
+      // The commit protocol excludes a flush while an authorized write is in flight.
+      assert (!write_pending && !(store_req && store_ready))
+      else $fatal(1, "test attempted to flush an accepted precise store");
       reference_store_head = 0;
-      reference_store_tail = dut.u_store_buffer.data[dut.sq_head].write_sent ? 1 : 0;
+      reference_store_tail = 0;
       foreach (reference_load_live[i]) reference_load_live[i] = 0;
     end else begin
       assert (reference_store_tail - reference_store_head == 64'($countones(dut.u_store_buffer.occupied_slots)))
       else $fatal(1, "SQ occupancy disagrees with independent store positions");
-      assert (int'(dut.sq_head) == int'((64'(reference_head_base) + reference_store_head) & 64'(SD - 1)) &&
-              int'(dut.issue_sq_tail[0]) == int'((64'(reference_head_base) + reference_store_tail) & 64'(SD - 1)))
+      assert (int'(dut.sq_head) == int'(reference_store_head & 64'(SD - 1)) &&
+              int'(dut.issue_sq_tail[0]) == int'(reference_store_tail & 64'(SD - 1)))
       else $fatal(1, "SQ indices disagree with independent store positions");
       foreach (reference_load_live[i]) begin
         if (reference_load_live[i]) begin
@@ -200,7 +209,7 @@ module lsu_redesign_tb #(
           assert (remaining <= 64'(SD) && dut.u_load_buffer.data[i].older_stores_remain == (remaining != 0))
           else $fatal(1, "older prefix lost or resurrected after SQ wrap");
           assert (int'(dut.u_load_buffer.data[i].saved_tail_idx) ==
-                  int'((64'(reference_head_base) + reference_load_boundary[i]) & 64'(SD - 1)))
+                  int'(reference_load_boundary[i] & 64'(SD - 1)))
           else $fatal(1, "load's saved store boundary changed");
         end
       end
@@ -339,7 +348,7 @@ module lsu_redesign_tb #(
         pending_data[load_tag] = value;
       end
       if (store_req && store_ready) begin
-        assert (permission && !flush && !write_pending)
+        assert (store_authorized && !flush && !write_pending)
         else $fatal(1, "unauthorized or multiple outstanding writes");
         assert (store_order.size() > 0 && permission_idx == rob_idx_t'(store_order[0]))
         else $fatal(1, "store request reordered");
@@ -991,10 +1000,11 @@ module lsu_redesign_tb #(
     issue(1, 1, 'h1000, 'h7788);
     cycles(10);
     release_stores = 1;
+    await_result(1);
     pipeline_flush();
     cycles(6);
-    assert ($countones(dut.u_store_buffer.occupied_slots) == 0 && store_completions == 0)
-    else $fatal(1, "flush-edge write response lost");
+    assert ($countones(dut.u_store_buffer.occupied_slots) == 0 && store_completions == 1)
+    else $fatal(1, "completed write changed ownership on flush");
     issue(0, 1, 'h1000, 'h7788);
     drain();
 
@@ -1049,30 +1059,30 @@ module lsu_redesign_tb #(
     assert (writes == 1 && reads == 1)
     else $fatal(1, "misaligned operation accessed memory");
 
-    // Flush retains non-cancelable writes but suppresses stale completions.
-    for (int completed = 0; completed < 2; completed++) begin
+    // An authorized store completes before the architectural cut. Exercise
+    // immediate and delayed responses with a reused ROB tag after the cut.
+    for (int delayed = 0; delayed < 2; delayed++) begin
       reset_dut();
-      accept_store   = 0;
-      release_stores = completed != 0;
+      accept_store = 0;
+      release_stores = delayed == 0;
       issue(1, 1, 'h1000, 'h55);
       cycles(15);
-      assert (writes == 1)
-      else $fatal(1, "missing accepted write");
-      pipeline_flush();
-      assert ($countones(dut.u_store_buffer.occupied_slots) == 1)
-      else $fatal(1, "flush dropped non-cancelable write");
+      assert (writes == 1 && $countones(dut.u_store_buffer.occupied_slots) == 1 && store_completions == 0)
+      else $fatal(1, "authorized write lost its owner before retirement");
       release_stores = 1;
-      accept_store   = 1;
+      accept_store = 1;
+      await_result(1);
+      pipeline_flush();
       cycles(10);
-      assert ($countones(dut.u_store_buffer.occupied_slots) == 0 && store_completions == 0)
+      assert ($countones(dut.u_store_buffer.occupied_slots) == 0 && store_completions == 1)
       else $fatal(1, "stale store completion after flush");
       issue(0, 1, 'h1000, 'h55);
       drain();
     end
-
     // Random ordered issue and byte reference, with repeated SQ wrap, full
     // queues, response reordering, sparse bundles, and independent stalls.
     reset_dut();
+    ordered_permission = 1;
     for (int batch = 0; batch < 100; batch++) begin
       for (int i = 0; i < IW; i++) begin
         bit store;

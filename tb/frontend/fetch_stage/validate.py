@@ -118,7 +118,7 @@ def reconstruct(directory,n):
     fault_maps={}
     for p in directory.glob('program-*.json'):
         image=json.loads(p.read_text());images[image.get('scenario','FE-T18')]={int(pc,16):w for pc,w in image['words']};fault_maps[image.get('scenario','FE-T18')]={int(pc,16):cause for pc,cause in image['faults']}
-    records={};next_id=0;pending=[];sampled=None;count=0;updates=set();confirmations=set();reset=True
+    records={};next_id=0;pending=[];sampled=None;count=0;updates=set();resolved=set();confirmations=set();reset=True
     total_updates=total_confirmations=0
     for line in (directory/'logs/samples.jsonl').open():
         s=json.loads(line)
@@ -126,10 +126,9 @@ def reconstruct(directory,n):
         if s['phase']!='post' or sampled is None:continue
         s=sampled;sampled=None;i=s['inputs'];a=s['actual'];cycle=s['cycle']
         if i['reset']:
-            pending.clear();records.clear();next_id=0;updates.clear();confirmations.clear();reset=True;continue
+            pending.clear();records.clear();next_id=0;updates.clear();resolved.clear();confirmations.clear();reset=True;continue
         if reset:reset=False
         image=images[s['scenario']];faults=fault_maps[s['scenario']]
-        flush=i['flush'] or a['early_flush']
         if i['response_valid'] and a['response_ready']:
             assert pending,'orphan response'
             address,accepted=pending.pop(0);assert cycle>accepted,'non-positive latency'
@@ -140,9 +139,16 @@ def reconstruct(directory,n):
             r=records[ident];assert not r['canceled'],'squashed feedback'
             assert int(i['res_pc'],16)==r['pc'] and int(i['res_target'],16)==r['target'] and bool(i['res_taken'])==r['taken'],'feedback semantic disagreement'
             assert bool(i['res_mispredict'])==r['wrong'],'wrong misprediction decision'
-            if i['train']:assert ident not in updates,'duplicate update';updates.add(ident);total_updates+=1
+            if i['train']:assert ident not in resolved,'duplicate resolution';resolved.add(ident)
             if i['call'] or i['ret']:assert ident not in confirmations,'duplicate confirmation';confirmations.add(ident);total_confirmations+=1
             count+=5
+        ident,kind,pc,target,taken,*_=i['confirmed_train']
+        if ident:
+            assert ident in records and ident in resolved and ident not in updates, 'training lacks a unique resolved owner'
+            r=records[ident]
+            assert not r['canceled'] and (kind,int(pc,16),int(target,16),bool(taken))==(
+                r['kind'],r['pc'],r['target'],r['taken']), 'training semantic disagreement'
+            updates.add(ident);total_updates+=1;count+=5
         if i['flush']:
             source=i['feedback_id']
             for ident,r in records.items():
@@ -158,11 +164,14 @@ def reconstruct(directory,n):
                     if not r['canceled'] and r['rd'] and r['value'] is not None:regs[r['rd']]=r['value']
                 rd,value,control,taken,target=semantics(l['word'],pc,regs)
                 next_id+=1;pred=l['hit'] and l['taken'];wrong=control and (pred!=taken or pred and int(l['target'],16)!=target)
-                records[next_id]=dict(pc=pc,rd=rd,value=value,control=control,taken=taken,target=target,wrong=wrong,canceled=False)
+                kind={0x63:1,0x6f:2,0x67:3}.get(l['word']&127,0)
+                records[next_id]=dict(pc=pc,rd=rd,value=value,control=control,taken=taken,target=target,
+                                      wrong=wrong,canceled=False,kind=kind)
                 count+=2
-        if flush:pending.clear()
+        if i['bus_canceled']:pending.clear()
         if a['request'] and i['grant']:
-            assert not flush,'grant on active cancel edge';assert len(pending)<2,'physical overcapacity'
+            assert not i['bus_canceled'],'grant on active cancel edge'
+            assert len(pending)<2,'physical overcapacity'
             pending.append((int(a['address'],16),cycle));count+=1
     return dict(public_checks=count,updates=total_updates,confirmations=total_confirmations,scope='physical ordered words, immutable output tuples, independent integer feedback; internal A/raw rewritten BPU not observed')
 
@@ -185,10 +194,13 @@ def audit_obligations(directory,report):
     assert len({(b['window'],b['id']) for b in backend})==len(backend),'duplicate dynamic ID'
     assert sum(b['status']=='retired' for b in backend)==report['retired'],'retirement ledger count'
     assert sum(b['status'].startswith('canceled-') for b in backend)==report['backend_canceled'],'backend cancellation ledger count'
-    assert sum(b['trained'] for b in backend)==report['updates'],'duplicate/missing training obligation'
     assert sum(b['confirmed'] for b in backend)==report['confirmations'],'duplicate/missing confirmation obligation'
     assert len(learning)==report['updates'],'missing training obligation across reset windows'
     assert len({(g.get('window',0),g['id'],g['update_cycle']) for g in learning})==len(learning),'duplicate training identity'
+    owners={(b['window'],b['id']):b for b in backend}
+    for g in learning:
+        b=owners[g['window'],g['id']]
+        assert b['status']=='retired' and b['trained'] and b['retire']<g['update_cycle'], 'training is not retire-authorized'
     return dict(requests=len(memory),dynamic=len(backend),learning=len(learning),pending=0)
 
 def main():

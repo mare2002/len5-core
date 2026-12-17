@@ -62,7 +62,8 @@ def synthetic(config: dict, seed: int) -> list[Instruction]:
                  if kind in ("branch", "jump") else None)
         next_pc = pc + (16 if taken else 4)
         program.append(Instruction(kind, tuple(sources), destination, pc, address,
-                                   8 if address is not None else 0, taken, next_pc))
+                                   8 if address is not None else 0, taken, next_pc,
+                                   static_target=pc + 16 if kind in ("branch", "jump") else None))
         pc = next_pc
     return program
 

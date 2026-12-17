@@ -10,7 +10,7 @@ from system_level.config import ARCHITECTURES, SEPARATE_ARCHITECTURES, configure
 from system_level.frontend import Frontend, Shared
 from system_level.image import static
 from system_level.metrics import Metrics, Occupancy
-from system_level.predictors import TAGE, Bypass, Counters, Ports, train_counter
+from system_level.predictors import TAGE, BTBHit, Bypass, Counters, Ports, train_counter
 from system_level.ras import RAS, ras_action
 from system_level.simulator import Simulator
 from system_level.smt import SMT
@@ -507,18 +507,18 @@ class RASTests(unittest.TestCase):
         from system_level.frontend import Bundle
         bundle = Bundle(1, 0x1108, 0, fe.slots(0x1108), None)
         slot = 0
-        bundle.hits["l1"] = [("ret", l1, True) if l1 else None] + [None] * (len(bundle.slots) - 1)
-        bundle.hits["l0"] = [("ret", l0, True) if l0 else None] + [None] * (len(bundle.slots) - 1)
+        bundle.hits["l1"] = [BTBHit("ret", l1, True, 0, 3, True, "jalr") if l1 else None] + [None] * (len(bundle.slots) - 1)
+        bundle.hits["l0"] = [BTBHit("ret", l0, True, 0, 3, False, "jalr") if l0 else None] + [None] * (len(bundle.slots) - 1)
         return fe.indirect(bundle, slot, bundle.slots[slot], None, 0x100c), sim
 
     def test_return_target_priority(self):
-        pred, _ = self.frontend_bundle(True, 0x2222, 0x3333)
+        pred, _ = self.frontend_bundle(True, 0x2220, 0x3330)
         self.assertEqual((pred.target, pred.source), (0x100c, "ras"))
-        pred, sim = self.frontend_bundle(False, 0x2222, 0x3333)
-        self.assertEqual((pred.target, pred.source), (0x2222, "l1"))
+        pred, sim = self.frontend_bundle(False, 0x2220, 0x3330)
+        self.assertEqual((pred.target, pred.source), (0x2220, "l1"))
         self.assertEqual(sim.stats.counts["ras_fallback_reason:underflow"], 1)
-        pred, _ = self.frontend_bundle(False, None, 0x3333)
-        self.assertEqual((pred.target, pred.source), (0x3333, "l0"))
+        pred, _ = self.frontend_bundle(False, None, 0x3330)
+        self.assertEqual((pred.target, pred.source), (0x3330, "l0"))
         pred, sim = self.frontend_bundle(False, None, None)
         self.assertIsNone(pred)
         self.assertEqual(sim.stats.counts["ras_no_prediction"], 1)

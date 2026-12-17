@@ -5,25 +5,29 @@ from dataclasses import replace
 from heapq import heappop, heappush
 from itertools import islice
 
-from .blocks import Blocks, Group
+from .blocks import Blocks, Group, UnifiedBlocks
 from math import inf
 
-from .config import (ARCHITECTURES, BLOCK_ARCHITECTURES, BRANCH_FORWARDING_ARCHITECTURES, IDEAL,
+from .config import (ARCHITECTURES, BLOCK_ARCHITECTURES, BLOCK_PRF, BRANCH_FORWARDING_ARCHITECTURES, IDEAL,
                      IDEAL_OOO, INTEGER_UNITS, UNIFIED_RS, UNIT_FOR, UNLIMITED, WRAPPER_ARCHITECTURES,
-                     commit_architecture, frontend_variant, head, limit, upto, variant_config)
-from .frontend import Frontend, Shared, predictor_storage_bits
+                     canonical_architecture, commit_architecture, frontend_variant, head, limit, upto, variant_config)
+from .predictor_hardware import hardware_estimate
+from .profiles import display
+from .frontend import (actual_direction, EBTB_WIDTHS, MULTI_LEVEL, TARGET_KINDS, Frontend, Shared,
+                       predictor_storage_bits, target_storage_bits)
 from .instruction import Instruction, Register
 from .memory import Memory
 from .metrics import Metrics
 from .rob import ROB
 from .state import Entry, Version
+from .tage_training import COUNTERS as TAGE_TRAINING_COUNTERS
 from .unified import UnifiedRS
 from .workload import Timing
 
 LOCAL_FORWARDING_UNITS = frozenset(("alu", "mul", "div", "fp"))
 # Dispatch stalls that are allocation failures of a finite structure (time-weighted occupancy reports).
 OCCUPANCY_STALLS = {"rob_full": "rob", "load_buffer_full": "load_buffer", "store_buffer_full": "store_buffer",
-                    "block_capacity": "basic_blocks", "integer_prf": "integer_prf", "fp_prf": "fp_prf"}
+                    "block_capacity": "basic_blocks", "unified_prf": "unified_prf", "integer_prf": "integer_prf", "fp_prf": "fp_prf"}
 
 
 class Simulator:
@@ -34,6 +38,7 @@ class Simulator:
         if architecture not in ARCHITECTURES or not program or len(program) != len(timings):
             raise ValueError("simulation requires a known architecture and matching nonempty program and timings")
         if frontend_variant(architecture) is not None:
+            architecture = canonical_architecture(architecture, config["frontend"])
             config = variant_config(config, architecture)
         self.architecture = architecture
         base = commit_architecture(architecture)
@@ -52,8 +57,11 @@ class Simulator:
         self.thread_id = self.stats.thread_id or 0
         self.memory = memory if memory is not None else Memory(config["memory"], self.stats)
         self.rob = ROB(self.options["rob_size"], architecture)
-        self.blocks = (Blocks(config["basic_block"], self.memory, self.stats, block_pool, self.thread_id,
-                              unbounded=self.ideal_blocks) if architecture in BLOCK_ARCHITECTURES else None)
+        self.block_prf = base == BLOCK_PRF
+        self.blocks = None
+        if architecture in BLOCK_ARCHITECTURES:
+            args = (config["basic_block"], self.memory, self.stats, block_pool, self.thread_id)
+            self.blocks = UnifiedBlocks(*args) if self.block_prf else Blocks(*args, unbounded=self.ideal_blocks)
         self.enabled = {name: unit for name, unit in config["execution"]["units"].items() if unit["count"]}
         # An unlimited unit starts with one lane and adds lanes whenever all are busy.
         self.lanes = ({name: [(0, 0, 0)] * (1 if unit["count"] == UNLIMITED else unit["count"])
@@ -102,6 +110,8 @@ class Simulator:
                                      elf if elf is not None else config["workload"]["elf"])
             if self.blocks:
                 self.blocks.btq = self.frontend.btq
+                if self.block_prf and self.frontend.ras:
+                    self.blocks.confirmed_ras = self.frontend.ras.checkpoint()
                 if self.frontend.decoupled:
                     self.blocks.frontend = self.frontend  # Blocks own confirmed-history management.
         for instruction in program:
@@ -140,7 +150,11 @@ class Simulator:
         frontend = self.frontend
         if frontend is not None:
             frontend.apply_recovery(self.cycle)
+        replay = self.block_prf and self.blocks.replay_fault is not None
         while count < width:
+            if replay and (self.rob.entries or self.blocks.groups):
+                self.stats.counts["replay_stall_cycles"] += 1
+                break
             item = None
             if frontend is None:
                 if self.cursor >= len(self.program):
@@ -165,7 +179,8 @@ class Simulator:
                 stall = "frontend_prediction_pending" if frontend.prediction_pending() else "frontend_empty"
             elif instruction is None:
                 stall = "wrong_path_hold"
-            elif self.rob.serializing:
+            elif self.rob.serializing or (self.block_prf and self.blocks.groups
+                                          and self.blocks.groups[-1].spans[-1].serializing):
                 stall = "csr_serialize"
             elif self.rob.full:
                 stall = "rob_full"
@@ -189,7 +204,7 @@ class Simulator:
                 if stall == "rs_full:" + UNIFIED_RS:
                     self.stats.counts["unified_rs_full_cycles"] += 1
                 if (self.blocks and self.blocks.reclaim and
-                        stall in ("block_capacity", "integer_prf", "fp_prf", "store_buffer_full")):
+                        stall in ("block_capacity", "integer_prf", "fp_prf", "unified_prf", "store_buffer_full")):
                     self.stats.counts["dispatch_stall_with_reclaim_backlog"] += 1
                     if self.blocks.reclaim_blocks_dispatch(stall, dest):
                         self.stats.counts["dispatch_stall_reclamation"] += 1
@@ -213,6 +228,10 @@ class Simulator:
                 self.sequence += 1
                 entry.thread_sequence = self.sequence
             entry.iteration = self.iteration
+            entry.faulted = instruction.fetch_fault
+            if replay:
+                entry.faulted |= entry.index == self.blocks.replay_fault
+                self.stats.counts["replay_instructions"] += 1
             if dest is not None:
                 entry.version = self.latest[dest] = Version(entry.uid)
             if instruction.control:
@@ -248,8 +267,8 @@ class Simulator:
             if item is not None:
                 frontend.pop(self.cycle)
                 entry.fetch, entry.wrong_path = item, wrong_path
-                if instruction.control:
-                    frontend.btq.allocate(entry.uid, self.thread_id, item.index, item, self.cycle)
+                if instruction.control and not entry.faulted:
+                    frontend.stage_training(entry, self.cycle)
             if wrong_path:
                 self.wrong_path_live += 1
                 self.stats.counts["wrong_path_dispatched"] += 1
@@ -423,6 +442,13 @@ class Simulator:
 
     def broadcast(self, shared_stats: Metrics | None = None) -> int:
         cdb_stats = self.stats if shared_stats is None else shared_stats
+        if self.block_prf:
+            # Reject a late response before it can redirect or consume a CDB grant.
+            for uid, (_, entry) in list(self.cdb.items()):
+                owner = self.owner(entry)
+                if not entry.valid or owner.rob.slots.get(entry.slot) is not entry:
+                    del self.cdb[uid]
+                    owner.stats.counts["stale_cdb_responses"] += 1
         if len(self.cdb) > self.cdb_width:
             cdb_stats.counts["cdb_contention_cycles"] += 1
             cdb_stats.counts["cdb_deferred_requests"] += len(self.cdb) - self.cdb_width
@@ -451,12 +477,14 @@ class Simulator:
                 self.unified.accept_cdb(entry)
             entry.done = True
             entry.completed = self.cycle
+            if owner.frontend is not None and entry.instruction.control and not entry.instruction.fetch_fault:
+                owner.frontend.resolve_training(entry, self.cycle)
             if not ((owner.blocks or owner.ideal_commit) and entry.faulted):
                 if entry.version is not None:
                     entry.version.ready = True
-                    if owner.blocks:
+                    if owner.blocks and not owner.block_prf:
                         owner.blocks.write(entry)
-                    else:
+                    elif not owner.blocks:
                         entry.result = entry.uid
                 if entry.instruction.control:
                     if owner.blocks:
@@ -473,6 +501,12 @@ class Simulator:
             owner.stats.samples["cdb_wait"].add(self.cycle - finished - 1)
             owner.stats.counts["broadcasts"] += 1
             self.log("broadcast", entry)
+            if owner.block_prf:
+                owner.blocks.capture(entry, self.cycle)
+                if owner.blocks.replay_fault is None:
+                    owner.rob.remove(entry)
+                    owner.stats.counts["rob_retirements"] += 1
+                    owner.log("rob_release", entry)
             count += 1
         self.stats.counts.setdefault("broadcasts", 0)
         return count
@@ -485,6 +519,8 @@ class Simulator:
             kind = ("conditional" if item.static.cfi == "branch" else
                     "return" if item.action in ("pop", "pop_push") else "target")
             self.stats.counts["mispredictions:" + kind] += 1
+            if kind == "target" and item.static.cfi == "jalr":
+                self.stats.counts["mispredictions:indirect"] += 1
         if redirect:
             latency = branch.timing.recovery if self.frontend is None else self.frontend.f["redirect_delay"]
             self.redirect_until = self.cycle + latency
@@ -514,6 +550,8 @@ class Simulator:
             self.frontend.btq.flush_younger(branch.uid)
         if self.blocks:
             self.detect_misprediction(branch)
+            if self.block_prf:
+                self.stats.counts["recovery_backend_flushes"] += 1
         else:
             assert branch is self.pending_recovery and branch.done and branch.uid not in self.rob.entries
             self.pending_recovery = None
@@ -534,7 +572,8 @@ class Simulator:
             if self.blocks:
                 self.blocks.squash(entry)
             self.log("squash", entry)
-        self.rob.squash(removed)
+        if not self.block_prf or self.blocks.replay_fault is None:
+            self.rob.squash(removed)
         if self.unified:
             self.unified.squash(self.thread_id, branch.uid)
         if self.blocks:
@@ -549,6 +588,10 @@ class Simulator:
             self.memory.authorize(head, self.cycle, ready_cycle=head.prepared)
 
     def accept_one(self) -> Entry | None:
+        head = self.rob.head
+        if head and head.instruction.fetch_fault and head.done and not self.commit_stage:
+            self.log("precise_exception", head)
+            raise RuntimeError(f"{self.architecture}: precise exception at PC {head.instruction.pc:#x}")
         entry = self.rob.retirement_candidate()
         if entry is None:
             return None
@@ -577,7 +620,9 @@ class Simulator:
         self.log("local_retire", entry)
 
     def retire(self) -> int:
-        if self.blocks:
+        if self.block_prf:
+            return self.blocks.drain_writeback(self.cycle)
+        elif self.blocks:
             head = self.rob.head
             ready = (entry for entry in self.rob.entries.values() if entry.done and not entry.faulted
                      and (entry is head or not entry.instruction.serializing))
@@ -597,16 +642,20 @@ class Simulator:
 
     def actual_taken(self, entry: Entry) -> bool:
         insn = self.program[entry.index]
-        return insn.next_pc is not None and insn.next_pc != insn.pc + entry.fetch.static.size
+        return actual_direction(entry.fetch.static, insn)
 
     def release_confirmed(self) -> None:
-        if self.frontend is not None and self.frontend.decoupled:
+        if self.frontend is not None:
             head = self.rob.head
-            self.frontend.release_confirmed(head.uid if head is not None else inf)
+            oldest = head.uid if head is not None else inf
+            self.frontend.btq.advance(oldest, self.cycle)
+            if self.frontend.decoupled:
+                self.frontend.release_confirmed(oldest)
 
     def commit_entry(self, entry: Entry) -> None:
         if self.frontend is not None and entry.instruction.control:
-            self.frontend.btq.commit(entry.uid, self.cycle)
+            self.frontend.btq.confirm(entry.uid, self.cycle)
+            self.frontend.record_prediction(entry.fetch)
             if self.frontend.decoupled:
                 self.frontend.commit_control(entry.uid, entry.fetch, self.actual_taken(entry))
         if entry.timing.mispredict:
@@ -701,7 +750,7 @@ class Simulator:
                 thread_stats.occupy("store_buffer", len(memory.store_buffers[thread.thread_id]),
                                     limit(config["store_buffer_capacity"]), cycles)
                 if thread.blocks and len(threads) > 1:
-                    for bank, name in (("x", "integer_prf"), ("f", "fp_prf")):
+                    for bank, name in thread.blocks.prf.resources:
                         thread_stats.occupy(name, thread.blocks.prf.occupancy(bank),
                                             thread.blocks.prf.capacity[bank] if not thread.blocks.prf.unbounded else None,
                                             cycles)
@@ -721,7 +770,7 @@ class Simulator:
             stats.occupy("basic_blocks", reserved,
                          None if self.blocks.unbounded else limit(self.blocks.config["max_active_blocks"]), cycles)
             if len(threads) == 1:
-                for bank, name in (("x", "integer_prf"), ("f", "fp_prf")):
+                for bank, name in self.blocks.prf.resources:
                     stats.occupy(name, self.blocks.prf.occupancy(bank),
                                  None if self.blocks.prf.unbounded else self.blocks.prf.capacity[bank], cycles)
 
@@ -781,15 +830,35 @@ class Simulator:
         if self.frontend is not None:
             fetched = self.frontend.step(self.cycle)
             self.frontend.train(self.cycle)
+            self.frontend.admit_training()
+            tage = self.frontend.predictors.tage
+            if tage and tage.spec.get("defer_aging"):
+                tage.age(self.cycle, self.stats.counts)
             self.stats.samples["fetch_throughput"].add(fetched)
         self.observe(issued, broadcasts, merged, flushed)
         self.rob.released.clear()
         return (retired + accepted + merged + flushed + issued + dispatched + broadcasts + published + fetched
                 + self.stats.counts["stores_serviced"] - old_stores)
 
-    def publish_blocks(self) -> int:
-        published = self.blocks.publish(self.cycle)
+    def publish_blocks(self, width=None) -> int:
+        if self.block_prf and width is None and self.commit_width != inf:
+            width = self.commit_width
+        published = self.blocks.publish(self.cycle, self.frontend, width)
         self.committed += published
+        if self.block_prf:
+            if self.blocks.published_groups == self.commit_width:
+                self.stats.counts["retirement_width_saturated_cycles"] += 1
+            if not published and self.rob.entries:
+                self.stats.counts["retire_blocked_cycles"] += 1
+            if self.blocks.replay_fault is not None and published:
+                assert published == 1 and self.rob.head.done
+                self.rob.remove(self.rob.head)
+                self.stats.counts["rob_retirements"] += 1
+            if self.blocks.groups:
+                span = self.blocks.groups[0].spans[0]
+                if span.fault and not self.blocks.reclaim:
+                    self.replay_exception(span)
+            return published
         head = self.rob.head
         if (head and head.faulted and head.done
                 and self.blocks.owners[head.uid] in self.blocks.groups[0].spans
@@ -799,9 +868,50 @@ class Simulator:
             raise RuntimeError(f"{self.architecture}: precise exception at PC {head.instruction.pc:#x}")
         return published
 
+    def replay_exception(self, span):
+        """At the oldest checkpoint, restart with one conventional map and in-order ROB."""
+        fault = span.fault
+        stores = self.memory.store_buffers[self.thread_id]
+        if any(s.authorized for s in stores.values()):
+            self.stats.counts["replay_store_wait"] += 1
+            return
+        precise = self.blocks.replay_fault is not None
+        assert span.start == self.committed
+        for entry in list(self.rob.entries.values()):
+            entry.valid = False
+            if entry.uid in self.rs:
+                self.remove_rs(entry)
+            self.cdb.pop(entry.uid, None)
+            self.memory.squash(entry)
+        for store in list(stores.values()):
+            store.valid = False
+            del stores[store.uid]
+        self.readers.clear()
+        self.blocks.discard_speculation()
+        self.latest = {reg: Version(self.blocks.prf.values[physical], True)
+                       for reg, physical in self.blocks.prf.architectural.items()}
+        self.rob = ROB(self.options["rob_size"], "normal_ooo")
+        self.cursor = span.start
+        self.wrong_path_live = 0
+        if self.frontend:
+            f = self.frontend
+            while f.btq.entries and not f.btq.entries[-1].safe:
+                f.btq.flush_younger(f.btq.entries[-1].uid - 1)
+            f.restart()
+            f.recovery = None
+            f.pc, f.trace = self.program[self.cursor].pc, self.cursor
+            if f.ras:
+                f.ras.restore(self.blocks.confirmed_ras, f.invalidate)
+        if precise:
+            self.log("precise_exception", fault)
+            raise RuntimeError(f"{self.architecture}: precise exception at PC {fault.instruction.pc:#x}")
+        self.blocks.replay_fault = fault.index
+        self.stats.counts["exception_replays"] += 1
+        self.stats.event(self.cycle, "replay_start", index=span.start, pc=self.program[span.start].pc)
+
     def skip_idle(self) -> None:
         # A quiescent statistical core can advance directly to the next timed event.
-        if self.frontend is not None:
+        if self.frontend is not None or self.block_prf:
             return  # The frontend has its own timers; step every cycle.
         if self.unified and (self.unified.results or any(
                 due > self.cycle for name in INTEGER_UNITS for due, _, _ in self.lanes.get(name, ()))):
@@ -845,8 +955,13 @@ class Simulator:
             progress = self.step()
             if self.statistical and not progress:
                 self.skip_idle()
-            if self.warm is None and self.committed >= self.options["warmup_instructions"] > 0:
-                self.begin_measurement()
+            boundary = self.options["warmup_instructions"]
+            if self.warm is None and self.committed >= boundary > 0:
+                # Work-slot observations may bring the count to the threshold before an older
+                # instruction retires. The last warm-up instruction must belong to the safe prefix.
+                pending = self.commit_stage + ([self.rob.head] if self.rob.head is not None else [])
+                if self.blocks or not any(entry.index is not None and entry.index < boundary for entry in pending):
+                    self.begin_measurement()
         self.verify_done()
         return self.report()
 
@@ -856,9 +971,18 @@ class Simulator:
         # Exactly the warm-up instructions are excluded. The boundary cycle stays in the warm-up even when
         # it also commits a few measured instructions, so per-cycle statistics cover the measured cycles.
         self.warm = (self.cycle, self.options["warmup_instructions"], Counter(stats.counts))
+        # Measured dynamic CFIs can commit in the same cycle as the final warm-up instruction.
+        measured = {name: value for name, value in stats.counts.items()
+                    if name.startswith(("bp_", "ebtb_alias_", "ebtb_available_",
+                                        "ebtb_correct_predictions", "ebtb_incorrect_predictions",
+                                        "target_displacement_")) and not name.startswith("bp_ring_")}
+        distributions = {name: values for name, values in stats.histograms.items()
+                         if name.startswith("target_displacement:")}
         stats.counts.clear()
+        stats.counts.update(measured)
         stats.samples.clear()
         stats.histograms.clear()
+        stats.histograms.update(distributions)
         stats.occupancy.clear()
 
     def verify_done(self) -> None:
@@ -877,6 +1001,9 @@ class Simulator:
     def verify_registers(self) -> None:
         if self.blocks:
             assert not self.blocks.owners and not self.blocks.reserved and len(self.blocks.prf.refs) == 63
+            if self.block_prf:
+                self.blocks.prf.check()
+                assert not self.blocks.prf.pending and not self.blocks.writeback
             final = {reg: self.blocks.prf.values[p] for reg, p in self.blocks.prf.architectural.items()}
         else:
             final = self.rf
@@ -919,6 +1046,10 @@ class Simulator:
             elapsed -= self.warm[0]
             committed -= self.warm[1]
         counts = stats.counts
+        if self.config["frontend"]["tage"]["training_policy"] is not None:
+            for name in TAGE_TRAINING_COUNTERS:
+                counts.setdefault("tage_training_" + name, 0)
+            counts.setdefault("btq_dropped", 0)
         for name in ("mispredictions", "squashed_instructions", "load_requests", "stores_authorized",
                      "stores_serviced", "store_load_conflicts", "cdb_contention_cycles"):
             counts.setdefault(name, 0)
@@ -935,14 +1066,32 @@ class Simulator:
             lanes_per_station[self.rs_for[unit]] += len(lanes)
         issue_capacity = sum(min(size, width, lanes_per_station[station])
                              for station, (size, width) in self.rs_limits.items())
+        if self.frontend is not None and self.config["frontend"]["predictor"] in MULTI_LEVEL:
+            for key in ("lookup_requests", "candidates", "owner_hits", "owner_misses", "owner_mismatches",
+                        "writes", "allocations", "replacements", "overwrites", "collisions", "far_training",
+                        "range_rejections", "correct_predictions", "incorrect_predictions",
+                        "ras_fallbacks", "l0_fallbacks"):
+                counts.setdefault("ebtb_" + key, 0)
+        if self.frontend is not None and stats is self.stats:
+            self.frontend.finish()
+        if self.block_prf:
+            for metric in ("replay_instructions", "replay_store_wait", "replay_stall_cycles",
+                           "exception_replays", "dispatch_stall:unified_prf", "prf_suppressed_writes",
+                           "recovery_backend_flushes", "dispatch_stall:rob_full", "block_groups_published"):
+                counts.setdefault(metric, 0)
+        retirement = counts["block_groups_published" if self.block_prf else "rob_retirements"]
         report = stats.report()
         report.update(architecture=self.architecture, cycles=elapsed, committed=committed,
                       ipc=committed / elapsed, mode=self.options["mode"],
+                      dispatch_width=self.options["dispatch_width"], fetch_width=self.config["frontend"]["fetch_width"]
+                      if self.frontend is not None else None,
+                      cdb_width=None if self.cdb_width == inf else self.cdb_width,
+                      commit_width=None if self.commit_width == inf else self.commit_width,
                       cdb_utilization=None if self.cdb_width == inf else counts["broadcasts"] / (elapsed * self.cdb_width),
                       issue_utilization=stats.samples["issue_throughput"].total /
                       (elapsed * issue_capacity),
                       retirement_utilization=None if self.rob.unbounded or self.commit_width == inf else
-                      counts["rob_retirements"] / (elapsed * self.commit_width),
+                      retirement / (elapsed * self.commit_width),
                       execution_units={eu: {
                           "issues": counts["issues:" + eu],
                           "issue_utilization": None if unit["count"] == UNLIMITED else
@@ -959,22 +1108,25 @@ class Simulator:
         if self.blocks:
             for name, section, metric in (("merge", "merging", "merges"),
                                           ("flush", "flushing", "flush_operations")):
-                width = limit(self.blocks.config[section]["width"])
+                width = 1 if self.block_prf else limit(self.blocks.config[section]["width"])
                 report[name + "_utilization"] = (None if self.ideal_blocks and name == "merge" or width == inf else
                                                 counts[metric] / (elapsed * width))
         if self.warm is not None:
             report["warmup"] = {"cycles": self.warm[0], "instructions": self.warm[1]}
         if self.frontend is not None:
-            report["frontend"] = self.frontend_summary(stats, committed, elapsed)
+            hardware = hardware_estimate(self.config)
+            report["frontend"] = self.frontend_summary(stats, committed, elapsed, hardware)
+            variant = frontend_variant(self.architecture)
+            if variant and variant.startswith("bp."):
+                report["profile"] = display(variant)
+            if hardware:
+                report["predictor_hardware"] = hardware
         if stats.events is not None:
             report["events"] = stats.events
         return report
 
-    def frontend_summary(self, stats: Metrics, committed: int, elapsed: int) -> dict:
+    def frontend_summary(self, stats: Metrics, committed: int, elapsed: int, hardware: dict | None = None) -> dict:
         """Derived frontend, prediction, RAS and training metrics (precise definitions in the README)."""
-        for thread in self.threads:
-            if thread.frontend is not None:
-                thread.frontend.finish()
         c = stats.counts
         kilo = committed / 1000 if committed else None
 
@@ -996,22 +1148,181 @@ class Simulator:
                 "dispatch_stall:frontend_empty", "dispatch_stall:frontend_redirect",
                 "dispatch_stall:frontend_prediction_pending",
                 "dispatch_stall:recovery_backend_pending", "dispatch_stall:wrong_path_hold")) / elapsed,
-            "mpki": mpki("mispredictions"), "conditional_mpki": mpki("mispredictions:conditional"),
-            "target_mpki": mpki("mispredictions:target"), "return_mpki": mpki("mispredictions:return"),
+            "mpki": mpki("bp_measured_mispredictions"), "conditional_mpki": mpki("bp_measured_mispredictions:conditional"),
+            "target_mpki": mpki("bp_measured_mispredictions:target"), "return_mpki": mpki("bp_measured_mispredictions:return"),
             "l0_btb_hit_rate": ratio("bp_l0_hits", c.get("bp_l0_hits", 0) + c.get("bp_l0_misses", 0)),
             "l1_btb_hit_rate": ratio("bp_l1_hits", c.get("bp_l1_hits", 0) + c.get("bp_l1_misses", 0)),
             "icache_hit_rate": ratio("icache_hits", "icache_requests"),
             "ras_coverage": ratio("ras_valid_predictions", "ras_returns_on_path"),
             "ras_accuracy": ratio("ras_correct_predictions", "ras_valid_predictions"),
-            "return_accuracy": 1 - c.get("mispredictions:return", 0) / c["bp_return_instructions"]
+            "return_accuracy": 1 - c.get("bp_measured_mispredictions:return", 0) / c["bp_return_instructions"]
             if c.get("bp_return_instructions") else None,
             "ras_l1_fallback_accuracy": ratio("ras_fallback_l1_correct", "ras_fallback_l1"),
             "ras_l0_fallback_accuracy": ratio("ras_fallback_l0_correct", "ras_fallback_l0"),
             "btq_drop_rate": ratio("btq_dropped", c.get("btq_allocated", 0) + c.get("btq_dropped", 0)),
             "wrong_path_fetch_fraction": ratio("fe_wrong_path_fetched", "fe_instructions_fetched"),
+            "tage_lookup_provider_rate": ratio("tage_provider_hits", "tage_lookups"),
             "tage_bypass_hit_rate": ratio("tage_bypass_hits", "btq_trained"),
             "predictor_storage_bits": predictor_storage_bits(self.config["frontend"])["total"],
         }
+        f = self.config["frontend"]
+        if self.frontend.rtl_compatible:
+            for level in ("l0", "l1", "tage"):
+                summary[level + "_pc_mode"] = f[level + "_pc_mode"]
+            for start in ("aligned", "interior"):
+                requests = c["fe_requests:aligned"] + c["fe_requests:interior"]
+                summary[start + "_frequency"] = ratio("fe_requests:" + start, requests)
+                summary[start + "_correct_exit_rate"] = ratio("bp_correct:" + start, "bp_exits:" + start)
+                for level in ("l0", "l1"):
+                    summary[f"{start}_{level}_sets"] = len(stats.histograms.get(f"sets:{level}:{start}", {}))
+                    summary[f"{start}_{level}_hit_rate"] = ratio(f"bp_{level}_hits:{start}", "bp_cfis:" + start)
+                    for event in ("partial_aliases", "row_conflicts", "exit_conflicts"):
+                        summary[f"{start}_{level}_{event}"] = c[f"{level}_{event}:{start}"]
+                summary[start + "_ebtb_misses"] = c["bp_ebtb_misses:" + start]
+                if self.frontend.predictors.tage:
+                    summary[start + "_tage_hit_rate"] = ratio("tage_hits:" + start, "tage_lookups:" + start)
+                    summary[start + "_tage_conflicts"] = c["tage_conflicts:" + start]
+                    for bank in range(len(f["tage"]["tables"])):
+                        summary[f"{start}_t{bank}_rows"] = len(stats.histograms.get(f"rows:t{bank}:{start}", {}))
+        if f["tage"]["single_table"]:
+            summary.update(exit_accuracy=ratio("bp_exit_correct", "bp_exit_decisions"),
+                           record_tag_conflicts=c["record_tag_conflicts"],
+                           bim_helpful=c["bp_bim_helpful"] if c["bp_bim_compared"] else None,
+                           bim_harmful=c["bp_bim_harmful"] if c["bp_bim_compared"] else None)
+        if f["tage"]["record_mode"] in ("exit_packed", "slot_packed"):
+            summary.update({k: v for k, v in f["tage"].items() if k.startswith("exit_tage_")})
+            summary["bim_rows"] = f["bim"]["entries"] // f["fetch_width"]
+        if f["tage"]["record_mode"] == "exit_packed":
+            t = f["tage"]
+            summary.update(direction_policy="exit", exit_policy=t["exit_tage_policy"],
+                           exit_tage_nt_mode=t["exit_tage_nt_mode"],
+                           exit_tage_sets="-".join(str(b["entries"]) for b in t["tables"]),
+                           exit_tage_ways=t["exit_tage_ways"], slot_conflicts=c["exit_ineligible_slots"],
+                           exit_tage_retarget_policy=t["exit_tage_retarget_policy"])
+            if seq := t.get("sequence"):
+                summary.update(direction_policy="sequence", **{"sequence_" + k: v for k, v in seq.items()})
+            if pos := t.get("positive"):
+                summary.update(bim_rows=0, direction_policy="positive_" + pos["family"],
+                               exit_policy=pos["selection"], positive_base=pos["base"], positive_fold=pos["fold"])
+            for field in ("partial_aliases", "blocked_allocations", "retargets_early", "retargets_exhaustion",
+                          "invalidations", "multi_hits", "disagree_tier", "disagree_confidence",
+                          "negative_hits", "negative_allocations", "unknown_provider", "negative_retargets",
+                          *(f"confidence_{i}" for i in range(1, 8))):
+                summary["exit_" + field] = c["exit_" + field]
+        elif f["tage"]["record_mode"] == "exit":
+            summary.update(direction_policy="exit", exit_policy="longest_eligible",
+                           slot_conflicts=c["exit_ineligible_slots"])
+        elif f["tage"]["single_table"]:
+            summary.update(direction_policy=f["tage"]["direction_policy"], exit_policy=f["tage"]["exit_policy"],
+                           confidence_scale="counter order 0..max: TAGE 32100123, BIM 3003",
+                           multiple_taken_rate=ratio("vb_multiple_taken", "vb_decisions"),
+                           alternate_choice_accuracy=ratio("bp_vb_alternate_correct", "bp_vb_alternate"),
+                           slot_conflicts=c["vb_slot_conflicts:aligned"] + c["vb_slot_conflicts:interior"])
+            for key in ("beneficial", "harmful", "local_wrong", "effective_wrong", "weak_disagreements"):
+                summary["vb_" + key] = c["bp_vb_" + key]
+        if f["predictor"] in MULTI_LEVEL:
+            l1 = f["l1_btb"]
+            depth = l1["extended_entries"]
+            extended_bits = l1["extended_offset_bits"]
+            occupancy = stats.occupancy.get("ebtb")
+            summary.update(target_storage_bits(f))
+            if l1["rtl_compatible"] and not hardware:
+                summary["predictor_storage_bits"] = None
+            if hardware:
+                summary.update(hardware["btq"])
+                # Fetch and decode input already carry the start PC as a bundle.
+                lanes = f["fetch_width"]
+                records = f["issue_queue"]["capacity"] + 2 * lanes * f["hardware"]["decode_spill"]
+                summary["extra_metadata_bits"] = (summary["btq_extra_bits"] + records * summary["request_slot_bits"]
+                                                  + (records + 4 * lanes) * (summary["local_direction_bits"]
+                                                     + summary.get("record_snapshot_bits", 0)))
+                summary["extra_metadata_bits"] -= ((4 + 2 * f["hardware"]["decode_spill"])
+                                                    * summary.get("shared_snapshot_savings", 0))
+                for layout, estimate in hardware["layouts"].items():
+                    for field in ("total_bits", "sram_bits", "reg_bits", "output_bits"):
+                        summary[f"hardware_{layout}_{field}"] = estimate[field]
+                    for scenario, section in estimate["area"].items():
+                        for field, area in section["totals"]["sram"].items():
+                            summary[f"estimated_{layout}_{scenario}_{field}"] = area
+                summary["hardware_direction_sram_bits"] = hardware["layouts"]["selected"]["groups"]["direction"]["sram_bits"]
+            summary.update(
+                hardware_estimate_available=bool(hardware),
+                ebtb_depth=depth,
+                ebtb_owner=l1["extended_owner"] if depth else "off",
+                ebtb_format=("split" if l1["split_target"] else "absolute" if extended_bits == "full" else "relative") if depth else "off",
+                ebtb_absolute=int(bool(depth and extended_bits == "full")),
+                ebtb_physical_conflict_rate=ratio("ebtb_physical_conflicts", "ebtb_candidates"),
+                ebtb_source_alias_rate=ratio("ebtb_source_alias_hits", "ebtb_candidates"),
+                ebtb_alias_wrong_vs_full_fallback=c["ebtb_alias_wrong_vs_full_fallback"],
+                ebtb_alias_final_wrong=c["ebtb_alias_final_wrong"],
+                ebtb_referenced_current=self.frontend.predictors.l1.extended_referenced,
+                ebtb_orphaned_current=len(self.frontend.predictors.l1.extended) -
+                self.frontend.predictors.l1.extended_referenced,
+                conditional_misprediction_rate=ratio("bp_measured_mispredictions:conditional", "bp_cond_instructions"),
+                ebtb_displacement_bits=0 if depth == 0 else 64 if extended_bits == "full" else extended_bits,
+                ebtb_occupancy_current=len(self.frontend.predictors.l1.extended),
+                ebtb_occupancy_mean=occupancy.total / occupancy.cycles if occupancy and occupancy.cycles else 0,
+                ebtb_occupancy_max=occupancy.peak if occupancy else 0,
+                ebtb_utilization=occupancy.total / (occupancy.cycles * depth)
+                if occupancy and occupancy.cycles and isinstance(depth, int) and depth else None,
+                ebtb_reads_per_cycle=c["ebtb_lookup_requests"] / elapsed,
+                ebtb_owner_hit_rate=ratio("ebtb_owner_hits", "ebtb_candidates"),
+                ebtb_owner_miss_rate=ratio("ebtb_owner_misses", "ebtb_candidates"),
+                ebtb_range_rejection_rate=ratio("ebtb_range_rejections", "ebtb_far_training"),
+                ebtb_accuracy=ratio("ebtb_correct_predictions",
+                                    c["ebtb_correct_predictions"] + c["ebtb_incorrect_predictions"]),
+                indirect_accuracy=1 - ratio("bp_measured_mispredictions:indirect", "bp_indirect_instructions")
+                if c["bp_indirect_instructions"] else None,
+                branch_misprediction_rate=ratio("bp_measured_mispredictions", sum(c[f"bp_{kind}_instructions"]
+                                                for kind in ("cond", "direct", "indirect", "return"))),
+            )
+            if hardware:
+                selected = hardware["layouts"]["selected"]
+                summary["predictor_storage_bits"] = sum(
+                    sum(group.values()) for name, group in selected["groups"].items()
+                    if name in ("l0", "l1", "ebtb", "direction", "history", "ras"))
+                if f["compact_transport"]:
+                    if l1["layout"] == "shared":
+                        summary["extension_displacements"] = c["extension_displacements"]
+                    for name in ("l0", "l1", "ebtb"):
+                        summary[name + "_packed_bits"] = sum(selected["groups"].get(name, {}).values())
+                    if f["predictor"] == "tage_len5":
+                        for name in ("tage_group_replacements", "tage_siblings_lost", "tage_shared_u_blocked",
+                                     "tage_stale_group_writes", "tage_stale_clears", "tage_stale_allocations"):
+                            summary[name] = c[name]
+                        for i in range(len(f["tage"]["tables"])):
+                            for metric in ("hits", "providers"):
+                                summary[f"tage_{metric}_rate_t{i}"] = ratio(f"tage_{metric}:t{i}", "tage_lookups")
+                            if f"tage_distinct_valid_tags:t{i}" not in c:
+                                continue
+                            for metric in ("valid", "useful"):
+                                summary[f"tage_distinct_{metric}_tags_per_row_t{i}"] = ratio(
+                                    f"tage_distinct_{metric}_tags:t{i}", f"tage_rows:t{i}")
+                summary["ebtb_word_bits"] = selected["memories"].get("ebtb", {}).get("word_bits", 0)
+            for name in ("ebtb_referenced", "ebtb_orphaned"):
+                observed = stats.occupancy.get(name)
+                summary[name + "_occupancy_mean"] = observed.total / observed.cycles if observed and observed.cycles else 0
+                summary[name + "_occupancy_max"] = observed.peak if observed else 0
+            if summary["ebtb_packed_bits"] is not None and isinstance(depth, int):
+                payload = 53 if l1["split_target"] else 64 if extended_bits == "full" else extended_bits
+                summary["ebtb_storage_savings_bits"] = (depth + 1) * (64 - payload) if depth else 0
+            for kind in TARGET_KINDS:
+                counts = stats.histograms.get("target_displacement:" + kind, {})
+                total = sum(counts.values())
+                for bits in EBTB_WIDTHS:
+                    summary[f"target_coverage_{kind}_{bits}"] = (
+                        sum(count for need, count in counts.items() if need != "misaligned" and abs(int(need)) <= bits)
+                        / total if total else None)
+        policy = self.config["frontend"]["tage"]["training_policy"]
+        if policy is not None:
+            hits = c.get("tage_training_buffer_hits", 0)
+            summary.update(
+                tage_training_policy=policy,
+                tage_bypass_hit_rate=ratio("tage_training_buffer_hits",
+                                           hits + c.get("tage_training_buffer_misses", 0)),
+                tage_broadcast_mean_entries=ratio("tage_training_broadcast_entries_updated",
+                                                  "tage_training_broadcasts"),
+            )
         for stage in ("l0", "l1", "final"):
             summary[f"{stage}_accuracy"] = ratio(f"bp_{stage}_correct", f"bp_{stage}_predictions")
             summary[f"{stage}_direction_accuracy"] = ratio(f"bp_{stage}_direction_correct", f"bp_{stage}_conditional")

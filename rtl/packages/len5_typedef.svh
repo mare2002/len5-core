@@ -3,14 +3,54 @@
 `ifndef LEN5_TYPEDEF_SVH_
 `define LEN5_TYPEDEF_SVH_
 
-`define LEN5_MEM_IF_ANS_REG_T(Cfg) struct packed { \
-logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0][len5_pkg::ILEN-1:0] instr; \
-fetch_pkg::prediction_t [Cfg.LEN5_MULTIPLE_ISSUES-1:0] pred_data; \
-logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] except_raised; \
-len5_pkg::except_code_t [Cfg.LEN5_MULTIPLE_ISSUES-1:0] except_code; \
-logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] valid_instr; \
+// --------
+// FRONTEND
+// --------
+
+// Prediction and target selection
+// -------------------------------
+`define LEN5_L1_WAY_T(Cfg) logic [(Cfg.BP.L1_EN && Cfg.BP.L1_WAYS > 1 ? $clog2(Cfg.BP.L1_WAYS) : 1)-1:0]
+`define LEN5_FETCH_PRED_T(Cfg) struct packed { \
+  logic [len5_pkg::XLEN-1:0] first_pc; \
+  fetch_pkg::aligned_pc_t indirect_target; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] taken; \
 }
 
+`define LEN5_FETCH_TARGETS_T(Cfg) struct packed { \
+  fetch_pkg::aligned_pc_t wide_data; \
+  fetch_pkg::short_offset_t short_data; \
+  logic [(Cfg.LEN5_MULTIPLE_ISSUES > 1 ? Cfg.LEN5_MULTIPLE_ISSUES_BITS : 1)-1:0] alternate_slot; \
+  fetch_pkg::target_format_t format; \
+}
+
+`define LEN5_FETCH_STEERING_T(Cfg, TargetsT) struct packed { \
+  TargetsT targets; \
+  logic [(Cfg.LEN5_MULTIPLE_ISSUES > 1 ? Cfg.LEN5_MULTIPLE_ISSUES_BITS : 1)-1:0] first_slot; \
+  logic first_taken; \
+  logic first_indirect; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] branch_taken; \
+}
+
+  // Memory interface response
+  // -------------------------
+`define LEN5_MEM_IF_ANS_REG_T(Cfg, SteeringT) struct packed { \
+  logic [len5_pkg::XLEN-1:0] bundle_pc; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0][len5_pkg::ILEN-1:0] instr; \
+  SteeringT steering; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] l1_saved_valid; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0][1:0] l1_saved_counter; \
+  `LEN5_L1_WAY_T(Cfg) l1_saved_way; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] except_raised; \
+  len5_pkg::except_code_t [Cfg.LEN5_MULTIPLE_ISSUES-1:0] except_code; \
+  logic [Cfg.LEN5_MULTIPLE_ISSUES-1:0] valid_instr; \
+}
+
+// ----------------
+// PIPELINE INDICES
+// ----------------
+
+// ROB and issue queue indices
+// ---------------------------
 `define LEN5_ROB_IDX_T(Cfg) logic [Cfg.ROB_IDX_LEN-1:0]
 
 `define LEN5_ISSUE_COUNT_T(Cfg) logic [(Cfg.ISSUE_WIDTH > 0 ? $clog2(Cfg.ISSUE_WIDTH + 1) : 1)-1:0]
@@ -22,13 +62,79 @@ logic valid; \
 `LEN5_IQ_IDX_T(Cfg) idx; \
 }
 
-`define LEN5_IQ_ENTRY_T(Cfg) struct packed { \
-expipe_pkg::decoded_instr_t data; \
-`LEN5_IQ_DEP_T(Cfg) rs1_dep; \
-`LEN5_IQ_DEP_T(Cfg) rs2_dep; \
-`LEN5_IQ_DEP_T(Cfg) rs3_dep; \
+// -----------------
+// BRANCH PREDICTION
+// -----------------
+
+// Control flow IDs and history
+// ----------------------------
+`define LEN5_CFI_ID_T(Cfg) logic [Cfg.CFI_ID_BITS-1:0]
+`define LEN5_BP_HISTORY_T(Cfg) logic [(Cfg.BP.DIR_PRED != len5_config_pkg::BP_OFF ? Cfg.BP.HISTORY_BITS : 1)-1:0]
+`define LEN5_BP_PTR_T(Cfg) logic [(Cfg.BP.DIR_PRED != len5_config_pkg::BP_OFF && Cfg.BP.HISTORY_CAPACITY > 1 ? $clog2(Cfg.BP.HISTORY_CAPACITY) : 1)-1:0]
+`define LEN5_BP_RESOLVE_T(Cfg) struct packed { \
+  logic valid; \
+  `LEN5_BP_PTR_T(Cfg) ptr; \
+  logic taken; \
+}
+`define LEN5_BP_COUNTER_T(Cfg) logic [(Cfg.BP.DIR_PRED != len5_config_pkg::BP_OFF ? Cfg.BP.DIR_CTR_BITS : 1)-1:0]
+
+// Return address stack
+// --------------------
+`define LEN5_RAS_SP_T(Cfg) logic [(Cfg.BP.RAS_EN && Cfg.RAS_DEPTH > 1 ? $clog2(Cfg.RAS_DEPTH) : 1)-1:0]
+`define LEN5_RAS_COUNT_T(Cfg) logic [(Cfg.BP.RAS_EN ? $clog2(Cfg.RAS_DEPTH+1) : 1)-1:0]
+`define LEN5_RAS_CHECKPOINT_T(Cfg) struct packed { \
+  logic action; \
+  `LEN5_RAS_SP_T(Cfg) sp; \
+  `LEN5_RAS_COUNT_T(Cfg) count; \
+  logic [((Cfg.BP.RAS_EN) ? len5_pkg::ALEN : 1)-1:0] top; \
+  logic top_valid; \
+  logic committed; \
+  logic [(Cfg.BP.RAS_EN ? Cfg.CFI_ID_BITS : 1)-1:0] writer; \
 }
 
+// Predictor training metadata
+// ---------------------------
+`define LEN5_BP_TAGE_N_T(Cfg) logic [(Cfg.BP.DIR_PRED == len5_config_pkg::BP_TAGE && Cfg.BP.TAGE_N > 1 ? $clog2(Cfg.BP.TAGE_N) : 1)-1:0]
+`define LEN5_BP_META_T(Cfg) struct packed { \
+  logic l1_valid; \
+  logic [1:0] l1_counter; \
+  `LEN5_L1_WAY_T(Cfg) l1_way; \
+  logic dir_valid; \
+  `LEN5_BP_COUNTER_T(Cfg) dir_counter; \
+  logic tage_provider_valid; \
+  logic tage_alloc_valid; \
+  logic tage_direction; \
+  logic tage_alternate_differs; \
+  `LEN5_BP_TAGE_N_T(Cfg) tage_provider; \
+  `LEN5_BP_TAGE_N_T(Cfg) tage_alloc; \
+  logic [len5_config_pkg::tage_training_width(Cfg.BP.DIR_PRED, Cfg.BP.TAGE_N, Cfg.BP.TAGE_TABLES, len5_config_pkg::TAGE_COUNTER)-1:0] tage_counter; \
+  logic [len5_config_pkg::tage_training_width(Cfg.BP.DIR_PRED, Cfg.BP.TAGE_N, Cfg.BP.TAGE_TABLES, len5_config_pkg::TAGE_USEFUL)-1:0] tage_useful; \
+}
+
+// ------------------
+// EXECUTION PIPELINE
+// ------------------
+
+// Branch execution and writeback
+// ------------------------------
+`define LEN5_BRANCH_EXEC_T(Cfg) struct packed { \
+  logic valid; \
+  logic fault; \
+  logic conditional; \
+  `LEN5_ROB_IDX_T(Cfg) rob_idx; \
+  logic taken; \
+}
+// The writeback ROB tag follows the elaborated ROB index type.
+`define LEN5_BRANCH_WRITEBACK_T(RobIdxT) struct packed { \
+  logic valid; \
+  RobIdxT rob_idx; \
+  logic [len5_pkg::ALEN-1:0] pc; \
+  logic [len5_pkg::ALEN-1:0] target; \
+  logic taken; \
+}
+
+// Common data bus and operands
+// ----------------------------
 `define LEN5_CDB_DATA_T(Cfg) struct packed { \
 `LEN5_ROB_IDX_T(Cfg)        rob_idx; \
 logic [len5_pkg::XLEN-1:0] res_value; \
@@ -43,6 +149,12 @@ logic            ready; \
 logic [len5_pkg::XLEN-1:0] value; \
 }
 
+// ----------------
+// MEMORY INTERFACE
+// ----------------
+
+// Address generation
+// ------------------
 `define LEN5_ADDER_REQ_T(Cfg) struct packed { \
 logic [Cfg.BUFF_IDX_LEN-1:0] tag; \
 expipe_pkg::ldst_width_t             ls_type; \
@@ -57,6 +169,8 @@ logic                    except_raised; \
 len5_pkg::except_code_t            except_code; \
 }
 
+// Memory requests and responses
+// -----------------------------
 `define LEN5_MEM_REQ_T(Cfg) struct packed { \
 logic [Cfg.BUFF_IDX_LEN-1:0]   tag; \
 memory_pkg::mem_acc_t acc_type; \

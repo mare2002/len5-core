@@ -37,6 +37,7 @@ struct RunStats {
 class Simulator {
     Options options_;
     Config cfg_;
+    uint64_t cfi_mask_ = 0;
     std::unique_ptr<VerilatedContext> context_;
     std::unique_ptr<Vfetch_stage_tb> dut_;
     std::unique_ptr<VerilatedFstC> trace_;
@@ -48,7 +49,7 @@ class Simulator {
     };
     std::deque<Physical> physical_;
     std::mt19937_64 events_, memory_rng_;
-    uint64_t cycle_ = 0, physical_id_ = 1, stimulus_digest_ = UINT64_C(14695981039346656037);
+    uint64_t cycle_ = 0, stimulus_digest_ = UINT64_C(14695981039346656037);
     uint64_t instance_ = 0;
     LatencyOptions active_latency_;
     uint64_t active_latency_seed_ = 0;

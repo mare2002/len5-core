@@ -18,6 +18,8 @@ class Instruction:
     next_pc: int | None = None
     encoding: int | None = None
     mnemonic: str = ""
+    static_target: int | None = None
+    fetch_fault: bool = False
 
     def __post_init__(self):
         object.__setattr__(self, "sources", tuple(reg for reg in self.sources if reg != ("x", 0)))

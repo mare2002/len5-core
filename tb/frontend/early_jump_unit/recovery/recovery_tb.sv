@@ -148,7 +148,8 @@ module recovery_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     parameter int unsigned MEMORY_BACKEND = int'(tb_config_pkg::DefaultTbCfg.MEMORY_BACKEND),
@@ -206,8 +207,8 @@ module recovery_tb #(
   `define BU `BE.u_exec_stage.u_branch_unit
   `define CS `BE.u_commit_stage
   `define ROB `CS.u_rob
-  `define EJU `FE.u_early_jump_unit
-  `define RAS `EJU.u_ras
+  `define EJU `FE.u_fetch_prediction_unit
+  `define RAS `EJU.gen_ras.u_ras
   integer fd;
   initial begin
     fd = $fopen("cycles.csv", "w");
@@ -221,22 +222,21 @@ module recovery_tb #(
     $fwrite(
         fd,
         "%s,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h",
-        phase, Len5Cfg.LEN5_MULTIPLE_ISSUES, `EJU.mem_if_pred_i[`EJU.jump_location].pc, cycle_i,
+        phase, Len5Cfg.LEN5_MULTIPLE_ISSUES, (`EJU.bundle_pc_i | (len5_pkg::ALEN'(`EJU.selected_slot) << len5_pkg::ILEN_BIT_SUFF)), cycle_i,
         !rst_ni, `DP.instr_addr_o, `BE.issue_comm_valid[0], `BE.issue_comm_rob_data[0].instr_pc,
         `BU.rs_bu_valid, `BU.rs_bu_curr_pc, `BU.res_mispredicted, `BU.res_target,
-        `BU.u_branch_cu.curr_state, `DP.be_fe_call_confirm, `DP.be_fe_ret_confirm,
-        `DP.be_fe_res.pc, `DP.be_fe_link_addr, `DP.be_fe_mis_flush, `DP.be_fe_except_flush,
+        `BU.u_branch_cu.curr_state, `DP.unused_be_fe_call_confirm, `DP.unused_be_fe_ret_confirm,
+        `DP.be_fe_res.pc, `DP.unused_be_fe_link_addr, `DP.be_fe_mis_flush, `DP.be_fe_except_flush,
         `BU.flush_i, `DP.be_fe_except_raised, `DP.be_fe_except_pc, `CS.comm_reg_valid,
         `CS.comm_reg_data.data.instr_pc, `BE.comm_intrf_valid,
-        `CS.comm_reg_data.data.except_raised, `CS.comm_reg_data.data.except_code,
+        `CS.comm_reg_data.data.result.except_raised, `CS.comm_reg_data.data.result.except_code,
         (`CS.rob_reg_valid && `CS.reg_rob_ready), `CS.rob_reg_head_entry.instr_pc,
-        `CS.rob_reg_head_entry.except_raised, `ROB.data[`ROB.head_idx].instr_pc,
+        `CS.rob_reg_head_entry.result.except_raised, `ROB.data[`ROB.head_idx].instr_pc,
         `ROB.data[`ROB.head_idx].res_ready, `ROB.data[`ROB.head_idx].except_raised,
-        `EJU.instr_valid_i, `EJU.issue_ready_i, `FE.early_jump_valid, `FE.early_jump_target,
-        `RAS.push_i, `RAS.pop_i, `RAS.ras_valid_q, `RAS.ras_valid_confirmed_q, `RAS.ret_addr_o,
-        `RAS.ras_addr_q[0], `RAS.ras_addr_confirmed_q[0], `RAS.ras_addr_q[1],
-        `RAS.ras_addr_confirmed_q[1], `RAS.ras_addr_q[2], `RAS.ras_addr_confirmed_q[2],
-        `RAS.ras_addr_q[3], `RAS.ras_addr_confirmed_q[3]);
+        `EJU.instr_valid_i, `EJU.issue_ready_i, `EJU.final_taken, `EJU.candidate_target,
+        `RAS.accept_i && `RAS.action_i[0], `RAS.accept_i && `RAS.action_i[1],
+        `RAS.valid_o, `BE.confirmed_ras.top_valid, `RAS.top_o,
+        `RAS.top_o, `BE.confirmed_ras.top, 0, 0, 0, 0, 0, 0);
     for (int k = 0; k < Len5Cfg.ROB_DEPTH; k++)
       $fwrite(fd, ",%h,%h", `ROB.data_valid[k], `ROB.data[k].instr_pc);
     $fwrite(fd, "\n");

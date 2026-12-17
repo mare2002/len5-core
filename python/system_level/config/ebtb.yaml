@@ -1,0 +1,155 @@
+# Paired EBTB sweep on a fixed LEN5 OoO backend.
+architectures:
+  enabled:
+    - len5_ooo_commit@ebtb_gshare_d0
+    - len5_ooo_commit@ebtb_gshare_d16_w21
+    - len5_ooo_commit@ebtb_gshare_d16_w24
+    - len5_ooo_commit@ebtb_gshare_d16_w32
+    - len5_ooo_commit@ebtb_gshare_d16_w40
+    - len5_ooo_commit@ebtb_gshare_d16_wfull
+    - len5_ooo_commit@ebtb_gshare_d32_w21
+    - len5_ooo_commit@ebtb_gshare_d32_w24
+    - len5_ooo_commit@ebtb_gshare_d32_w32
+    - len5_ooo_commit@ebtb_gshare_d32_w40
+    - len5_ooo_commit@ebtb_gshare_d32_wfull
+    - len5_ooo_commit@ebtb_gshare_d64_w21
+    - len5_ooo_commit@ebtb_gshare_d64_w24
+    - len5_ooo_commit@ebtb_gshare_d64_w32
+    - len5_ooo_commit@ebtb_gshare_d64_w40
+    - len5_ooo_commit@ebtb_gshare_d64_wfull
+    - len5_ooo_commit@ebtb_gshare_d128_w21
+    - len5_ooo_commit@ebtb_gshare_d128_w24
+    - len5_ooo_commit@ebtb_gshare_d128_w32
+    - len5_ooo_commit@ebtb_gshare_d128_w40
+    - len5_ooo_commit@ebtb_gshare_d128_wfull
+    - len5_ooo_commit@ebtb_tage_d0
+    - len5_ooo_commit@ebtb_tage_d16_w21
+    - len5_ooo_commit@ebtb_tage_d16_w24
+    - len5_ooo_commit@ebtb_tage_d16_w32
+    - len5_ooo_commit@ebtb_tage_d16_w40
+    - len5_ooo_commit@ebtb_tage_d16_wfull
+    - len5_ooo_commit@ebtb_tage_d32_w21
+    - len5_ooo_commit@ebtb_tage_d32_w24
+    - len5_ooo_commit@ebtb_tage_d32_w32
+    - len5_ooo_commit@ebtb_tage_d32_w40
+    - len5_ooo_commit@ebtb_tage_d32_wfull
+    - len5_ooo_commit@ebtb_tage_d64_w21
+    - len5_ooo_commit@ebtb_tage_d64_w24
+    - len5_ooo_commit@ebtb_tage_d64_w32
+    - len5_ooo_commit@ebtb_tage_d64_w40
+    - len5_ooo_commit@ebtb_tage_d64_wfull
+    - len5_ooo_commit@ebtb_tage_d128_w21
+    - len5_ooo_commit@ebtb_tage_d128_w24
+    - len5_ooo_commit@ebtb_tage_d128_w32
+    - len5_ooo_commit@ebtb_tage_d128_w40
+    - len5_ooo_commit@ebtb_tage_d128_wfull
+frontend:
+  enabled: true
+  fetch_width: 8
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12, offset_bits: 13, replacement: fifo, organization: per_bundle}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, offset_bits: 13, rtl_compatible: true, replacement: fifo, latency: 1, organization: per_bundle}
+  ras: {depth: 4, access_stage: predecode}
+  btq: {capacity: 16, training_width: 1, coalesce: false}
+  bim: {entries: 2048, counter_bits: 2}
+  gshare: {organization: per_bundle, entries: 2048, history_length: 64, bypass_entries: 2}
+  tage:
+    tables:
+      - {entries: 128, tag_bits: 7, history_length: 2}
+      - {entries: 128, tag_bits: 7, history_length: 4}
+      - {entries: 256, tag_bits: 8, history_length: 8}
+      - {entries: 256, tag_bits: 8, history_length: 16}
+      - {entries: 128, tag_bits: 9, history_length: 32}
+      - {entries: 128, tag_bits: 9, history_length: 64}
+  variants:
+    ebtb_gshare_d0:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 0, extended_offset_bits: full}}
+    ebtb_gshare_d16_w21:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 21}}
+    ebtb_gshare_d16_w24:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 24}}
+    ebtb_gshare_d16_w32:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 32}}
+    ebtb_gshare_d16_w40:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 40}}
+    ebtb_gshare_d16_wfull:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 16, extended_offset_bits: full}}
+    ebtb_gshare_d32_w21:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 21}}
+    ebtb_gshare_d32_w24:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 24}}
+    ebtb_gshare_d32_w32:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 32}}
+    ebtb_gshare_d32_w40:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 40}}
+    ebtb_gshare_d32_wfull:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 32, extended_offset_bits: full}}
+    ebtb_gshare_d64_w21:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 21}}
+    ebtb_gshare_d64_w24:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 24}}
+    ebtb_gshare_d64_w32:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 32}}
+    ebtb_gshare_d64_w40:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 40}}
+    ebtb_gshare_d64_wfull:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 64, extended_offset_bits: full}}
+    ebtb_gshare_d128_w21:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 21}}
+    ebtb_gshare_d128_w24:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 24}}
+    ebtb_gshare_d128_w32:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 32}}
+    ebtb_gshare_d128_w40:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 40}}
+    ebtb_gshare_d128_wfull:
+      frontend: {predictor: gshare_len5, l1_btb: {extended_entries: 128, extended_offset_bits: full}}
+    ebtb_tage_d0:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 0, extended_offset_bits: full}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d16_w21:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 21}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d16_w24:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 24}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d16_w32:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 32}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d16_w40:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 16, extended_offset_bits: 40}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d16_wfull:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 16, extended_offset_bits: full}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d32_w21:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 21}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d32_w24:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 24}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d32_w32:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 32}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d32_w40:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 32, extended_offset_bits: 40}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d32_wfull:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 32, extended_offset_bits: full}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d64_w21:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 21}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d64_w24:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 24}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d64_w32:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 32}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d64_w40:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 64, extended_offset_bits: 40}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d64_wfull:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 64, extended_offset_bits: full}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d128_w21:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 21}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d128_w24:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 24}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d128_w32:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 32}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d128_w40:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 128, extended_offset_bits: 40}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+    ebtb_tage_d128_wfull:
+      frontend: {predictor: tage_len5, l1_btb: {extended_entries: 128, extended_offset_bits: full}, tage: {training_policy: tage_buffer, training_buffer_depth: 2}}
+simulation:
+  dispatch_width: 1
+  max_cycles: 50000000
+workload:
+  region: benchmark
+  exclude_benchmarks: [huffbench, nbody, wikisort, picojpeg, qrduino]
+analysis:
+  seeds: [42, 43, 44]

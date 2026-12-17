@@ -15,15 +15,32 @@
 
 module commit_stage #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type branch_exec_t = `LEN5_BRANCH_EXEC_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
-  localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg)
+  localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
+  localparam type ras_checkpoint_t = `LEN5_RAS_CHECKPOINT_T(Len5Cfg),
+  localparam type cfi_id_t = `LEN5_CFI_ID_T(Len5Cfg),
+  localparam type history_ptr_t = `LEN5_BP_PTR_T(Len5Cfg),
+  localparam type history_resolve_t = `LEN5_BP_RESOLVE_T(Len5Cfg)
 ) (
   input logic clk_i,
   input logic rst_ni,
 
-  // Flush signal
+  // Flush signals
   output logic ex_mis_flush_o,  // flush after misprediction
   output logic except_flush_o,  // flush after exception
+
+  // Allocation and branch execution
+  input  ras_checkpoint_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_ras_checkpoint_i,
+  input  branch_exec_t                              branch_exec_i,
+
+  // Predictor retirement and recovery
+  output logic                        retire_valid_o,
+  output cfi_id_t                     safe_frontier_o,
+  output cfi_id_t                     except_cfi_cut_o,
+  output history_resolve_t            history_resolve_o,
+  output history_ptr_t                restore_history_ptr_o,
+  output ras_checkpoint_t             restore_ras_checkpoint_o,
 
   // Data to frontend
   input  logic                      fe_ready_i,
@@ -88,32 +105,65 @@ module commit_stage #(
   import expipe_pkg::*;
   import len5_pkg::*;
   import csr_pkg::*;
-  import fetch_pkg::resolution_t;
 
+  // ----------------
   // INTERNAL SIGNALS
   // ----------------
+  // Retirement restores the RAS top as committed. Execution also needs the writer ID.
+  typedef struct packed {
+    `LEN5_RAS_SP_T(Len5Cfg)                    sp;
+    `LEN5_RAS_COUNT_T(Len5Cfg)                 count;
+    logic [(Len5Cfg.BP.RAS_EN ? ALEN : 1)-1:0] top;
+    logic                                      top_valid;
+  } ras_top_t;
 
   // Input register data
+  // -------------------
   typedef struct packed {
-    rob_entry_t data;
-    rob_idx_t   rob_idx;
+    ras_top_t      ras_top;
+    logic          ras_action;
+    logic          selected_head;
+    commit_entry_t data;
+    rob_idx_t      rob_idx;
   } inreg_data_t;
 
+  // The buffered output exposes only the result and ROB tag at the low end.
+  typedef struct packed {
+    commit_result_t result;
+    rob_idx_t       rob_idx;
+  } spill_forward_t;
+
+  inreg_data_t inreg_data_in, inreg_data_out;
+
   // Commit decoder
+  // --------------
   comm_type_t cd_comm_type;
+  commit_effect_t cu_effect;
   csr_op_t    cd_csr_op;
 
+  // Branch retirement
+  // -----------------
+  ras_checkpoint_t branch_ras_checkpoint;
+  logic retire, work_retire, head_retire, branch_restart, discard;
+  logic branch_resolved;
+  logic retire_cfi, confirm_prefix, clear_work;
+  cfi_id_t safe_cfi_q, closed_cfi;
+  rob_idx_t work_cfi_count_q;
+
   // ROB <--> input register
-  logic       rob_reg_valid;
-  logic       reg_rob_ready;
-  rob_entry_t rob_reg_head_entry;
-  rob_idx_t   rob_reg_idx;
+  // -----------------------
+  logic          rob_reg_valid;
+  logic          reg_rob_ready;
+  commit_entry_t rob_reg_head_entry;
+  rob_idx_t      rob_reg_idx;
 
   // Store write authorization
+  // -------------------------
   logic rob_sb_mem_clear;
   logic inreg_blocks_store, spill_blocks_store;
 
-  // ROB <--> Operands forwarding logic
+  // ROB <--> operand forwarding logic
+  // ---------------------------------
   logic [Len5Cfg.ISSUE_WIDTH-1:0] rob_opfwd_rs1_valid, rob_opfwd_rs1_ready;
   logic [Len5Cfg.ISSUE_WIDTH-1:0][XLEN-1:0] rob_opfwd_rs1_value;
   logic [Len5Cfg.ISSUE_WIDTH-1:0] rob_opfwd_rs2_valid, rob_opfwd_rs2_ready;
@@ -122,93 +172,107 @@ module commit_stage #(
   logic        [Len5Cfg.ISSUE_WIDTH-1:0][XLEN-1:0] rob_opfwd_rs3_value;
 
   // Input register <--> commit CU
+  // -----------------------------
   logic                                            inreg_cu_mispredicted;
   logic                                            cu_inreg_ready;
   logic                                            inreg_cu_valid;
 
   // Input registers <--> outputs
-  logic                                            inreg_buff_full;
-  inreg_data_t                                     inreg_buff_data;
+  // ----------------------------
+  logic           inreg_buff_full;
+  spill_forward_t inreg_buff_data;
 
   // Committing instruction register
+  // -------------------------------
   logic comm_reg_en, comm_reg_clr;
   inreg_data_t comm_reg_data;
   csr_op_t     comm_reg_csr_op;
   logic        comm_reg_valid;
 
   // Commit adder
+  // ------------
   logic [XLEN-1:0] adder_op, adder_out;
 
-  // rd MUX
+  // Destination register MUX
+  // ------------------------
   comm_rd_sel_t                     cu_rd_sel;
   logic          [        XLEN-1:0] rd_value;
 
-  // CSR MUX
+  // CSR data MUX
+  // ------------
   comm_csr_sel_t                    cu_csr_sel;
   logic          [CSR_ADDR_LEN-1:0] cu_csr_addr;
   logic          [        XLEN-1:0] csr_data;
   logic          [CSR_ADDR_LEN-1:0] csr_addr;
 
-  // commit CU <--> others
+  // Commit CU <--> others
+  // ---------------------
   logic                             cu_csr_override;
   logic                             cu_mis_flush;
   logic                             cu_except_flush;
   logic                             cu_pc_sel_mepc;
 
-  // -------
-  // MODULES
-  // -------
-
+  // ---------------
+  // COMMIT PIPELINE
+  // ---------------
   //     cdb    \                            /    COMMIT CU   \     / register file(s)
   //              } > ROB > ROB HEAD BUFFER { COMMIT REGISTER  } > { csrs
   // issue logic /                           \ COMMIT DECODER /     \ special cases
 
-  // Reorder Buffer (ROB)
+  // Reorder buffer (ROB)
   // --------------------
   rob #(
     .Len5Cfg(Len5Cfg)
   ) u_rob (
-    .clk_i              (clk_i),
-    .rst_ni             (rst_ni),
-    .flush_i            (cu_mis_flush),
-    .issue_valid_i      (issue_valid_i),
-    .issue_ready_o      (issue_ready_o),
-    .issue_data_i       (issue_data_i),
-    .issue_tail_idx_o   (issue_tail_idx_o),
-    .issue_rs1_rob_idx_i(issue_rs1_rob_idx_i),
-    .opfwd_rs1_valid_o  (rob_opfwd_rs1_valid),
-    .opfwd_rs1_ready_o  (rob_opfwd_rs1_ready),
-    .opfwd_rs1_value_o  (rob_opfwd_rs1_value),
-    .issue_rs2_rob_idx_i(issue_rs2_rob_idx_i),
-    .opfwd_rs2_valid_o  (rob_opfwd_rs2_valid),
-    .opfwd_rs2_ready_o  (rob_opfwd_rs2_ready),
-    .opfwd_rs2_value_o  (rob_opfwd_rs2_value),
-    .issue_rs3_rob_idx_i(issue_rs3_rob_idx_i),
-    .opfwd_rs3_valid_o  (rob_opfwd_rs3_valid),
-    .opfwd_rs3_ready_o  (rob_opfwd_rs3_ready),
-    .opfwd_rs3_value_o  (rob_opfwd_rs3_value),
-    .sb_mem_idx_i       (sb_mem_idx_i),
-    .sb_mem_clear_o     (rob_sb_mem_clear),
-    .comm_valid_o       (rob_reg_valid),
-    .comm_ready_i       (reg_rob_ready),
-    .comm_data_o        (rob_reg_head_entry),
-    .comm_idx_o         (rob_reg_idx),
-    .cdb_valid_i        (cdb_valid_i),
-    .cdb_data_i         (cdb_data_i),
-    .cdb_ready_o        (cdb_ready_o)
+    .clk_i                  (clk_i),
+    .rst_ni                 (rst_ni),
+    .flush_i                (cu_mis_flush),
+    .issue_valid_i          (issue_valid_i),
+    .issue_ready_o          (issue_ready_o),
+    .issue_data_i           (issue_data_i),
+    .issue_tail_idx_o       (issue_tail_idx_o),
+    .issue_rs1_rob_idx_i    (issue_rs1_rob_idx_i),
+    .opfwd_rs1_valid_o      (rob_opfwd_rs1_valid),
+    .opfwd_rs1_ready_o      (rob_opfwd_rs1_ready),
+    .opfwd_rs1_value_o      (rob_opfwd_rs1_value),
+    .issue_rs2_rob_idx_i    (issue_rs2_rob_idx_i),
+    .opfwd_rs2_valid_o      (rob_opfwd_rs2_valid),
+    .opfwd_rs2_ready_o      (rob_opfwd_rs2_ready),
+    .opfwd_rs2_value_o      (rob_opfwd_rs2_value),
+    .issue_rs3_rob_idx_i    (issue_rs3_rob_idx_i),
+    .opfwd_rs3_valid_o      (rob_opfwd_rs3_valid),
+    .opfwd_rs3_ready_o      (rob_opfwd_rs3_ready),
+    .opfwd_rs3_value_o      (rob_opfwd_rs3_value),
+    .sb_mem_idx_i           (sb_mem_idx_i),
+    .sb_mem_clear_o         (rob_sb_mem_clear),
+    .comm_valid_o           (rob_reg_valid),
+    .comm_ready_i           (reg_rob_ready),
+    .comm_data_o            (rob_reg_head_entry),
+    .comm_idx_o             (rob_reg_idx),
+    .branch_slot_i          (branch_exec_i.rob_idx),
+    .issue_ras_checkpoint_i (issue_ras_checkpoint_i),
+    .branch_ras_checkpoint_o(branch_ras_checkpoint),
+    .commit_ras_action_o    (inreg_data_in.ras_action),
+    .commit_ras_sp_o        (inreg_data_in.ras_top.sp),
+    .commit_ras_count_o     (inreg_data_in.ras_top.count),
+    .commit_ras_top_o       (inreg_data_in.ras_top.top),
+    .commit_ras_top_valid_o (inreg_data_in.ras_top.top_valid),
+    .comm_selected_head_o   (inreg_data_in.selected_head),
+    .cdb_valid_i            (cdb_valid_i),
+    .cdb_data_i             (cdb_data_i),
+    .cdb_ready_o            (cdb_ready_o)
   );
 
-  // ROB HEAD BUFFER
+  // ROB head buffer
   // ---------------
-  inreg_data_t inreg_data_in, inreg_data_out;
-
   assign inreg_data_in.data    = rob_reg_head_entry;
   assign inreg_data_in.rob_idx = rob_reg_idx;
 
   // Input spill cell
   spill_cell_ext #(
-    .DATA_T(inreg_data_t),
-    .SKIP  (Len5Cfg.COMMIT_SPILL_SKIP)
+    .DATA_T  (inreg_data_t),
+    .SKIP    (Len5Cfg.COMMIT_SPILL_SKIP),
+    .BUFFER_T(spill_forward_t)
   ) u_input_reg (
     .clk_i      (clk_i),
     .rst_ni     (rst_ni),
@@ -223,6 +287,8 @@ module commit_stage #(
     .buff_data_o(inreg_buff_data)
   );
 
+  // Operand forwarding
+  // ------------------
   operand_forwarding #(
     .Len5Cfg(Len5Cfg)
   ) u_operand_forwarding (
@@ -249,16 +315,16 @@ module commit_stage #(
     .cdb_value_i          (cdb_data_i.res_value),
     .inreg_buff_full_i    (inreg_buff_full),
     .inreg_buff_rob_idx_i (inreg_buff_data.rob_idx),
-    .inreg_buff_value_i   (inreg_buff_data.data.res_value),
+    .inreg_buff_value_i   (inreg_buff_data.result.res_value),
     .inreg_cu_valid_i     (inreg_cu_valid),
     .inreg_rob_idx_i      (inreg_data_out.rob_idx),
-    .inreg_value_i        (inreg_data_out.data.res_value),
+    .inreg_value_i        (inreg_data_out.data.result.res_value),
     .comm_reg_valid_i     (comm_reg_valid),
     .comm_reg_rob_idx_i   (comm_reg_data.rob_idx),
-    .comm_reg_value_i     (comm_reg_data.data.res_value)
+    .comm_reg_value_i     (comm_reg_data.data.result.res_value)
   );
 
-  // COMMITTING INSTRUCTION REGISTER
+  // Committing instruction register
   // -------------------------------
   always_ff @(posedge clk_i or negedge rst_ni) begin : comm_reg
     if (!rst_ni) begin
@@ -276,16 +342,16 @@ module commit_stage #(
     end
   end
 
-  // COMMIT DECODER
+  // Commit decoder
   // --------------
   commit_decoder u_comm_decoder (
     .instruction_i  (inreg_data_out.data.instruction),
-    .except_raised_i(inreg_data_out.data.except_raised),
+    .except_raised_i(inreg_data_out.data.result.except_raised),
     .comm_type_o    (cd_comm_type),
     .csr_op_o       (cd_csr_op)
   );
 
-  // COMMIT CONTROL UNIT
+  // Commit control unit
   // -------------------
   // NOTE: the commit CU is a Moore FSM that receives inputs from the commit
   //       logic input register (spill cell). Since its output will only be
@@ -293,10 +359,11 @@ module commit_stage #(
   //       'comm_reg' register above.
 
   // Misprediction detection
-  assign inreg_cu_mispredicted = inreg_data_out.data.except_code == E_MISPREDICTION;
+  assign inreg_cu_mispredicted = inreg_data_out.data.result.except_code == E_MISPREDICTION;
 
   // Control unit
   commit_cu u_commit_cu (
+    .effect_o           (cu_effect),
     .clk_i             (clk_i),
     .rst_ni            (rst_ni),
     .comm_type_i       (cd_comm_type),
@@ -309,7 +376,7 @@ module commit_stage #(
     .ready_o           (cu_inreg_ready),
     .res_ready_i       (inreg_data_out.data.res_ready),
     // Exception recovery continues after the input spill cell has been flushed.
-    .except_code_i     (comm_reg_data.data.except_code),
+    .except_code_i     (comm_reg_data.data.result.except_code),
     .int_rs_valid_o    (int_rs_valid_o),
     .int_rf_valid_o    (int_rf_valid_o),
     .fp_rs_valid_o     (fp_rs_valid_o),
@@ -328,25 +395,184 @@ module commit_stage #(
     .issue_resume_o    (issue_resume_o)
   );
 
-  // Exception adder
+  // ------------------
+  // PREDICTOR RECOVERY
+  // ------------------
+
+  // Retirement and control flow IDs
+  // -------------------------------
+  // Work slots may retire before the head. Their predictor state becomes safe
+  // when the head retires normally. A restart confirms only the retiring branch.
+  assign retire         = comm_reg_valid && cu_effect == COMMIT_EFFECT_RETIRE;
+  assign head_retire    = retire && comm_reg_data.selected_head;
+  assign work_retire    = retire && !comm_reg_data.selected_head;
+  assign branch_restart = comm_reg_valid && cu_effect == COMMIT_EFFECT_BRANCH_RESTART;
+  assign discard        = comm_reg_valid && cu_effect == COMMIT_EFFECT_DISCARD;
+  assign confirm_prefix = head_retire || branch_restart;
+  assign clear_work     = confirm_prefix || discard;
+
+  assign retire_valid_o  = retire || branch_restart;
+  assign retire_cfi      = retire_valid_o &&
+      csr_comm_insn_o inside {COMM_CSR_INSTR_TYPE_BRANCH, COMM_CSR_INSTR_TYPE_JUMP};
+  assign branch_resolved = branch_exec_i.valid && !branch_exec_i.fault;
+
+  // Fetch assigns consecutive CFI IDs. Include this cycle's confirmation for
+  // RAS writer protection. An exception cuts at the last registered safe ID.
+  assign closed_cfi       = safe_cfi_q + cfi_id_t'(retire_cfi) +
+                            (head_retire ? cfi_id_t'(work_cfi_count_q) : '0);
+  assign safe_frontier_o  = confirm_prefix ? closed_cfi : safe_cfi_q;
+  assign except_cfi_cut_o = safe_cfi_q;
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin : cfi_frontier
+    if (!rst_ni) begin
+      safe_cfi_q       <= '1;  // ID before the first CFI
+      work_cfi_count_q <= '0;
+    end else begin
+      if (confirm_prefix) safe_cfi_q <= closed_cfi;
+
+      if (clear_work) work_cfi_count_q <= '0;
+      else if (work_retire && retire_cfi) work_cfi_count_q <= work_cfi_count_q + 1'b1;
+    end
+  end
+
+  // Conditional branch history
+  // --------------------------
+  if (Len5Cfg.BP.DIR_PRED != BP_OFF) begin : gen_history
+    history_ptr_t resolved_q, confirmed_q, work_count_q;
+    history_ptr_t closed_ptr, confirmed_ptr;
+    logic resolve_conditional, retire_conditional;
+
+    // Execution writes the actual direction at the next resolved history slot.
+    assign resolve_conditional     = branch_resolved && branch_exec_i.conditional;
+    assign history_resolve_o.valid = resolve_conditional;
+    assign history_resolve_o.ptr   = resolved_q;
+    assign history_resolve_o.taken = branch_exec_i.taken;
+
+    // Count conditional branches in the same retirement prefix as the CFI IDs.
+    assign retire_conditional = retire_valid_o && csr_comm_insn_o == COMM_CSR_INSTR_TYPE_BRANCH;
+    assign closed_ptr         = confirmed_q + history_ptr_t'(retire_conditional) +
+                                (head_retire ? work_count_q : '0);
+    assign confirmed_ptr      = confirm_prefix ? closed_ptr : confirmed_q;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : confirmed_history
+      if (!rst_ni) begin
+        confirmed_q  <= '0;
+        work_count_q <= '0;
+      end else begin
+        if (confirm_prefix) confirmed_q <= closed_ptr;
+
+        if (clear_work) work_count_q <= '0;
+        else if (work_retire && retire_conditional) work_count_q <= work_count_q + 1'b1;
+      end
+    end
+
+    // Branch redirects keep resolved outcomes. An exception rewinds execution
+    // and fetch to the confirmed pointer, including any same-cycle confirmation.
+    assign restore_history_ptr_o = cu_except_flush ? confirmed_ptr : resolved_q;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : resolved_history
+      if (!rst_ni) resolved_q <= '0;
+      else if (cu_except_flush) resolved_q <= confirmed_ptr;
+      else if (resolve_conditional) resolved_q <= resolved_q + 1'b1;
+    end
+  end else begin : gen_no_history
+    logic unused_history;
+
+    assign unused_history        = ^{branch_exec_i.conditional, branch_exec_i.taken};
+    assign history_resolve_o     = '0;
+    assign restore_history_ptr_o = '0;
+  end
+
+  // Return address stack
+  // --------------------
+  if (Len5Cfg.BP.RAS_EN) begin : gen_ras
+    ras_top_t confirmed_q, confirmed_top, work_q;
+    ras_checkpoint_t resolved_q, next_resolved, safe_checkpoint;
+    logic retire_action, work_valid_q;
+
+    // Keep the last work-slot RAS action until the head retires or flushes.
+    assign retire_action = retire_cfi && comm_reg_data.ras_action;
+
+    always_ff @(posedge clk_i) begin : work_checkpoint
+      if (work_retire && retire_action) work_q <= comm_reg_data.ras_top;
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : work_checkpoint_valid
+      if (!rst_ni) work_valid_q <= 1'b0;
+      else if (clear_work) work_valid_q <= 1'b0;
+      else if (work_retire && retire_action) work_valid_q <= 1'b1;
+    end
+
+    // A saved work-slot top is younger than the retiring head's own RAS action.
+    always_comb begin : select_confirmed_top
+      confirmed_top = confirmed_q;
+
+      if (head_retire && work_valid_q) confirmed_top = work_q;
+      else if (confirm_prefix && retire_action) confirmed_top = comm_reg_data.ras_top;
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : confirmed_ras
+      if (!rst_ni) confirmed_q <= '0;
+      else if (confirm_prefix) confirmed_q <= confirmed_top;
+    end
+
+    // Exception repair uses the confirmed top. Its writer is already safe.
+    assign safe_checkpoint = '{
+      sp:        confirmed_top.sp,
+      count:     confirmed_top.count,
+      top:       confirmed_top.top,
+      top_valid: confirmed_top.top_valid,
+      committed: 1'b1,
+      default:   '0
+    };
+    assign restore_ras_checkpoint_o = cu_except_flush ? safe_checkpoint : resolved_q;
+
+    // Branch redirects use the last resolved post-action checkpoint. Its writer
+    // can become safe on a later retirement edge while the top stays the same.
+    always_comb begin : resolved_checkpoint
+      next_resolved = resolved_q;
+
+      if (branch_resolved && branch_ras_checkpoint.action) next_resolved = branch_ras_checkpoint;
+
+      next_resolved.committed |= $signed(next_resolved.writer - safe_frontier_o) <= 0;
+    end
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : resolved_ras
+      if (!rst_ni) resolved_q <= '0;
+      else if (cu_except_flush) resolved_q <= safe_checkpoint;
+      else resolved_q <= next_resolved;
+    end
+  end else begin : gen_no_ras
+    logic unused_checkpoints;
+
+    assign unused_checkpoints = ^{branch_resolved, branch_ras_checkpoint,
+                                  comm_reg_data.ras_action, comm_reg_data.ras_top};
+    assign restore_ras_checkpoint_o = '0;
+  end
+
   // ---------------
+  // COMMIT DATAPATH
+  // ---------------
+
+  // Exception address
+  // -----------------
   // NOTE: may be replaced with an or if mtvec.base is aligned to 64 bytes
   assign adder_op  = (csr_mtvec_i.mode == 0) ? 'h0 :
-      {{(XLEN - 2 - EXCEPT_TYPE_LEN) {1'b0}}, comm_reg_data.data.except_code, 2'b00};
+      {{(XLEN - 2 - EXCEPT_TYPE_LEN) {1'b0}}, comm_reg_data.data.result.except_code, 2'b00};
   assign adder_out = {csr_mtvec_i.base, 2'b00} + adder_op;
 
-  // rd MUX
-  // ------
+  // Destination register data
+  // -------------------------
   always_comb begin : rd_value_mux
     case (cu_rd_sel)
       COMM_RD_SEL_EXCEPT: rd_value = adder_out;
       COMM_RD_SEL_CSR:    rd_value = csr_data_i;
-      default:            rd_value = comm_reg_data.data.res_value;
+      default:            rd_value = comm_reg_data.data.result.res_value;
     endcase
   end
 
-  // CSR MUX
-  // -------
+  // CSR data
+  // --------
   always_comb begin : csr_mux
     unique case (cu_csr_sel)
       COMM_CSR_SEL_INSN: begin
@@ -358,11 +584,11 @@ module commit_stage #(
         csr_addr = cu_csr_addr;
       end
       COMM_CSR_SEL_EXCEPT: begin
-        csr_data = {{XLEN - EXCEPT_TYPE_LEN{1'b0}}, comm_reg_data.data.except_code};
+        csr_data = {{XLEN - EXCEPT_TYPE_LEN{1'b0}}, comm_reg_data.data.result.except_code};
         csr_addr = cu_csr_addr;
       end
       COMM_CSR_SEL_INT: begin
-        csr_data = {1'b1, {XLEN - EXCEPT_TYPE_LEN - 1{1'b0}}, comm_reg_data.data.except_code};
+        csr_data = {1'b1, {XLEN - EXCEPT_TYPE_LEN - 1{1'b0}}, comm_reg_data.data.result.except_code};
         csr_addr = cu_csr_addr;
       end
       COMM_CSR_SEL_ZERO: begin
@@ -374,41 +600,46 @@ module commit_stage #(
         csr_addr = cu_csr_addr;
       end
       COMM_CSR_SEL_FAULT_ADDR: begin
-        csr_data = comm_reg_data.data.res_value;
+        csr_data = comm_reg_data.data.result.res_value;
         csr_addr = cu_csr_addr;
       end
       default: begin  // select zero
-        csr_data = comm_reg_data.data.res_value;
+        csr_data = comm_reg_data.data.result.res_value;
         csr_addr = comm_reg_data.data.instruction.i.imm11;
       end
     endcase
   end
+
   assign csr_op_o       = (cu_csr_override) ? CSR_OP_SYSTEM : comm_reg_csr_op;
 
   // -----------------
   // OUTPUT EVALUATION
   // -----------------
 
-  // Data to front-end
+  // Data to the frontend
+  // --------------------
   assign fe_except_pc_o = cu_pc_sel_mepc ? csr_mepc_i : adder_out;
 
   // Data to the register files and status tables
+  // --------------------------------------------
   assign rd_idx_o       = comm_reg_data.data.rd_idx;
   assign rd_rob_idx_o   = comm_reg_data.rob_idx;
   assign rd_value_o     = rd_value;
 
   // Data to CSRs
+  // ------------
   assign csr_addr_o     = csr_addr;
   assign csr_rs1_idx_o  = comm_reg_data.data.instruction.r.rs1;
   assign csr_data_o     = csr_data;
   assign csr_rd_idx_o   = comm_reg_data.data.rd_idx;
 
-  // Data to others
+  // Store authorization and pipeline flush
+  // --------------------------------------
   // Mispredictions use except_code independently of except_raised.
   assign inreg_blocks_store = inreg_cu_valid &&
-      (inreg_data_out.data.except_raised || inreg_data_out.data.except_code == E_MISPREDICTION);
+      (inreg_data_out.data.result.except_raised || inreg_data_out.data.result.except_code == E_MISPREDICTION);
   assign spill_blocks_store = inreg_buff_full &&
-      (inreg_buff_data.data.except_raised || inreg_buff_data.data.except_code == E_MISPREDICTION);
+      (inreg_buff_data.result.except_raised || inreg_buff_data.result.except_code == E_MISPREDICTION);
   // CU ready stays high for ordinary commits and low throughout recovery/serialization.
   assign sb_mem_clear_o = rob_sb_mem_clear && cu_inreg_ready && !inreg_blocks_store && !spill_blocks_store;
   assign ex_mis_flush_o = cu_mis_flush;
@@ -424,20 +655,23 @@ module commit_stage #(
   endproperty
   a_no_except :
   assert property (p_no_except)
-  else $display("WARNING: Committing exception: %s", comm_reg_data.data.except_code.name());
+  else $display("WARNING: Committing exception: %s", comm_reg_data.data.result.except_code.name());
+
   // ISR address
   property p_except;
     @(posedge clk_i) disable iff (!rst_ni) fe_except_raised_o && !cu_pc_sel_mepc |->
-      fe_except_pc_o == ((comm_reg_data.data.except_code << 2) + (csr_mtvec_i.base << 2))
+      fe_except_pc_o == ((comm_reg_data.data.result.except_code << 2) + (csr_mtvec_i.base << 2))
   endproperty
   a_except :
   assert property (p_except);
+
   property p_mret;
     @(posedge clk_i) disable iff (!rst_ni) fe_except_raised_o && cu_pc_sel_mepc |->
       fe_except_pc_o == csr_mepc_i;
   endproperty
   a_mret :
   assert property (p_mret);
+
   // Detect deadlock (watchdog timer)
   property p_watchdog;
     @(posedge clk_i) disable iff (!rst_ni) u_commit_cu.curr_state == u_commit_cu.IDLE |->

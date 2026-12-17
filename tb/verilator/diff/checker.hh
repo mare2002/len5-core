@@ -142,6 +142,7 @@ class Checker {
     void load_request(uint32_t index, uint64_t address, uint8_t mask, Stamp);
     void load_response(uint32_t index, uint64_t data, bool exception, Stamp);
     void load_capture(uint32_t index, uint64_t data, bool exception, Stamp);
+    void transfer_to_commit(uint32_t rob, Stamp);
     void commit(uint32_t rob, uint64_t pc, uint32_t instruction, uint8_t rd, bool write,
                 uint64_t result, bool exception, Stamp, bool fp_write = false);
     void checkpoint(const std::array<uint64_t, 32> &registers, Stamp,
@@ -165,7 +166,7 @@ class Checker {
     const std::vector<Discrepancy> &discrepancies() const { return discrepancies_; }
     const std::string &directory() const { return directory_; }
     std::optional<Event> first_error() const;
-    size_t active_count() const { return active_rob_.size(); }
+    size_t active_count() const { return active_rob_.size() + commit_pending_.size(); }
     uint64_t committed_count() const { return committed_count_; }
     uint64_t checkpoint_count() const { return checkpoint_count_; }
     std::shared_ptr<const TrackedInstruction> instruction(uint64_t id) const;
@@ -184,6 +185,7 @@ class Checker {
     uint64_t out_of_order_commits_ = 0, squashed_count_ = 0, recoveries_ = 0;
     std::map<uint64_t, Ptr> instructions_, architectural_;
     std::deque<Ptr> frontend_;
+    std::deque<Ptr> commit_pending_;
     std::map<uint32_t, Ptr> active_rob_, loads_, stores_;
     struct LoadTransaction {
         Ptr instruction;

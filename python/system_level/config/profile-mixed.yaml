@@ -1,0 +1,8 @@
+architectures: {enabled: [normal_ooo]}
+frontends: [branch_prediction]
+frontend: {fetch_width: 8}
+branch_prediction:
+  profiles:
+    - {name: tagged, predictor: {type: tage_len5}}
+    - {name: global, predictor: {type: gshare_len5}}
+    - {name: exit, predictor: {type: tage_exit}}

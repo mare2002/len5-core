@@ -12,6 +12,8 @@ constexpr unsigned MaxLanes=8;
 struct Config {
     unsigned lanes=1,depth=2,xlen=64,ilen=32,cause_bits=5,req_skip=1,ans_skip=0;
     std::string source,fingerprint;
+    bool answer_skid=true;
+    bool drain_on_flush=false, drain_local_cuts=false;
     unsigned bytes() const { return lanes*4; }
     unsigned mask() const { return (1u<<lanes)-1; }
     void validate() const;
@@ -59,6 +61,7 @@ struct Request {
     unsigned mask=0;
     std::array<Prediction,MaxLanes> predictions{};
     bool metadata_known=true;
+    bool discarded=false, sent=true;
 };
 struct Answer { Request request; Payload payload; uint64_t arrived=0; };
 struct Counters {
@@ -66,10 +69,12 @@ struct Counters {
     uint64_t fault_responses=0,fault_deliveries=0,fault_cancellations=0,ambiguous=0;
 };
 struct State {
+    std::deque<Request> reserved; // PC accepted, bus request still pending.
     std::deque<Request> outstanding;
     std::deque<Answer> completed; // Returned bundles waiting for the answer spill cell.
     std::deque<Answer> answers;
     bool initialized=false,released=false,association_known=true,in_reset=false;
+    bool held_request=false;
     uint64_t epoch=0;
     Counters totals;
     std::array<Counters,3> campaigns{};
@@ -81,13 +86,16 @@ struct Expected {
 };
 struct Transition {
     State next;
-    bool k=false,r=false,d=false,ambiguous=false;
-    uint64_t delivered_id=0,response_id=0;
+    bool reserve=false,k=false,r=false,d=false,ambiguous=false,accepted_discarded=false;
+    uint64_t accepted_id=0,delivered_id=0,response_id=0;
     std::vector<uint64_t> canceled_ids;
     unsigned row() const { return unsigned(k)*4+unsigned(r)*2+unsigned(d); }
 };
 class ReferenceModel {
     Config cfg_; Contract contract_; State state_;
+    bool cancel_all(const Stimulus& s) const {
+        return s.inputs.flush && !(cfg_.drain_on_flush || (cfg_.drain_local_cuts && s.reason=="early"));
+    }
     void cancel(State&,Campaign) const;
 public:
     ReferenceModel(Config,Contract={});
@@ -100,7 +108,7 @@ public:
 Field known(uint64_t,const char*,const char* = "D",std::string={});
 Field unknown(const std::string&);
 Field dont_care(const std::string&);
-unsigned request_mask(uint64_t,const std::array<Prediction,MaxLanes>&,const Config&);
+unsigned raw_request_mask(uint64_t,const Config&);
 std::string inputs_json(const Inputs&,unsigned);
 std::string state_json(const State&);
 std::string config_json(const Config&);

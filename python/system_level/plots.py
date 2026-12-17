@@ -10,6 +10,7 @@ import re
 from .analysis import BLOCKS, IDEAL, IDEAL_OOO, LEN5, NORMAL, PAIRS
 from .config import (BLOCK_ARCHITECTURES, BRANCH_FORWARDING_SUFFIX, SEPARATE_ARCHITECTURES, UNIFIED_SUFFIX,
                      backend_name, frontend_variant)
+from .profiles import display
 from .results import metric_rows
 
 LABEL = {NORMAL: "Normal OoO", LEN5: "LEN5 OoO commit", BLOCKS: "Basic-block OoO commit",
@@ -26,6 +27,9 @@ for suffix, title, short_title, colors in (
         LABEL[variant] = f"{LABEL[architecture]} ({title})"
         SHORT[variant] = f"{SHORT[architecture]} {short_title}"
         COLOR[variant] = color
+LABEL["basic_block_unified_prf"] = "Basic block · unified PRF"
+SHORT["basic_block_unified_prf"] = "Block PRF"
+COLOR["basic_block_unified_prf"] = "#985c11"
 METRIC_LABELS = {"ipc": "Instructions per cycle", "cycles": "Cycles", "committed": "Committed instructions",
                  "rob_occupancy": "Mean occupied ROB entries", "cdb_utilization": "CDB utilization (fraction)",
                  "smt_throughput_improvement": "SMT throughput improvement (%)",
@@ -38,6 +42,7 @@ def register_architectures(names) -> None:
         if name in LABEL or backend_name(name) not in LABEL:
             continue
         base, variant = backend_name(name), frontend_variant(name)
+        variant = display(variant)
         LABEL[name] = f"{LABEL[base]} @ {variant}"
         SHORT[name] = f"{SHORT[base]}@{variant}"
         red, green, blue = (int(COLOR[base][i:i + 2], 16) for i in (1, 3, 5))
@@ -317,6 +322,17 @@ def plot(report: dict, output: Path, preset: str | None = None, *, raw_directory
                                figure_dir=figure_dir)
         elif preset != "none":
             from .frontend_plots import plot_frontend_workload
+            if len(report["points"]) == 1 and any("@fe_" in r["architecture"] for r in report["runs"]):
+                from .dashboard import write_dashboard
+                from .matrix import build_matrix
+                workload = config["workload"]
+                label = Path(workload.get("trace") or "synthetic").parent.name or "synthetic"
+                data = dict(report, architectures=config["architectures"]["enabled"],
+                            runs=[dict(r, benchmark=label) for r in report["runs"]])
+                matrix = build_matrix(data)
+                matrix.update(suite="LEN5 architecture comparison", workload=True)
+                source = os.path.relpath(raw_directory, directory) + "/" if raw_directory else ""
+                write_dashboard(stage, matrix, raw_prefix=source)
             plot_workload(report, figure_dir, preset == "detailed")
             plot_frontend_workload(report, figure_dir, SHORT)
 

@@ -7,9 +7,10 @@ from pathlib import Path
 
 import yaml
 
-from .analysis import PRESETS, experiments
+from .analysis import PRESETS, experiments, plan
+from .profiles import EXIT_OPTIONS, FRONTEND_CHOICES, describe, display
 from .benchmarks import SpikeTools, list_benchmarks, select_benchmark_pairs, select_benchmarks
-from .config import integer, load_config
+from .config import EXIT_SWITCHES, configure, integer, load_config
 from .parallel import Progress
 from .plots import plot
 from .results import (benchmark_summary, clean, inside, metric_rows, read_report, reports, reserve,
@@ -73,6 +74,32 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
                   f"instructions; found {len(window['excluded_csrs'])} CSR records", flush=True)
         return workload, window
 
+    def preview(grids, selections=None):
+        if not (args.dry_run or args.plan_info or args.max_runs):
+            return False
+        # Give each trace its eventual identity without producing or opening a trace.
+        requests = {}
+        if selections:
+            for selection in selections:
+                cfg = deepcopy(config)
+                cfg["workload"]["trace"] = selection[0]
+                if enabled:
+                    cfg["smt"]["workloads"] = {f"thread_{i}": dict(name=n, trace=n)
+                                                for i, n in enumerate(selection)}
+                requests[selection] = cfg, {}
+        else:
+            cfg = deepcopy(config)
+            for thread, name in named.items():
+                cfg["smt"]["workloads"][thread] = dict(name=name, trace=name)
+            requests = {label: (cfg, grid) for label, grid in grids.items()}
+        _, trials, jobs = plan(requests, seeds)
+        total = len(jobs) + sum(len(t.point["config"]["architectures"]["enabled"])
+                                for t in trials if "enabled" in t.modes)
+        describe(config, args.plan_info, total, detailed=args.dry_run)
+        if args.max_runs is not None and total > args.max_runs:
+            raise ValueError(f"expanded plan exceeds --max-runs {args.max_runs}")
+        return args.dry_run
+
     if args.command == "benchmarks":
         excluded = config["workload"]["exclude_benchmarks"]
         if enabled:
@@ -87,6 +114,8 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
                                                 exclude=excluded)
         else:
             selections = [(name,) for name in select_benchmarks(ROOT, args.suite, args.benchmarks, excluded)]
+        if preview({}, selections):
+            return
         destination = reserve(root, "benchmarks", args.name or args.suite, args.output)
         traces = reserve(root, "trace_artifacts", f"benchmarks-{destination.name}")
         names = dict.fromkeys(name for selection in selections for name in selection)
@@ -133,6 +162,19 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
                                f"{data['failures'][0]['error']}. See {destination / 'summary.json'}")
         return
 
+    if args.command == "suite":
+        grids = PRESETS
+    elif args.command == "sweep":
+        grid = dict(PRESETS.get(args.preset, {}))
+        grid.update(sweeps(args.sweep))
+        if not grid:
+            raise ValueError("sweep requires --preset or --sweep")
+        grids = {args.name or args.preset or "custom": grid}
+    else:
+        grids = {args.name or args.project or "workload": {}}
+    if preview(grids):
+        return
+
     if named:
         select_benchmarks(ROOT, args.suite, " ".join(named.values()))
         traces = reserve(root, "trace_artifacts", f"threads-{args.name or args.suite}")
@@ -141,18 +183,8 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
         for thread, name in named.items():
             config["smt"]["workloads"][thread] = dict(loaded[name], name=name)
 
-    if args.command == "suite":
-        grids = PRESETS
-        parent = (reserve(root, "sweeps", args.name or "suite", args.output)
-                  if args.name or args.output else None)
-    elif args.command == "sweep":
-        grid = dict(PRESETS.get(args.preset, {}))
-        grid.update(sweeps(args.sweep))
-        if not grid:
-            raise ValueError("sweep requires --preset or --sweep")
-        grids, parent = {args.name or args.preset or "custom": grid}, None
-    else:
-        grids, parent = {args.name or args.project or "workload": {}}, None
+    parent = (reserve(root, "sweeps", args.name or "suite", args.output)
+              if args.command == "suite" and (args.name or args.output) else None)
 
     kind = "single" if args.command == "simulate" else "sweeps"
     locations = {}
@@ -177,7 +209,8 @@ def run_experiment(args: argparse.Namespace, scripts: SpikeTools, root: Path, co
                 suffix = " + SMT" if row["smt_mode"] == "enabled" else ""
                 if "isolated_thread" in row:
                     suffix = f" (T{row['isolated_thread']} alone)"
-                label = row["architecture"] + suffix
+                backend, _, variant = row["architecture"].partition("@")
+                label = backend + ("@" + display(variant) if variant else "") + suffix
                 bits = row["storage_bits"]
                 storage = "unbounded storage" if bits is None else f"{bits:,} bits"
                 print(f"  {label:<32} {row['mean']:.4f} IPC, {storage}")
@@ -187,6 +220,17 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("command", nargs="?", default="simulate",
                         choices=("simulate", "benchmarks", "sweep", "suite", "report", "list-benchmarks", "clean"))
+    parser.add_argument("--architectures", "--backends", nargs="+", help="backend IDs to run")
+    parser.add_argument("--frontends", nargs="+", choices=FRONTEND_CHOICES)
+    for flag in EXIT_SWITCHES:
+        parser.add_argument("--exit-tage-" + flag.replace("_", "-"), action=argparse.BooleanOptionalAction)
+    parser.add_argument("--exit-tage-hysteresis", type=int, choices=(1, 4))
+    parser.add_argument("--exit-tage-ways", type=int, choices=(1, 2, 4))
+    parser.add_argument("--exit-tage-policy", choices=("longest", "confidence", "tier"))
+    parser.add_argument("--exit-tage-retarget-policy", choices=("conservative", "balanced", "aggressive"))
+    parser.add_argument("--exit-tage-nt-mode", choices=("taken_only", "prefix_nt", "bundle_nt", "slot_nt"))
+    parser.add_argument("--dry-run", action="store_true", help="validate and print jobs without running")
+    parser.add_argument("--max-runs", type=int, help="reject larger expanded plans")
     parser.add_argument("--config", type=Path, default=PACKAGE / "config.yaml")
     parser.add_argument("--build-dir", type=Path, default=Path(os.environ.get("BUILD_DIR") or ROOT / "build"))
     parser.add_argument("--name", help="run directory name")
@@ -244,7 +288,13 @@ def main() -> None:
             raise ValueError("--benchmark-pairs requires the benchmarks command")
         if args.pair_mode is not None and args.command != "benchmarks":
             raise ValueError("--pair-mode requires the benchmarks command")
-        config = load_config(args.config)
+        args.plan_info = {}
+        options = {key: getattr(args, "exit_tage_" + key) for key in EXIT_OPTIONS
+                   if getattr(args, "exit_tage_" + key) is not None}
+        config = load_config(args.config, frontends=args.frontends, backends=args.architectures,
+                             exit_options=options, plan_info=args.plan_info)
+        if args.max_runs is not None:
+            integer(args.max_runs, "--max-runs")
         if args.plot_preset:
             config["plotting"]["preset"] = args.plot_preset
         if args.smt is not None:
@@ -256,7 +306,7 @@ def main() -> None:
             config["workload"]["instructions"] = args.instructions
         integer(args.spike_timeout, "--spike-timeout")
         tools = SpikeTools(ROOT, args.make, args.spike, args.riscv_prefix, args.spike_timeout)
-        run_experiment(args, tools, root, config, get_seeds(args, config))
+        run_experiment(args, tools, root, configure(config), get_seeds(args, config))
     except (ValueError, OSError, RuntimeError, yaml.YAMLError) as error:
         parser.error(str(error))
     except ModuleNotFoundError as error:

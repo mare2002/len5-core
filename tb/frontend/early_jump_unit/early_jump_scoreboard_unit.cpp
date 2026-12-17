@@ -7,7 +7,7 @@
 TbLogger logger;
 using namespace len5::early;
 static Outputs actual(const Expected& e,unsigned lanes) {
-    Outputs o; o.early=e.early.value; o.mem_flush=e.mem_flush.value; o.base=e.base.value; o.offset=e.offset.value; o.mask=e.mask.value;
+    Outputs o; o.early=e.early.value; o.mem_flush=e.mem_flush.value; o.redirect_pc=e.redirect_pc.value; o.mask=e.mask.value;
     for(unsigned k=0;k<lanes;++k) o.predictions[k]={e.predictions[k].pc.value,e.predictions[k].target.value,bool(e.predictions[k].hit.value),bool(e.predictions[k].taken.value)};
     return o;
 }
@@ -53,7 +53,7 @@ int main(int argc,char** argv) {
         s.inputs.feedback=model.feedback(s.inputs); Sample sample; sample.stimulus=s; sample.phase=phase; sample.cycle=cycle;
         sample.before=model.state(); sample.observed_inputs=s.inputs; sample.transition=model.plan(s,cycle);
         sample.after=sample.transition.next; sample.expected=model.outputs(s); sample.actual=actual(sample.expected,c.lanes);
-        if(fault) sample.actual.offset^=4;
+        if(fault) sample.actual.redirect_pc^=4;
         scb.sample(sample);
         if(phase=="pre") model.rising_edge(sample.transition);
     };
@@ -66,7 +66,7 @@ int main(int argc,char** argv) {
     } else {
         take(probe,"probe",3,test=="unverified");
         Stimulus ordinary; ordinary.inputs.valid=ordinary.inputs.ready=true; ordinary.inputs.mask=3;
-        ordinary.inputs.words[0]=0x00108093; ordinary.inputs.words[1]=0x00028067;
+    ordinary.inputs.words[0]=0x00108093; ordinary.inputs.words[1]=jalr(0,7,0);
         take(ordinary,"pre",4,false);
         take(probe,"probe",5,true);
     }

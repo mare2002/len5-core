@@ -1,0 +1,5 @@
+{"backend":1,"cycles":41523,"retired":14121,"ipc":0.340077,"ports":[
+{"port":0,"accepted":30743,"completed":30742,"requests_per_cycle":0.740385,"latency":1.000000,"max_outstanding":1,"average_outstanding":0.740361,"max_buffer":0,"average_buffer":0.000000,"request_stalls":0,"response_stalls":0},
+{"port":1,"accepted":2922,"completed":2922,"requests_per_cycle":0.070371,"latency":1.000000,"max_outstanding":1,"average_outstanding":0.070371,"max_buffer":0,"average_buffer":0.000000,"request_stalls":0,"response_stalls":0},
+{"port":2,"accepted":2616,"completed":2616,"requests_per_cycle":0.063001,"latency":1.000000,"max_outstanding":1,"average_outstanding":0.063001,"max_buffer":0,"average_buffer":0.000000,"request_stalls":0,"response_stalls":0} 
+]}

@@ -42,6 +42,37 @@ int main() {
         check(training_window(20, 10, 20), "overwrite edge freezes preceding prediction");
         check(!training_window(21, 10, 20), "overwritten state cannot witness old update");
         {
+            HierarchicalPredictor bp(c);
+            const auto cold = bp.lookup(0x104);
+            check(!cold.l0[1].prediction.hit && !cold.early[1].prediction.hit, "cold target tables miss");
+            bp.train({1, 0x104, 0x204, Cfi::Jal, true});
+            check(bp.lookup(0x104).l0[1].prediction.target == 0x204, "L0 stores the physical column");
+            bp.train({2, 0x108, 0x8000, Cfi::Jalr, true});
+            const auto extended = bp.lookup(0x104);
+            check(!extended.l0[2].prediction.hit && extended.early[2].prediction.hit &&
+                      extended.early[2].prediction.target == 0x8000, "far target requires L1 ownership");
+            bp.train({3, 0x10c, 0x9000, Cfi::Jalr, true});
+            const auto replaced = bp.lookup(0x104);
+            check(!replaced.early[2].prediction.hit && replaced.early[3].prediction.target == 0x9000 &&
+                      replaced.early[1].prediction.target == 0x204, "extended overwrite preserves short columns");
+            const auto alias = bp.lookup(0x40000100);
+            check(alias.early[3].prediction.target == 0x9000 &&
+                      alias.early[3].prediction.hit, "extended ownership uses the matched physical column");
+            bp.train({4, 0x104, 0x1100, Cfi::Jal, true});
+            check(bp.lookup(0x104).l0[1].prediction.target == 0x1100 &&
+                      bp.lookup(0x104).l0[1].prediction.hit, "L0 covers the aligned positive short endpoint");
+            for (unsigned row = 0; row < HierarchicalPredictor::Rows; ++row) bp.tick();
+            const auto predicted = bp.direction(0x100, 0x101);
+            check(predicted.valid && predicted.row == 16 && predicted.counters[0] == 2,
+                  "bundle number and folded history select a vector row");
+            Training direction{4, 0x100, 0x104, Cfi::Branch, false, true, false, 16, 2};
+            const auto first = bp.train(direction);
+            ++direction.id;
+            const auto second = bp.train(direction);
+            check(first && second && first->after == 1 && second->before == 1 && second->after == 0 &&
+                      bp.counter(16 * c.lanes + 1) == 2, "bypass trains only the matching physical column");
+        }
+        {
             Predictor p(c);
             p.update({8, 0x180, true, false});
             p.update({0x180, 0x100, true, false});
@@ -564,14 +595,26 @@ int main() {
         check(p.expected.write.known && p.expected.write.value == 0,
               "unrelated known check survives uncertainty");
         i.grant = true;
-        composition.edge(i, composition.plan(i, 6));
+        p = composition.plan(i, 6);
+        check(p.mt.k && p.mt.accepted_discarded, "held younger request still earns a bus response");
+        composition.edge(i, p);
+        i.grant = false;
+        i.response_valid = true;
+        p = composition.plan(i, 7);
+        check(p.mt.r && !p.a, "drain the killed request before returning the live bundle");
+        composition.edge(i, p);
+        i.response_valid = false;
+        i.grant = true;
+        p = composition.plan(i, 8);
+        check(p.mt.k && !p.mt.accepted_discarded, "new fetch is live after the older drain");
+        composition.edge(i, p);
         i.grant = false;
         i.response_valid = true;
         i.response.words.fill(0x13);
         i.response.words[0] = 0x00008067;
-        composition.edge(i, composition.plan(i, 7));
+        composition.edge(i, composition.plan(i, 9));
         i.response_valid = false;
-        p = composition.plan(i, 8);
+        p = composition.plan(i, 10);
         check(p.uncertain && !p.expected.early_flush.known && !p.expected.response_ready.known,
               "unknown return control propagates into cancellation-dependent "
               "memory readiness");
@@ -587,27 +630,58 @@ int main() {
             z.rst_n = true;
             unknown.edge(z, unknown.plan(z, 1));
             z.flush = true;
+        z.commit = true;
             z.reason = "exception";
             unknown.edge(z, unknown.plan(z, 2));
-            z.flush = false;
+        z.flush = z.commit = false;
             z.grant = true;
-            unknown.edge(z, unknown.plan(z, 3));
+        auto killed = unknown.plan(z, 3);
+        check(killed.mt.k && killed.mt.accepted_discarded, "early held offer still drains after exception");
+        unknown.edge(z, killed);
+        z.grant = false;
+        z.response_valid = true;
+        unknown.edge(z, unknown.plan(z, 4));
+        z.response_valid = false;
+        z.grant = true;
+        auto live = unknown.plan(z, 5);
+        check(live.mt.k && live.expected.address.value == 0, "trap redirect grants the initialized stream");
+        unknown.edge(z, live);
             z.grant = false;
             z.response_valid = true;
             z.response.words.fill(0x13);
             z.response.words[0] = 0x0080006f;
-            z.response.errors = 1;
-            z.response.causes[0] = 0;
-            unknown.edge(z, unknown.plan(z, 4));
+        z.response.errors = 0;
+        unknown.edge(z, unknown.plan(z, 6));
             z.response_valid = false;
-            auto a = unknown.plan(z, 5);
+        auto a = unknown.plan(z, 7);
             check(a.a && !a.uncertain && a.ee.selection.target.known && a.ee.selection.target.value == 8,
                   "unknown P does not weaken independent direct-JAL arithmetic");
             unknown.edge(z, a);
-            auto d = unknown.plan(z, 6);
-            check(d.expected.lanes[0].error.known && d.expected.lanes[0].error.value == 1 &&
-                      d.expected.lanes[0].cause.known && d.expected.lanes[0].cause.value == 0,
-                  "unknown P does not weaken independently known raised cause zero");
+        auto d = unknown.plan(z, 8);
+        check(d.expected.lanes[0].error.known && d.expected.lanes[0].error.value == 0,
+              "unknown P does not weaken the independently known JAL status");
+        Composition fault(c);
+        z.rst_n = false;
+        fault.input_change(z);
+        fault.edge(z, fault.plan(z, 0));
+        z.rst_n = true;
+        fault.edge(z, fault.plan(z, 1));
+        z.grant = true;
+        fault.edge(z, fault.plan(z, 2));
+        z.grant = false;
+        z.response_valid = true;
+        z.response.errors = 1;
+        z.response.causes[0] = 0;
+        fault.edge(z, fault.plan(z, 3));
+        z.response_valid = false;
+        auto fault_plan = fault.plan(z, 4);
+        check(fault_plan.a && fault_plan.ee.selection.target.value == 4,
+              "fetch fault terminates delivery without decoding the JAL");
+        fault.edge(z, fault_plan);
+        auto delivered_fault = fault.plan(z, 5);
+        check(delivered_fault.expected.lanes[0].error.known && delivered_fault.expected.lanes[0].error.value == 1 &&
+                  delivered_fault.expected.lanes[0].cause.known && delivered_fault.expected.lanes[0].cause.value == 0,
+              "fetch fault transports an independently known cause zero");
             check(!unknown.ras().predictive.known,
                   "direct JAL did not repair unknown P from any observation");
         }

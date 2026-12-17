@@ -12,9 +12,6 @@
 // Author: Marco Andorno
 // Date: 03/10/2019
 
-
-
-
 module pc_gen #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
   localparam logic [len5_pkg::XLEN-1:0] BOOT_PC = Len5Cfg.BOOT_PC
@@ -25,93 +22,88 @@ module pc_gen #(
   input  logic                   [len5_pkg::XLEN-1:0] comm_except_pc_i,
   input  logic                                        bu_res_valid_i,
   input  fetch_pkg::resolution_t                      bu_res_i,
-  input  logic                   [len5_pkg::XLEN-1:0] pred_target_i,
-  input  logic                                        pred_taken_i,
-  input  logic                                        mem_ready_i,
-  output logic                                        valid_o,
-  output logic                                        bu_ready_o,
-  output logic                   [len5_pkg::XLEN-1:0] pc_o,
-  input  logic                                        early_jump_valid_i,
-  input  logic                   [len5_pkg::XLEN-1:0] early_jump_offs_i,
-  input  logic                   [len5_pkg::XLEN-1:0] early_jump_base_i,
-  output logic                   [len5_pkg::XLEN-1:0] early_jump_target_o
+
+  // Predicted target operands and the final predecode successor
+  input  logic                       l0_taken_i,
+  input  logic [len5_pkg::XLEN-1:0]  l0_pc_i,
+  input  logic [len5_pkg::XLEN-1:0]  l0_offset_i,
+  input  logic                       l1_redirect_i,
+  input  logic [len5_pkg::XLEN-1:0]  l1_pc_i,
+  input  logic [len5_pkg::XLEN-1:0]  l1_offset_i,
+  input  logic                       predecode_redirect_i,
+  input  logic [len5_pkg::XLEN-1:0]  predecode_pc_i,
+
+  input  logic                       mem_ready_i,
+  output fetch_pkg::aligned_pc_t     fetch_target_o,
+  output logic                       valid_o,
+  output logic                       bu_ready_o,
+  output logic [len5_pkg::XLEN-1:0]  pc_o
 );
 
   import len5_pkg::*;
-  import len5_config_pkg::*;
-  import fetch_pkg::*;
 
-  // INTERNAL SIGNALS
+  localparam int unsigned BundleBytes = ILEN_BYTE * Len5Cfg.LEN5_MULTIPLE_ISSUES;
+
+  logic [XLEN-1:0] next_pc, add_base, add_offset, adder_out;
+  logic            recover, redirect;
+
+  // -------------
+  // PC GENERATION
+  // -------------
+
+  // Redirect control
   // ----------------
-  logic [len5_pkg::XLEN-1:0] next_pc, add_pc_base, adder_out, add_pc_offset, add_pc_early_jump;
-  logic [Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS:0] pc_increase;
+  assign recover  = bu_res_valid_i && bu_res_i.mispredict;
+  assign redirect = comm_except_raised_i || recover || predecode_redirect_i || l1_redirect_i;
 
-  // -------------------
-  // PC GENERATION LOGIC
-  // -------------------
-  // Target address operands mux
-  if (Len5Cfg.LEN5_MULTIPLE_ISSUES == 1) begin : gen_single_pc_increase
-    assign pc_increase = -1'b1;
-  end else begin : gen_multiple_pc_increase
-    always_comb begin : pc_increase_mux
-      if (bu_res_valid_i && bu_res_i.mispredict) begin
-        pc_increase = {{Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS{1'b0}}, 1'b1};
-      end else begin
-        pc_increase = -{1'b1, pc_o[ILEN_BIT_SUFF+Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS-1:ILEN_BIT_SUFF]};
-      end
-    end
-  end
-
+  // Target adder
+  // ------------
+  // L0 and L1 share the address adder with sequential fetch and branch fall-through.
+  // For an extended target, L1 supplies the absolute address and a zero offset.
   always_comb begin : tgt_addr_op_mux
-    if (early_jump_valid_i && !(bu_res_valid_i && bu_res_i.mispredict)) begin
-      add_pc_offset     = early_jump_base_i;
-      add_pc_early_jump = early_jump_offs_i;
+    if (recover) begin
+      add_base   = bu_res_i.pc;
+      add_offset = XLEN'(ILEN_BYTE);
+    end else if (l1_redirect_i) begin
+      add_base   = l1_pc_i;
+      add_offset = l1_offset_i;
+    end else if (l0_taken_i) begin
+      add_base   = l0_pc_i;
+      add_offset = l0_offset_i;
     end else begin
-      add_pc_offset = {
-        {{(64 - Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS - 1) {1'b0}}, pc_increase} << ILEN_BIT_SUFF
-      };
-      add_pc_early_jump = {pc_o[XLEN-1:ILEN_BIT_SUFF], {ILEN_BIT_SUFF{1'b0}}};
+      add_base   = pc_o & ~XLEN'(BundleBytes - 1);
+      add_offset = XLEN'(BundleBytes);
     end
   end
 
-  // Mux + adder
-  assign add_pc_base = (bu_res_valid_i && bu_res_i.mispredict) ? bu_res_i.pc : add_pc_early_jump;
-  assign adder_out   = add_pc_base + add_pc_offset;
+  assign adder_out = add_base + add_offset;
+  // Sampled on an accepted fetch or L1 redirect for the corresponding request.
+  assign fetch_target_o = adder_out[XLEN-1:ILEN_BIT_SUFF];
 
-  // Priority list for choosing the next PC value:
-  // 1) Exception
-  // 2) Misprediction
-  // 3) Default PC+jump immediate
-  // 4) Branch prediction
-  // 5) Default PC+4
+  // Next PC selection
+  // -----------------
+  // Next PC priority, highest first
+  // 1) Commit exception PC
+  // 2) Branch misprediction (resolved target if taken, branch PC + 4 otherwise)
+  // 3) Final predecode correction
+  // 4) L1 correction to the successor followed at fetch
+  // 5) Taken L0 prediction
+  // 6) Start of the next aligned fetch bundle
   always_comb begin : pc_priority_enc
-    if (comm_except_raised_i) begin
-      next_pc = comm_except_pc_i;
-    end else if (bu_res_valid_i && bu_res_i.mispredict) begin
-      if (bu_res_i.taken) begin
-        next_pc = bu_res_i.target;
-      end else begin
-        next_pc = adder_out;
-      end
-    end else if (pred_taken_i && !early_jump_valid_i) begin
-      next_pc = pred_target_i;
-    end else begin
-      next_pc = adder_out;
-    end
-  end : pc_priority_enc
+    if (comm_except_raised_i) next_pc = comm_except_pc_i;
+    else if (recover && bu_res_i.taken) next_pc = bu_res_i.target;
+    else if (!recover && predecode_redirect_i) next_pc = predecode_pc_i;
+    else next_pc = adder_out;
+  end
 
   // PC register
+  // -----------
+  // A redirect suppresses the current fetch and loads the new PC even if memory is stalled.
   always_ff @(posedge clk_i or negedge rst_ni) begin : pc_reg
-    if (!rst_ni) begin
-      pc_o <= BOOT_PC;
-    end else if (comm_except_raised_i || (bu_res_valid_i && bu_res_i.mispredict) || mem_ready_i || early_jump_valid_i) begin
-      pc_o <= next_pc;
-    end
-  end : pc_reg
+    if (!rst_ni) pc_o <= BOOT_PC;
+    else if (mem_ready_i || redirect) pc_o <= next_pc;
+  end
 
-  // Output valid and ready
-  // A held early correction must not issue fetches that its completion will flush.
-  assign valid_o = rst_ni & !(bu_res_valid_i & bu_res_i.mispredict) & !comm_except_raised_i & !early_jump_valid_i;
+  assign valid_o    = rst_ni && !redirect;
   assign bu_ready_o = 1'b1;
-  assign early_jump_target_o = next_pc;
 endmodule

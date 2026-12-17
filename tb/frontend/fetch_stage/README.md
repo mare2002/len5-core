@@ -41,9 +41,28 @@ require all selected verification obligations to be completed. Exit0 with warnin
 is successful execution with incomplete verification, never full specification sign-off.
 
 
-## Final backend/history audit (2026-10-16)
+## Hierarchical predictor verification
 
-The current source remains **N=4**. See
+The composed fixture drives L0, L1 and GShare training from its ordered
+retirement model. The fixture checks delayed target replies, EBTB ownership,
+raw instruction delivery, and recovery using a compact RAS checkpoint and
+resolved history. The checker reconstructs accepted memory requests in bus
+order, including requests that must drain after a local redirect.
+
+FE-T15 crosses the GShare counter threshold in each direction. FE-T19
+demonstrates that a JAL still selects its decoded target when its direction
+counter would predict not-taken. GH01 checks that a retired branch updates its
+saved row after speculative history has changed. Use `history_audit.py` on a
+full-journal GH01 or FE-T15 run to check the saved coordinate and counter bypass
+against the public training inputs.
+
+The [design](../../../BRANCH_PREDICTOR_DESIGN.md) and
+[progress record](../../../BRANCH_PREDICTOR_PROGRESS.md) give the current
+production configuration, results, and deferred coverage.
+
+## Historical backend/history audit (2026-10-16)
+
+This baseline used **N=4**. See
 [FINAL_FRONTEND_ARCHITECTURE_AUDIT.md](FINAL_FRONTEND_ARCHITECTURE_AUDIT.md)
 for source evidence, exact cycle traces, resource measurements and the predictor
 architecture recommendation. Historical counts below describe earlier binaries.
@@ -90,7 +109,7 @@ python3 tb/frontend/fetch_stage/history_audit_unit.py
 python3 tb/frontend/fetch_stage/history_audit.py <GH01-or-FE-T15-run-directory>
 ```
 
-The recommendation is to retain the approved resolution-indexed implementation
+The recommendation at this checkpoint was to retain the resolution-indexed implementation
 for the issue-stage verification baseline. Its different-counter attribution is
 now explicit and tested, not mistaken for prediction-index-consistent training.
 A concrete saved-index hardware/interface proposal is documented for separate

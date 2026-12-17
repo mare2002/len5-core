@@ -24,7 +24,10 @@ def main():
     args=p.parse_args()
     if args.jobs<1:p.error('jobs must be positive')
     binary=args.binary.resolve()
-    files={name+'.sv':ROOT/('rtl/frontend/'+name+'.sv') for name in ['fetch_stage','gshare','btb','gen_valid_instr','fetch_mem_if']}
+    frontend = ROOT/'rtl/frontend'
+    files = {name: frontend/name for name in ('fetch_stage.sv', 'fetch_mem_if.sv')}
+    files.update({name: frontend/'branch-pred'/name for name in (
+        'bp_direction_table.sv', 'bp_gshare.sv', 'bp_l1.sv', 'fetch_prediction_unit.sv')})
     originals={name:path.read_bytes() for name,path in files.items()}
     config=configuration(); config['fingerprint']=fingerprint(config)
     args.output.mkdir(parents=True,exist_ok=True)
@@ -38,24 +41,35 @@ def main():
     before=baseline('original-before')
     # All edits are applied to private copies. Count guards prevent accidental edits at changed sites.
     mutations=[
-        ('lost-training','09','FE05','fetch_stage.sv','.bu_res_valid_i(bu_bpu_valid_i)',".bu_res_valid_i(1'b0)",1),
-        ('wrong-integrated-initial','08','FE05','gshare.sv',"fetch_pkg::c2b_t'(Len5Cfg.BPU_INIT_C2B)",'fetch_pkg::WNT',1),
-        ('invert-history','13','FE05','gshare.sv','history[HLEN-2:0], res_taken_i','history[HLEN-2:0], ~res_taken_i',1),
-        ('wrong-btb-target','18','FE04','btb.sv','res_target_i[XLEN-1:OFFSET];',"res_target_i[XLEN-1:OFFSET] + 1'b1;",1),
-        ('take-without-hit','08','FE03','gen_valid_instr.sv','pred_i[i].hit & pred_i[i].taken','pred_i[i].taken',1),
-        ('current-predictions','05','FE06','fetch_mem_if.sv','response_metadata.pred_data;','fetch_pred_i;',1),
-        ('wrong-eju-ready','25','FE10','fetch_stage.sv','.issue_ready_i      (spill_ready)','.issue_ready_i      (issue_ready_i)',1),
-        ('lost-call-confirm','34','FE11','fetch_stage.sv','.call_confirm_i     (bu_call_confirm_i)',".call_confirm_i     (1'b0)",1),
-        ('lost-eju-metadata','30','FE12','fetch_stage.sv','.pred_i(early_pred_mixer)','.pred_i(mem_if_pred)',1),
-        ('early-flush-drops-current-answer','46','FE14','fetch_stage.sv','.valid_i(issue_valid),','.valid_i(issue_valid && !early_jump_mem_flush_o),',1),
-        ('drop-error','07','FM11','fetch_mem_if.sv','ans_reg_in.except_raised = response_result.except_raised;',"ans_reg_in.except_raised = '0;",1),
-        ('wrong-fault-pc','07','FM11','fetch_mem_if.sv','issue_pred_o[i]          = ans_reg_out.pred_data[i];',"issue_pred_o[i] = ans_reg_out.pred_data[i]; issue_pred_o[i].pc = ans_reg_out.pred_data[i].pc + 64'd4;",1),
+        ('lost-training','18','FE05','fetch_stage.sv','.train_i(target_train_i)',
+         ".train_i('0)",1),
+        ('wrong-integrated-initial','15','FE05','bp_gshare.sv',
+         '.InitialState(Len5Cfg.BPU_INIT_C2B)', ".InitialState(2'b01)",1),
+        ('invert-history','15','FE05','bp_gshare.sv','.taken_i,',
+         ".taken_i(!taken_i),",1),
+        ('wrong-btb-target','18','FE04','bp_l1.sv',"prediction_o[slot].offset = column.offset",
+         "prediction_o[slot].offset = column.offset + 1'b1",1),
+        ('ignore-advanced-direction','15','FE04','fetch_prediction_unit.sv',
+         '(dir_valid_i[i] ? dir_taken_i[i] : steering_i.branch_taken[i])', 'steering_i.branch_taken[i]',1),
+        ('current-predictions','05','FE06','fetch_mem_if.sv',
+         "ans_reg_in.bundle_pc = {response_metadata[RequestBits-1:SlotBits], {BundleBits{1'b0}}};",
+         "ans_reg_in.bundle_pc = {fetch_request_i[RequestBits-1:SlotBits], {BundleBits{1'b0}}};",1),
+        ('wrong-eju-ready','25','FE10','fetch_stage.sv','.issue_ready_i      (spill_ready)',
+         '.issue_ready_i      (issue_ready_i)',1),
+        ('lost-ras-recovery','34','FE11','fetch_stage.sv','.restore_ras_i      (cfi_restart_i)',
+         ".restore_ras_i      (1'b0)",1),
+        ('lost-eju-metadata','30','FE12','fetch_stage.sv','.taken_i        (early_taken_mixer)',
+         ".taken_i        ('0)",1),
+        ('early-flush-drops-current-answer','46','FE14','fetch_stage.sv',
+         '.valid_i(issue_valid),','.valid_i(issue_valid && !predecode_discard_younger),',1),
+        ('drop-error','07','FM11','fetch_mem_if.sv','ans_reg_in.except_raised = response_result.except_raised;',
+         "ans_reg_in.except_raised = '0;",1),
+        ('wrong-fault-pc','07','FM11','fetch_mem_if.sv',"ans_reg_in.bundle_pc = {response_metadata[RequestBits-1:SlotBits], {BundleBits{1'b0}}};",
+         "ans_reg_in.bundle_pc = {response_metadata[RequestBits-1:SlotBits], {BundleBits{1'b0}}} + 64'd4;",1),
     ]
     exclusions=[dict(mutation='early-flush-clears-output',
-        reason='Rejected cyclic mutation: feeding early flush into spill flush creates ready/flush combinational oscillation. Prior disposable execution compiled but aborted without checked discrepancy; not a kill. The noncyclic drop-current-answer mutation tests loss instead.')]
-    if config['bundle_instructions']==1:
-        mutations=[m for m in mutations if m[0]!='take-without-hit']
-        exclusions.append(dict(mutation='take-without-hit',reason='N=1 gen_valid bypasses multi-lane cutoff'))
+        reason='Feeding local redirect back into the output spill flush can create a combinational loop. '
+               'The current-answer loss mutation tests premature discard without that loop.')]
     if args.only:
         selected=set(args.only.split(','))
         if not selected <= {m[0] for m in mutations}: p.error('unknown or configuration-excluded mutation name')
@@ -75,7 +89,7 @@ def main():
         (staging/'fusesoc.conf').write_text('[library.len5]\nlocation = .\nsync-type = local\n')
         core=staging/'tb/frontend/fetch_stage/fetch_stage_tb.core'; data=yaml.safe_load(core.read_text())
         # A compiler failure is never counted as a checked mutation detection.
-        data['targets']['sim']['tools']['verilator']['verilator_options'].append('-Wno-fatal')
+        data['targets']['sim']['tools']['verilator']['verilator_options'] += ['-Wno-fatal','-j','1']
         core.write_text('CAPI=2:\n'+yaml.safe_dump({k:v for k,v in data.items() if k!='CAPI=2'},sort_keys=False))
         command=[os.environ.get('FUSESOC','fusesoc'),'run','--target','sim','--tool','verilator','--build-root',str(d/'model'),'--setup','--build','polito:len5:fetch-stage-tb','--MEM_DEPTH='+str(config['metadata_depth']),'--BOOT_PC_HI='+str(config['boot_pc'] >> 32),'--BOOT_PC_LO='+str(config['boot_pc'] & 0xffffffff)]
         command += pc.build_arguments('rtl')

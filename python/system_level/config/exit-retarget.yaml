@@ -1,0 +1,10 @@
+architectures: {enabled: [basic_block_ooo_commit]}
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+    predictor: {type: tage_exit, pc_mode: fetch_start, ways: 2, policy: longest}
+    sets: [64, 64, 128, 128, 64, 64]
+  sweep:
+    predictor.retarget_policy: [conservative, balanced, aggressive]

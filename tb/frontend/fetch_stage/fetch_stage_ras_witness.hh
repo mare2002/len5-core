@@ -90,7 +90,8 @@ class RasWitness {
         } else if (p.a && p.ee.selection.lane >= 0) {
             auto lane = unsigned(p.ee.selection.lane);
             auto pc = p.es.inputs.predictions[lane].pc;
-            if (p.et.speculative == early::Operation::Pop && before.predictive.known)
+            if ((p.et.speculative == early::Operation::Pop || p.et.speculative == early::Operation::PopPush) &&
+                before.predictive.known)
                 probes_.push_back({p.transfer.id, pc, cycle, lane, top(before.predictive)});
             add("predictive", p.et.speculative, before.predictive, after.predictive, p.transfer.id, 0, pc,
                 lane);
@@ -113,11 +114,13 @@ class RasWitness {
                 continue;
             }
             bool valid = false;
-            for (unsigned lane = 0; lane < MaxLanes; ++lane)
-                if ((b.mask & (1u << lane)) && b.lanes[lane].source_lane == probe->lane &&
-                    b.lanes[lane].prediction.pc == probe->pc &&
-                    early::decode(b.lanes[lane].word).kind == early::Kind::Return)
-                    valid = true;
+            for (unsigned lane = 0; lane < MaxLanes; ++lane) {
+                const auto &instruction = b.lanes[lane];
+                if (!(b.mask & (1u << lane)) || instruction.source_lane != probe->lane ||
+                    instruction.prediction.pc != probe->pc) continue;
+                const auto action = early::ras_hint(early::decode(instruction.word));
+                valid = action == early::Operation::Pop || action == early::Operation::PopPush;
+            }
             if (!valid)
                 throw std::logic_error("RAS witness lacks matched public return tuple");
             for (auto &r : records_) {

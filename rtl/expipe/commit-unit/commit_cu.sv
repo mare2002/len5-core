@@ -20,6 +20,7 @@ module commit_cu (
   // Commit logic <--> CU
   input  expipe_pkg::comm_type_t    comm_type_i,     // from commit decoder
   input  logic                      mispredict_i,    // branch misprediction
+  output expipe_pkg::commit_effect_t effect_o,
   output logic                      comm_reg_en_o,   // commit register enable
   output logic                      comm_reg_clr_o,  // commit register clear
   output expipe_pkg::comm_rd_sel_t  comm_rd_sel_o,   // rd is link address
@@ -62,9 +63,9 @@ module commit_cu (
   import csr_pkg::*;
   import instr_pkg::*;
 
+  // ----------------
   // INTERNAL SIGNALS
   // ----------------
-
   // CU state type
   typedef enum logic [4:0] {
     RESET,
@@ -107,11 +108,13 @@ module commit_cu (
   // ------------
   // CONTROL UNIT
   // ------------
+
+  // Next state on a valid instruction
+  // ---------------------------------
   // NOTE: to avoid recomputing the next state in each state, the next state
   //       on valid input is computed by a dedicated combinational network.
   //       Special cases are handled by the CU's state progression network.
 
-  // Next state on valid instruction
   always_comb begin : cu_next_state
     case (comm_type_i)
       COMM_TYPE_NONE:   v_next_state = IDLE;
@@ -162,6 +165,7 @@ module commit_cu (
   end
 
   // State progression
+  // -----------------
   always_comb begin : cu_state_prog
     case (curr_state)
       // Reset state
@@ -269,9 +273,11 @@ module commit_cu (
   end
 
   // Output evaluation
+  // -----------------
   always_comb begin : cu_out_eval
     // Default values
     ready_o            = 1'b0;
+    effect_o           = COMMIT_EFFECT_NONE;
     comm_reg_en_o      = 1'b0;
     comm_reg_clr_o     = 1'b0;
     comm_rd_sel_o      = COMM_RD_SEL_RES;
@@ -305,6 +311,7 @@ module commit_cu (
         int_rf_valid_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_INT;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       COMMIT_FP_RF: begin
@@ -316,6 +323,7 @@ module commit_cu (
         csr_addr_o      = CSR_FFLAGS;
         comm_csr_sel_o  = COMM_CSR_SEL_FP;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_FP;  // TODO: check, add type
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       // TODO: modify. Commit to int RF but add csrset commands
@@ -328,6 +336,7 @@ module commit_cu (
         csr_addr_o      = CSR_FFLAGS;
         comm_csr_sel_o  = COMM_CSR_SEL_FP;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_FP;  // TODO: check
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       COMMIT_LOAD: begin
@@ -336,6 +345,7 @@ module commit_cu (
         int_rf_valid_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_LOAD;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       // load to the FP RF
       COMMIT_LOAD_FP: begin
@@ -344,12 +354,14 @@ module commit_cu (
         fp_rf_valid_o   = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_LOAD;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       COMMIT_STORE: begin
         ready_o         = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_STORE;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_JUMP: begin
         ready_o         = 1'b1;
@@ -357,6 +369,7 @@ module commit_cu (
         int_rf_valid_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_JUMP;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_JUMP_MIS: begin
         int_rs_valid_o  = 1'b1;
@@ -365,17 +378,20 @@ module commit_cu (
         ex_mis_flush_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_JUMP;
         issue_resume_o  = 1'b1;
+        effect_o        = COMMIT_EFFECT_BRANCH_RESTART;
       end
       COMMIT_BRANCH: begin
         ready_o         = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_BRANCH;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_BRANCH_MIS: begin
         ex_mis_flush_o  = 1'b1;
         comm_reg_clr_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_BRANCH;
         issue_resume_o  = 1'b1;
+        effect_o        = COMMIT_EFFECT_BRANCH_RESTART;
       end
       CLEAR_COMM_REG: begin
         comm_reg_clr_o = 1'b1;
@@ -388,12 +404,14 @@ module commit_cu (
         comm_rd_sel_o   = COMM_RD_SEL_CSR;
         issue_resume_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       /* TODO: properly handle the following instructions */
       COMMIT_FENCE: begin
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_ECALL: begin
         csr_valid_o      = 1'b1;  // save PC to mepc
@@ -402,6 +420,7 @@ module commit_cu (
         csr_addr_o       = CSR_MEPC;
         comm_csr_sel_o   = COMM_CSR_SEL_PC;
         csr_comm_insn_o  = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o         = COMMIT_EFFECT_DISCARD;
       end
       INT_WRITE_CODE: begin
         csr_valid_o    = 1'b1;  // save exception code to mcause
@@ -414,6 +433,7 @@ module commit_cu (
         comm_reg_en_o   = 1'b1;
         ex_mis_flush_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o        = COMMIT_EFFECT_DISCARD;
       end
       COMMIT_MRET: ;  // hold the committing instruction while waiting for the frontend
       MRET_LOAD_PC: begin
@@ -425,10 +445,12 @@ module commit_cu (
         csr_mret_commit_o  = 1'b1;
         issue_resume_o     = 1'b1;
         csr_comm_insn_o    = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o           = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_WFI: begin
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
+        effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_EXCEPT: begin
         csr_valid_o      = 1'b1;
@@ -438,7 +460,9 @@ module commit_cu (
         comm_csr_sel_o   = COMM_CSR_SEL_PC;
         ex_mis_flush_o   = 1'b1;
         except_flush_o   = 1'b1;
+        effect_o         = COMMIT_EFFECT_DISCARD;
       end
+      // Trap CSR updates may reload the commit register without retiring it.
       EXCEPT_WRITE_CODE: begin
         csr_valid_o    = 1'b1;  // save exception code to mcause
         csr_override_o = 1'b1;
@@ -485,14 +509,15 @@ module commit_cu (
   end
 
   // State update
+  // ------------
   always_ff @(posedge clk_i or negedge rst_ni) begin : cu_state_upd
     if (!rst_ni) curr_state <= RESET;
     else curr_state <= next_state;
   end
 
-  // ----------
-  // DEBUG CODE
-  // ----------
+  // ------------
+  // DEBUG OUTPUT
+  // ------------
 `ifndef SYNTHESIS
 `ifndef VERILATOR
   always @(posedge clk_i) begin

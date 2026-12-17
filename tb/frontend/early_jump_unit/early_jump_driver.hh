@@ -2,6 +2,7 @@
 #pragma once
 #include "early_jump_environment.hh"
 #include "early_jump_scoreboard.hh"
+#include <map>
 #include <memory>
 class VerilatedContext;
 class VerilatedFstC;
@@ -25,6 +26,8 @@ class Simulator {
     std::unique_ptr<Environment> environment_;
     std::unique_ptr<Scoreboard> scoreboard_;
     uint64_t cycles_=0;
+    uint64_t next_action_=0, safe_frontier_=UINT64_MAX;
+    std::map<uint64_t,uint64_t> ras_actions_;
     bool fault_=false;
     void drive(const Inputs&);
     Inputs read_inputs() const;
@@ -34,7 +37,7 @@ class Simulator {
 public:
     Simulator(const RunOptions&,int argc,char** argv);
     ~Simulator();
-    void step(Stimulus);
+    Transition step(Stimulus);
     void probe(Stimulus);
     void reset();
     uint64_t cycles() const { return cycles_; }

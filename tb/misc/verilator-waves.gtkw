@@ -38,7 +38,7 @@
 [treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_bpu.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_bpu.u_btb.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_bpu.u_gshare.
-[treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.
+[treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.
 [treeopen] TOP.tb_bare.u_memory_bare_emu.
 [sst_width] 297
@@ -143,7 +143,7 @@ TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_bpu.u_btb.res_target_i[63:0]
 -PC GEN
 @28
 TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.bu_res_valid_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.early_jump_valid_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.predecode_redirect_i
 TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.mem_ready_i
 @800200
 -bu_res_i
@@ -169,48 +169,30 @@ TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_pc_gen.pc_o[63:0]
 @1401200
 -PC GEN
 @c00200
--EARLY JUMP DECODER
+-FETCH PREDICTION
 @28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.flush_i
-@100000028
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.curr_state[1:0]
-@28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.instr_valid_i
-@100000028
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.jump_type[1:0]
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.flush_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.instr_valid_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.issue_ready_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.selected
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.redirect_valid_o
 @22
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.early_jump_target_i[63:0]
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.redirect_pc_o[63:0]
 @28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.early_jump_valid_o
-@22
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.early_jump_base_o[63:0]
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.early_jump_offs_o[63:0]
-@28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.mem_flush_o
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.discard_younger_o
 @800200
 -RAS
 @28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.flush_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.push_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.call_confirm_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.pop_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.ret_confirm_i
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.valid_o
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.accept_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.action_i[1:0]
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.restore_i
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.valid_o
 @22
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.ret_addr_o[63:0]
-@28
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.ras_full
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.ras_confirmed_full
-@24
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.new_idx[2:0]
-TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_early_jump_unit.u_ras.last_idx[2:0]
-@800200
--entries
+TOP.tb_bare.i_len5_datapath.u_fetch_stage.u_fetch_prediction_unit.gen_ras.u_ras.top_o[63:0]
 @1000200
--entries
 -RAS
 @1401200
--EARLY JUMP DECODER
+-FETCH PREDICTION
 -FETCH STAGE
 @c00200
 -ISSUE STAGE

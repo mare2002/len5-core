@@ -26,6 +26,70 @@ package fetch_pkg;
   // DATA TYPES
   // ----------
 
+  // Control flow types
+  // ------------------
+  typedef enum logic [1:0] {
+    CF_NONE,
+    CF_BRANCH,
+    CF_JAL,
+    CF_JALR
+  } cfi_kind_t;
+
+  typedef enum logic [1:0] {
+    BTQ_BRANCH,
+    BTQ_LOCAL_JUMP,
+    BTQ_FAR_JAL,
+    BTQ_FAR_JALR
+  } btq_class_t;
+
+  typedef enum logic [1:0] {
+    RAS_NONE     = 2'b00,
+    RAS_PUSH     = 2'b01,
+    RAS_POP      = 2'b10,
+    RAS_POP_PUSH = 2'b11
+  } ras_action_t;
+
+  // Target training and prediction
+  // ------------------------------
+  typedef struct packed {
+    logic valid;
+    cfi_kind_t kind;
+    logic [XLEN-1:0] pc;
+    logic taken;
+    logic [XLEN-1:0] target;
+  } target_training_t;
+
+  typedef logic [XLEN-len5_pkg::ILEN_BIT_SUFF-1:0] aligned_pc_t;
+  typedef logic [len5_config_pkg::BP_TARGET_OFFSET_BITS-len5_pkg::ILEN_BIT_SUFF-1:0] short_offset_t;
+
+  typedef struct packed {
+    logic valid;
+    cfi_kind_t kind;
+    logic [XLEN-1:0] pc;
+    logic taken;
+    logic aligned;
+    logic short_fit;
+    short_offset_t offset;
+    aligned_pc_t absolute_target;
+  } compact_training_t;
+
+  typedef enum logic [1:0] {
+    FIRST_SHORT_ALT_FULL, FIRST_FULL_ALT_SHORT, FIRST_SHORT_ALT_SHORT, FIRST_FULL_NO_ALT
+  } target_format_t;
+
+  typedef struct packed {
+    logic hit;
+    logic taken;
+    cfi_kind_t kind;
+    short_offset_t offset;
+  } short_prediction_t;
+
+  // --------------------
+  // DIRECTION PREDICTION
+  // --------------------
+
+  // Direction counters and selectors
+  // --------------------------------
   // BPU G-share predictor counter values and initial value
   typedef enum logic [1:0] {  // 2-bit counter
     SNT,  // strong not-taken
@@ -46,7 +110,8 @@ package fetch_pkg;
     line_bak  = 'h2
   } line_src_t;
 
-  // prediction structure
+  // Prediction and resolution
+  // -------------------------
   typedef struct packed {
     logic [XLEN-1:0] pc;
     logic            hit;
@@ -61,25 +126,12 @@ package fetch_pkg;
     logic            taken;
     logic [XLEN-1:0] target;
   } resolution_t;
-  //TODO Check with Michele whether we change the structure to accomodate more instr
-  //or we keep the structures the same and just use them more([3:0])
-  // Memory interface answer spill cell data type
-
 
   // ----------
   // PARAMETERS
   // ----------
-
-  // Instruction address offset
-  localparam int unsigned OFFSET = $clog2(
-      ILEN / 8
-  );  // 2 LSB of addresses are always 0, so no use in using them for indexing
-
-  // G-share branch predictor history length and counters intial value
-
-
-  // Branch target buffer bits
-
+  // Low instruction address bits omitted from the table index
+  localparam int unsigned OFFSET = $clog2(ILEN / 8);
 
 endpackage
 

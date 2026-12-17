@@ -11,6 +11,28 @@ import subprocess
 import tempfile
 from validate import case
 
+def ras_operation(sample):
+    """Classify the independently selected instruction from its raw encoding."""
+    inputs=sample['inputs']
+    lane=sample['selected_lane']
+    if not inputs['V'] or lane<0 or inputs['fault_mask']&(1<<lane):
+        return 0
+    entry=inputs['lanes'][lane]
+    word=entry['word']
+    opcode=word&0x7f
+    rd=(word>>7)&31
+    if opcode==0x6f:
+        target=int(entry['pc'],16)+((word>>21)&1)*2
+        return int(rd in (1,5) and target%4==0)
+    if opcode==0x67 and (word>>12)&7==0:
+        rs1=(word>>15)&31
+        if rs1 in (1,5):
+            if rd not in (1,5):
+                return 2
+            return 1 if rd==rs1 else 3
+        return int(rd in (1,5))
+    return 0
+
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
@@ -80,9 +102,7 @@ def main():
         i=s['inputs']; campaign=s['campaign']
         if i['rst_n']:
             if not(i['C+'] and i['C-']):
-                op={'none':0,'push':1,'pop':2}[s['speculative_operation']]
-                # Offered operation counts even when not accepted: derive from decoded selection.
-                op=0 if not i['V'] else {'call':1,'return':2}.get(s['selected_class'],0)
+                op=ras_operation(s)
                 confirm=1 if i['C+'] else 2 if i['C-'] else 0
                 matrix[campaign,op,confirm,int(i['F'])]+=1
             if i['V']:

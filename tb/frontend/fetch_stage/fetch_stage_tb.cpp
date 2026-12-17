@@ -122,14 +122,14 @@ std::vector<Scenario> scenarios(const Config &c) {
         if (k == 5 || k == 6 || k == 44 || k == 49)
             s.witnesses.push_back("fault-delivery");
         if (k == 18) {
-            s.family = "jal-nt";
-            s.witnesses.push_back("jal-hit-not-taken");
+            s.family = "jal-direction-alias";
+            s.witnesses.push_back("jal-ignores-not-taken-direction");
         }
         if (k == 19) {
             s.classification = "interface_stress";
             s.witnesses.push_back("poisoned-update");
             s.witnesses.push_back("wrong-target-jal-suppressed");
-            s.witnesses.push_back("poisoned-recovery");
+            s.witnesses.push_back("poisoned-target-corrected-before-execution");
         }
         if (k == 20) {
             s.family = "call-kind";
@@ -149,8 +149,8 @@ std::vector<Scenario> scenarios(const Config &c) {
             s.witnesses.push_back("gshare-interference-witness");
             s.witnesses.push_back("gshare-public-threshold-up");
             s.witnesses.push_back("gshare-public-threshold-down");
-            s.witnesses.push_back("gshare-public-hit-threshold-up");
-            s.witnesses.push_back("gshare-public-hit-threshold-down");
+            s.witnesses.push_back("gshare-public-direction-threshold-up");
+            s.witnesses.push_back("gshare-public-direction-threshold-down");
         }
         if (k == 23 || k == 32) {
             s.family = "nt-call";
@@ -380,11 +380,11 @@ int main(int argc, char **argv) {
         if (o.scenario == "GH01") {
             Scenario history;
             history.id = "GH01";
-            history.title = "two surviving branches: lookup versus resolution history";
-            history.family = "history-pair";
+            history.title = "retirement training reuses the original folded-history row";
+            history.family = "threshold-interacting";
             history.variant = 0;
-            history.budget = 800;
-            history.witnesses = {"history-index-discrepancy", "history-public-post-probe", "program-marker"};
+            history.budget = 6000;
+            history.witnesses = {"history-saved-index-witness", "gshare-public-threshold-up", "program-marker"};
             all = {history};
         }
         if (o.random) {

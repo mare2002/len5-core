@@ -156,36 +156,32 @@ Program make_program(const Config &c, const std::string &family, unsigned reps, 
     const bool thresholds = family == "threshold-interacting";
     const auto base = c.boot;
     auto done = [&]() {
-        a.at(base + 0x700);
+        const bool far_sites = thresholds || family == "jal-direction-alias" || family == "conflict";
+        a.at(base + (far_sites ? 0x10000 : 0x700));
         a.label("done");
         a.addi(0, 0, 0);
         a.jal(0, "done");
     };
     if (thresholds) {
-        // All targets are genuine PC+4 branches: outcome is operand-derived,
-        // immutable, and the resolved instruction stream is sequential.
+        for (unsigned k = 0; k < 384; ++k) a.addi(6, 6, 1);
+        a.jal(0, "threshold-down");
+        const auto down = base + 0x800;
+        const auto up = down + HierarchicalPredictor::Rows * c.bytes();
+        a.at(down);
         a.label("threshold-down");
-        a.branch(1, 0, 0, "after-down"); // H0/index0, 2 -> 1
-        a.label("after-down");
-        a.addi(0, 0, 0);
-        a.at(base + 0x40);
+        a.branch(1, 0, 0, "threshold-transfer");
+        a.label("threshold-transfer");
+        a.jal(0, "threshold-up");
+        a.at(up);
         a.label("threshold-up");
-        a.branch(0, 0, 0, "after-up");   // H0/index0, 1 -> 2
-        a.label("after-up");
-        a.addi(0, 0, 0);
-        a.at(base + 0x84);
+        a.branch(0, 0, 0, "threshold-post");
+        a.at(up + c.bytes());
         a.label("threshold-post");
-        a.branch(1, 0, 0, "after-post"); // H1 XOR word1 = index0, 2 -> 1
-        a.label("after-post");
-        a.addi(0, 0, 0);
-        a.at(base + 0xc8);
-        a.branch(1, 0, 0, "after-final"); // H2 XOR word2 = index0, reads1
-        a.label("after-final");
-        a.addi(0, 0, 0);
-        a.at(base + 0x100);
-        a.jal(0, "threshold-body");
-        a.at(base + 0x200);
-        a.label("threshold-body");
+        a.branch(0, 0, 0, "threshold-finish");
+        a.label("threshold-finish");
+        a.jal(0, "done");
+        done();
+        return a.finish();
     }
     if (family == "history-pair") {
         a.label("history-seed");
@@ -242,8 +238,33 @@ Program make_program(const Config &c, const std::string &family, unsigned reps, 
         a.branch(0, 10, 11, "done");
         a.addi(10, 10, 1);
         a.jal(0, "loop");
-    } else if (family == "phase" || family == "alternating" || family == "interacting" ||
-               family == "conflict" || thresholds) {
+    } else if (family == "conflict") {
+        const unsigned stride = 128 * c.bytes();
+        a.addi(7, 0, 8);
+        a.label("collision-warm");
+        a.addi(7, 7, -1);
+        a.branch(1, 7, 0, "collision-warm");
+        a.jal(0, "collision-0");
+        // Each of the nine same-set bundles contains a short jump and a far transfer.
+        for (unsigned site = 0; site < 9; ++site) {
+            const auto suffix = std::to_string(site);
+            a.at(base + 0x100 + site * stride);
+            a.label("collision-" + suffix);
+            a.jal(0, "collision-body-" + suffix);
+            a.label("collision-body-" + suffix);
+            if (site == 0) a.branch(1, 5, 0, "collision-exit");
+            if (site == 8) a.addi(5, 0, 1);
+            a.jal(0, site == 8 ? "collision-wait" : "collision-" + std::to_string(site + 1));
+            if (site == 0) {
+                a.label("collision-exit");
+                a.jal(0, "done");
+            }
+        }
+        a.at(base + 0x9000);
+        a.label("collision-wait");
+        for (unsigned k = 0; k < 96; ++k) a.addi(6, 6, 1);
+        a.jal(0, "collision-0");
+    } else if (family == "phase" || family == "alternating" || family == "interacting") {
         a.addi(10, 0, 0);
         a.addi(11, 0, reps);
         a.addi(13, 0, 0);
@@ -261,16 +282,28 @@ Program make_program(const Config &c, const std::string &family, unsigned reps, 
         a.label("yes");
         a.addi(14, 14, 1);
         a.label("join");
-        if (family == "interacting" || family == "conflict" || thresholds) {
+        if (family == "interacting") {
             a.emit(immediate(7, 12, 10, 2));
-            if (family == "conflict")
-                a.at(base + 0x18 + 4 * (uint64_t(1) << c.btb_bits));
             a.branch(1, 12, 0, "second");
             a.addi(13, 13, 1);
             a.label("second");
         }
         a.addi(10, 10, 1);
         a.branch(4, 10, 11, "loop");
+        a.jal(0, "done");
+    } else if (family == "jal-direction-alias") {
+        // Start the training branch after the direction SRAM scrub. Its not-taken
+        // result leaves history zero and aliases the direct jump's physical column.
+        for (unsigned k = 0; k < 384; ++k) a.addi(6, 6, 1);
+        a.jal(0, "jal-alias-branch");
+        const auto down = base + 0x800;
+        a.at(down);
+        a.label("jal-alias-branch");
+        a.branch(1, 0, 0, "jal-alias-transfer");
+        a.label("jal-alias-transfer");
+        a.jal(0, "jal-alias-jump");
+        a.at(down + HierarchicalPredictor::Rows * c.bytes());
+        a.label("jal-alias-jump");
         a.jal(0, "done");
     } else if (family == "jal-nt") {
         // Immutable JAL at word index 0. Four real NT resolutions shift H to
@@ -443,7 +476,8 @@ Program make_program(const Config &c, const std::string &family, unsigned reps, 
         a.jal(0, "shared_ret");
         a.at(base + 0x200);
         a.label("noncanonical");
-        a.emit(early::jalr(0, 1, 4));
+        a.addi(6, 1, 0);
+        a.emit(early::jalr(0, 6, 0));
         a.at(base + 0x304);
         a.label("shared_ret");
         a.emit(early::jalr(0, 1, 0));

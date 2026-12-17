@@ -14,25 +14,31 @@ from validate import case
 
 def reconstruct(path, lanes):
     """A second queue oracle from public pre-edge ports, not C++ expected/model labels."""
-    requests=deque();completed=deque();answers=deque();counts=Counter();known=True;released=False
+    reserved=deque();requests=deque();completed=deque();answers=deque();counts=Counter();known=True;released=False
     for line in path.read_text().splitlines():
         s=json.loads(line)
         if s['phase']!='pre':continue
         i=s['inputs'];a=s['actual'];c=s['campaign'];counts[c+'/sampled']+=1
         if not i['rst_n']:
-            requests.clear();completed.clear();answers.clear();known=True;released=False
+            reserved.clear();requests.clear();completed.clear();answers.clear();known=True;released=False
             continue
         if s['malformed']:
             known=False
             continue
         if not known:continue
         assert a['valid']==bool(released and answers),(s['cycle'],'public output valid')
-        credit=not i['flush'] and len(requests)+len(completed)<2
-        assert a['response_ready']==bool(not i['flush'] and (requests or (i['fetch_valid'] and i['grant'] and credit))),(s['cycle'],'reserved response readiness')
-        assert a['request_valid']==bool(i['fetch_valid'] and credit) and a['fetch_ready']==bool(i['grant'] and credit) and not a['write']
-        if i['fetch_valid']:
-            assert a['request_address']==i['lanes'][0]['pc']
-        k=a['request_valid'] and i['grant'];r=i['response_valid'] and a['response_ready'];d=a['valid'] and i['consumer_ready']
+        credit=not i['flush'] and len(reserved)+len(requests)+len(completed)<2
+        reserve=i['fetch_valid'] and credit
+        request=not i['flush'] and bool(reserved or reserve)
+        assert a['response_ready']==bool(not i['flush'] and (requests or request)),(s['cycle'],'reserved response readiness')
+        assert a['request_valid']==request and a['fetch_ready']==credit and not a['write']
+        if request:
+            owner=reserved[0]['pred'] if reserved else i['lanes']
+            assert a['request_address']==owner[0]['pc']
+        k=request and i['grant']
+        prior_send=bool(requests)
+        r=i['response_valid'] and not i['flush'] and (prior_send or k)
+        d=a['valid'] and i['consumer_ready']
         if not i['flush']:
             counts[c+'/row/'+str(int(k)*4+int(r)*2+int(d))]+=1
         counts[c+f'/FV04/cross/a={len(answers)}/K={int(k)}/R={int(r)}']+=1
@@ -57,22 +63,24 @@ def reconstruct(path, lanes):
         if i['flush']:
             assert not k and not r
             counts[c+'/canceled']+=len(requests)+len(completed)+len(answers)
-            requests.clear();completed.clear();answers.clear();released=True
+            reserved.clear();requests.clear();completed.clear();answers.clear();released=True
             continue
+        if reserve:
+            reserved.append(dict(mask=i['mask'],pred=[dict(v) for v in i['lanes']]))
         if k:
-            assert len(requests)+len(completed)<2
-            requests.append(dict(mask=i['mask'],pred=[dict(v) for v in i['lanes']],accepted=s['cycle']))
+            owner=reserved.popleft()
+            requests.append(dict(**owner,accepted=s['cycle']))
             counts[c+'/accepted']+=1
         if r:
             assert requests,'no reserved metadata for memory completion'
             old=requests.popleft()
             completed.append(dict(**old,words=[v['word'] for v in i['lanes']],causes=[v['cause'] for v in i['lanes']],errors=i['errors'],arrived=s['cycle']))
             counts[c+'/responded']+=1
-        if answer_room and completed:
+        if answer_room and completed and (len(completed) > int(r) or prior_send):
             answers.append(completed.popleft())
-        assert len(requests)+len(completed)<=2 and len(answers)<=2
+        assert len(reserved)+len(requests)+len(completed)<=2 and len(answers)<=2
         released=True
-    assert not requests and not completed and not answers,'journal ends with unresolved reliable obligations'
+    assert not reserved and not requests and not completed and not answers,'journal ends with unresolved reliable obligations'
     return counts
 
 

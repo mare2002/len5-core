@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
-// Public-port adapter only. The production early_jump_unit instantiates its real RAS.
+`include "len5_typedef.svh"
+// Public-port adapter for the production fetch prediction unit.
 module early_jump_tb #(
     parameter logic [31:0] BOOT_PC_HI = 32'((0) >> 32),
     parameter logic [31:0] BOOT_PC_LO = 32'(0),
@@ -148,7 +149,8 @@ module early_jump_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     )
 ) (
@@ -164,6 +166,14 @@ module early_jump_tb #(
     input logic [31:0] words_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
     input logic [63:0] pred_pc_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
     input logic [63:0] pred_target_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
+    input fetch_pkg::cfi_kind_t pred_kind_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
+    input `LEN5_CFI_ID_T(Len5Cfg) ras_action_id_i,
+    input `LEN5_CFI_ID_T(Len5Cfg) ras_safe_frontier_i,
+    input logic ras_restore_i,
+    input `LEN5_RAS_SP_T(Len5Cfg) ras_restore_sp_i,
+    input `LEN5_RAS_COUNT_T(Len5Cfg) ras_restore_count_i,
+    input logic [63:0] ras_restore_top_i,
+    input logic ras_restore_top_valid_i,
     input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] pred_hit_i,
     pred_taken_i,
     valid_instr_i,
@@ -172,10 +182,9 @@ module early_jump_tb #(
     issue_taken_o,
     output logic [63:0] issue_pc_o[Len5Cfg.LEN5_MULTIPLE_ISSUES],
     output logic [63:0] issue_target_o[Len5Cfg.LEN5_MULTIPLE_ISSUES],
-    output logic early_jump_valid_o,
-    mem_flush_o,
-    output logic [63:0] early_jump_base_o,
-    early_jump_offs_o,
+    output logic redirect_valid_o,
+    discard_younger_o,
+    output logic [63:0] redirect_pc_o,
     output logic [31:0] config_issues_o,
     config_depth_o,
     config_xlen_o,
@@ -184,12 +193,30 @@ module early_jump_tb #(
 );
   len5_pkg::instr_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] instructions;
   fetch_pkg::prediction_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] predictions, issue_predictions;
+  fetch_pkg::cfi_kind_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] prediction_kinds;
+  `LEN5_RAS_CHECKPOINT_T(Len5Cfg) unused_ras_checkpoint;
+  `LEN5_RAS_CHECKPOINT_T(Len5Cfg) restore_checkpoint;
+  assign restore_checkpoint = '{sp: ras_restore_sp_i, count: ras_restore_count_i,
+      top: ras_restore_top_i, top_valid: ras_restore_top_valid_i, committed: 1'b1, default: '0};
+  logic [$clog2(Len5Cfg.LEN5_MULTIPLE_ISSUES+1)-1:0] unused_history_count;
+  logic unused_history_taken;
+  fetch_pkg::short_prediction_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] compact_pred;
+  logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] selected_taken;
+  fetch_pkg::aligned_pc_t selected_indirect;
   for (genvar k = 0; k < Len5Cfg.LEN5_MULTIPLE_ISSUES; k++) begin : gen_lanes
     assign instructions[k].raw   = words_i[k];
     assign predictions[k].pc     = pred_pc_i[k];
     assign predictions[k].target = pred_target_i[k];
+    assign prediction_kinds[k] = pred_kind_i[k];
     assign predictions[k].hit    = pred_hit_i[k];
     assign predictions[k].taken  = pred_taken_i[k];
+    assign compact_pred[k] = '{hit: predictions[k].hit, taken: predictions[k].taken,
+        kind: prediction_kinds[k],
+        offset: fetch_pkg::short_offset_t'((predictions[k].target - predictions[k].pc) >> 2)};
+    assign issue_predictions[k] = '{pc: pred_pc_i[0] + 64'(4*k),
+        hit: selected_taken[k], taken: selected_taken[k], target: !selected_taken[k] ? '0 :
+        tb_fetch_pkg::cfi_kind(instructions[k]) == fetch_pkg::CF_JALR ? {selected_indirect, 2'b0} :
+        redirect_pc_o};
     assign issue_pc_o[k]         = issue_predictions[k].pc;
     assign issue_target_o[k]     = issue_predictions[k].target;
     assign issue_hit_o[k]        = issue_predictions[k].hit;
@@ -200,7 +227,38 @@ module early_jump_tb #(
   assign config_xlen_o   = len5_pkg::XLEN;
   assign config_alen_o   = len5_pkg::ALEN;
   assign config_ilen_o   = len5_pkg::ILEN;
-  early_jump_unit #(
+  // Retain the existing driver input while the cycle-exact oracle is migrated.
+  logic unused_legacy_feedback;
+  assign unused_legacy_feedback = ^{early_jump_target_i, call_confirm_i, ret_confirm_i, res_link_addr_i};
+
+  typedef `LEN5_FETCH_TARGETS_T(Len5Cfg) targets_t;
+  typedef `LEN5_FETCH_STEERING_T(Len5Cfg, targets_t) steering_t;
+  steering_t steering;
+  localparam int N = Len5Cfg.LEN5_MULTIPLE_ISSUES;
+  logic [(N > 1 ? $clog2(N) : 1)-1:0] first_slot;
+  logic first_taken;
+  logic [63:0] followed;
+  always_comb begin
+    followed = predictions[0].pc + 4*N;
+    first_slot = '0;
+    first_taken = 0;
+    for (int i = 0; i < N; i++) begin
+      if (valid_instr_i[i] && predictions[i].hit && predictions[i].taken) begin
+        first_slot = $bits(first_slot)'(i);
+        first_taken = 1;
+        followed = tb_fetch_pkg::short_target(predictions[i].pc, compact_pred[i].offset);
+        break;
+      end
+    end
+  end
+  fetch_target_encoder #(.Len5Cfg(Len5Cfg)) u_encoder (
+    .active_i(valid_instr_i), .primary_i(compact_pred), .l0_i('0), .extended_i('0),
+    .extended_target_i('0), .first_taken_i(first_taken), .first_slot_i(first_slot),
+    .first_pred_i(compact_pred[first_slot]), .first_extended_i(1'b0),
+    .followed_i(fetch_pkg::aligned_pc_t'(followed >> 2)), .steering_o(steering)
+  );
+
+  fetch_prediction_unit #(
       .Len5Cfg(Len5Cfg)
   ) dut (
       .clk_i              (clk_i),
@@ -209,17 +267,25 @@ module early_jump_tb #(
       .instr_i            (instructions),
       .instr_valid_i      (instr_valid_i),
       .issue_ready_i      (issue_ready_i),
-      .mem_if_pred_i      (predictions),
+      .bundle_pc_i        (pred_pc_i[0]),
+      .steering_i         (steering),
+      .dir_valid_i        ('0),
+      .dir_taken_i        ('0),
+      .history_count_o    (unused_history_count),
+      .history_taken_o    (unused_history_taken),
       .valid_instr_i      (valid_instr_i),
       .valid_instr_o      (valid_instr_o),
-      .early_jump_target_i(early_jump_target_i),
-      .call_confirm_i     (call_confirm_i),
-      .ret_confirm_i      (ret_confirm_i),
-      .res_link_addr_i    (res_link_addr_i),
-      .issue_pred_o       (issue_predictions),
-      .early_jump_valid_o (early_jump_valid_o),
-      .mem_flush_o        (mem_flush_o),
-      .early_jump_base_o  (early_jump_base_o),
-      .early_jump_offs_o  (early_jump_offs_o)
+      .except_raised_i('0),
+      .action_id_i        (ras_action_id_i),
+      .safe_frontier_i    (ras_safe_frontier_i),
+      .restore_ras_i      (ras_restore_i),
+      .restore_cut_i      (ras_safe_frontier_i),
+      .restore_ras_checkpoint_i(restore_checkpoint),
+      .ras_checkpoint_o   (unused_ras_checkpoint),
+      .taken_o            (selected_taken),
+      .indirect_target_o  (selected_indirect),
+      .redirect_valid_o,
+      .discard_younger_o,
+      .redirect_pc_o
   );
 endmodule

@@ -38,6 +38,7 @@ filesets:
   rtl-bare-tb:
     depend:
     - polito:len5:packages
+    - polito:len5:tb-fetch-pkg
     files:
     - tb/memory/tb_typedef.svh: {is_include_file: true, include_path: tb/memory}
     - tb/packages/tb_config_pkg.sv
@@ -55,6 +56,7 @@ filesets:
     - tb/memory/memory_class.svh: {is_include_file : true}
     - rtl/vendor/tech_cells_generic/tc_sram.sv
     - tb/memory/tc_sram_storage.sv
+    - tb/memory/sram_1r1w.sv
     - tb/memory/tc_sram_loader.svh: {is_include_file: true}
     - tb/memory/firmware_loader.svh: {is_include_file: true}
     - tb/memory/axi_sim/axi_sim_storage.sv
@@ -172,6 +174,27 @@ targets:
     - LEN5_CSR_HPMCOUNTERS_EN
     - MMAP_MASK_HI
     - MMAP_MASK_LO
+    - BP_L0_EN
+    - BP_L0_ENTRIES
+    - BP_L0_TAG_BITS
+    - BP_L0_OFFSET_BITS
+    - BP_L1_EN
+    - BP_L1_SETS
+    - BP_L1_WAYS
+    - BP_L1_TAG_BITS
+    - BP_L1_OFFSET_BITS
+    - BP_EBTB_ENTRIES
+    - BP_DIR_PRED
+    - BP_HISTORY_BITS
+    - BP_HISTORY_CAPACITY
+    - BP_DIR_ROWS
+    - BP_DIR_CTR_BITS
+    - BP_TAGE_N
+    - BP_TAGE_WEAK_TAGGED_ALT_EN
+    - BP_TAGE_WEAK_POLICY
+    - BP_RAS_EN
+    - BP_BTQ_DEPTH
+    - BP_BTQ_ALLOC_WIDTH
     - BPU_HLEN
     - BPU_BTB_BITS
     - RAS_DEPTH
@@ -488,6 +511,90 @@ parameters:
     datatype: int
     paramtype: vlogparam
     description: Elaboration override for LEN5_CSR_HPMCOUNTERS_EN.
+  BP_L0_EN:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l0 en.
+  BP_L0_ENTRIES:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l0 entries.
+  BP_L0_TAG_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l0 tag bits.
+  BP_L0_OFFSET_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l0 offset bits.
+  BP_L1_EN:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l1 en.
+  BP_L1_SETS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l1 sets.
+  BP_L1_WAYS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l1 ways.
+  BP_L1_TAG_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l1 tag bits.
+  BP_L1_OFFSET_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor l1 offset bits.
+  BP_EBTB_ENTRIES:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor ebtb entries.
+  BP_DIR_PRED:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor dir pred.
+  BP_HISTORY_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor history bits.
+  BP_HISTORY_CAPACITY:
+    datatype: int
+    paramtype: vlogparam
+    description: History ring capacity in bits (zero selects automatic capacity).
+  BP_DIR_ROWS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor dir rows.
+  BP_DIR_CTR_BITS:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor dir ctr bits.
+  BP_TAGE_N:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor tage n.
+  BP_TAGE_WEAK_TAGGED_ALT_EN:
+    datatype: int
+    paramtype: vlogparam
+    description: Legacy switch. Enabling it requires policy 2. Leave it off to select any policy.
+  BP_TAGE_WEAK_POLICY:
+    datatype: int
+    paramtype: vlogparam
+    description: "Weak TAGE provider selection (0 keep provider, 1 BIM on lone weak hit, 2 alternate, 3 alternate only at zero usefulness)."
+  BP_RAS_EN:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor ras en.
+  BP_BTQ_DEPTH:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor btq depth.
+  BP_BTQ_ALLOC_WIDTH:
+    datatype: int
+    paramtype: vlogparam
+    description: Hierarchical branch predictor btq alloc width.
   BPU_HLEN:
     datatype: int
     paramtype: vlogparam

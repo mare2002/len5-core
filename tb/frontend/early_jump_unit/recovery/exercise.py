@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
-"""Execute actual firmware and require concrete EQ08 evidence; no DUT forcing."""
+"""Execute the R01/R02 firmware witnesses and check surviving state."""
 import argparse, csv, hashlib, json, shutil, subprocess, tempfile
 from pathlib import Path
 from run import run, HERE
@@ -9,7 +9,7 @@ def analyze(directory, kind, width):
     rows=[]
     for r in csv.DictReader((directory/'cycles.csv').open()):
         if r['phase']=='pre': rows.append({k:int(v,16) for k,v in r.items() if k!='phase'})
-    nm=subprocess.check_output(['riscv64-unknown-elf-nm','-n',str(directory/'firmware.elf')],text=True)
+    nm=subprocess.check_output([shutil.which('riscv64-unknown-elf-nm') or 'nm','-n',str(directory/'firmware.elf')],text=True)
     symbols={v[2]:int(v[0],16) for line in nm.splitlines() if len(v:=line.split())==3}
     checks={}; evidence={}
     def check(label, value): checks[label]=bool(value)
@@ -31,38 +31,49 @@ def analyze(directory, kind, width):
         check('no call or exception injected',not any(r['call_confirm'] or r['exception_flush'] for r in rows))
     else:
         older=symbols['older_call']; younger=symbols['younger_call' if kind=='exception_call' else 'younger_return']; fault=symbols['fault']
-        link=younger+4; oldlink=older+4
-        committed=first('older call writes architectural link',lambda r:r['commit_rd_valid'] and r['commit_pc']==older)
-        confirm=first('younger instruction confirms',lambda r:r['confirm_pc']==younger and r['call_confirm' if kind=='exception_call' else 'ret_confirm'])
-        flush=first('older load precise exception flush',lambda r:r['exception_flush'] and r['commit_except'] and r['commit_pc']==fault and r['commit_code']==4)
-        if flush and confirm:
-            after=next(r for r in rows if r['cycle']==flush['cycle']+1)
-            check('confirmation before older exception',confirm['cycle']<flush['cycle'])
-            check('older call committed before recovery',committed is not None and committed['cycle']<flush['cycle'])
-            check('younger operation resident before squash',resident(flush,younger))
-            check('younger operation removed by squash',not resident(after,younger))
-            check('younger operation never retired before squash',not any(r['cycle']<=flush['cycle'] and r['rob_pop'] and r['rob_pc']==younger for r in rows))
-            check('exception edge suppresses confirmation',not flush['call_confirm'] and not flush['ret_confirm'])
-            evidence['before_exception']={'C':history(flush,'c'),'P':history(flush,'p')}
-            evidence['after_exception']={'C':history(after,'c'),'P':history(after,'p')}
+        oldlink=older+4
+        committed=first('older call writes architectural link',
+                        lambda r:r['commit_rd_valid'] and r['commit_pc']==older)
+        resolved=first('younger instruction executes',
+                       lambda r:r['bu_valid'] and r['bu_pc']==younger)
+        flush=first('older load precise exception flush',
+                    lambda r:r['exception_flush'] and r['commit_except'] and
+                    r['commit_pc']==fault and r['commit_code']==4)
+        if flush and resolved:
+            after=next((r for r in rows if r['cycle']==flush['cycle']+1),None)
+            check('older link committed before younger execution',
+                  committed and committed['cycle']<resolved['cycle'])
+            check('younger execution precedes fault',resolved['cycle']<flush['cycle'])
+            check('younger was resident and then squashed',resident(flush,younger) and
+                  after and not resident(after,younger))
+            check('younger never commits',not any(r['commit_rd_valid'] and
+                  r['commit_pc']==younger for r in rows))
+            check('confirmed top ignores younger speculative action',
+                  history(flush,'c')==[oldlink])
+            check('exception repair preserves the older top',
+                  after and history(after,'p')==[oldlink] and history(after,'c')==[oldlink])
+            allowed={symbols['trap'],symbols['survivor']}
+            check('trap recovery has no unexpected register-write PCs',
+                  not any(r['cycle']>flush['cycle'] and r['commit_rd_valid'] and
+                          r['commit_pc'] not in allowed for r in rows))
             if kind=='exception_call':
-                check('squashed link retained in C and restored P',link in history(after,'c') and link in history(after,'p'))
-                check('older committed link also retained',oldlink in history(after,'c'))
-                first('trap RET consumes stale predicted target',lambda r:r['cycle']>flush['cycle'] and r['eju_valid'] and r['eju_ready'] and r['eju_pc']==symbols['trap'] and r['early'] and r['early_target']==link)
-                # Report separately: extra frontend/exception issues must not erase EQ08 evidence.
-                recovery=next((r for r in rows if r['bu_valid'] and r['bu_pc']==symbols['trap'] and r['bu_target']==oldlink and r['bu_mis']),None)
-                evidence['later_RET_corrected_by_BU_cycle']=recovery['cycle'] if recovery else None
+                first('handler RET predicts surviving link',
+                      lambda r:r['eju_valid'] and r['eju_ready'] and
+                      r['eju_pc']==symbols['trap'] and r['early'] and r['early_target']==oldlink)
+                first('handler RET resolves without misprediction',
+                      lambda r:r['bu_valid'] and r['bu_pc']==symbols['trap'] and
+                      r['bu_target']==oldlink and not r['bu_mis'])
             else:
-                check('old link existed before younger pop',oldlink in history(confirm,'c'))
-                check('squashed pop is not undone in C or P',oldlink not in history(after,'c') and oldlink not in history(after,'p'))
-                first('younger return causes earlier branch recovery',lambda r:r['mis_flush'] and confirm['cycle']<r['cycle']<flush['cycle'])
-    result={'status':'reproduced' if all(checks.values()) and kind!='empty_return' else 'passed' if all(checks.values()) else 'not_reproduced','kind':kind,'width':width,'checks':checks,'evidence':evidence,'symbols':symbols,'cycles':len(rows),'trace_sha256':hashlib.sha256((directory/'cycles.csv').read_bytes()).hexdigest()}
+                first('younger return restarts before older fault',
+                      lambda r:r['mis_flush'] and resolved['cycle']<r['cycle']<flush['cycle'])
+    result={'status':'passed' if all(checks.values()) else 'failed','kind':kind,'width':width,'checks':checks,'evidence':evidence,'symbols':symbols,'cycles':len(rows),'trace_sha256':hashlib.sha256((directory/'cycles.csv').read_bytes()).hexdigest()}
     (directory/'result.json').write_text(json.dumps(result,indent=2)+'\n')
     print(kind,result['status'],evidence,flush=True)
     return result
 
 def main():
-    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,required=True);a=p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__);p.add_argument('--root',type=Path,required=True)
+    p.add_argument('--firmware-root',type=Path);a=p.parse_args()
     root=a.root.resolve();width=json.loads((root/'configuration.json').read_text())['width']
     (root/'experiments').mkdir(exist_ok=True)
     experiment=Path(tempfile.mkdtemp(prefix='cases-',dir=root/'experiments'))
@@ -73,12 +84,16 @@ def main():
     for kind in ['exception_call','exception_return','empty_return']:
         directory=experiment/kind;directory.mkdir(exist_ok=True);(directory/'logs').mkdir(exist_ok=True)
         asm=directory/(kind+'.S');shutil.copy2(HERE/(kind+'.S'),asm)
-        run(['riscv64-unknown-elf-gcc','-march=rv64im_zicsr','-mabi=lp64','-nostdlib','-nostartfiles','-Wl,-Ttext=0x1000,--no-relax','-o',directory/'firmware.elf',asm],directory,directory/'firmware-build.log')
-        run(['riscv64-unknown-elf-objcopy','-O','verilog',directory/'firmware.elf',directory/'firmware.hex'],directory,directory/'objcopy.log')
-        run(['riscv64-unknown-elf-objdump','-d',directory/'firmware.elf'],directory,directory/'firmware.disassembly')
+        if a.firmware_root:
+            for name in ('firmware.elf','firmware.hex','firmware.disassembly'):
+                shutil.copy2(a.firmware_root/kind/name,directory/name)
+        else:
+            run(['riscv64-unknown-elf-gcc','-march=rv64im_zicsr','-mabi=lp64','-nostdlib','-nostartfiles','-Wl,-Ttext=0x1000,--no-relax','-o',directory/'firmware.elf',asm],directory,directory/'firmware-build.log')
+            run(['riscv64-unknown-elf-objcopy','-O','verilog',directory/'firmware.elf',directory/'firmware.hex'],directory,directory/'objcopy.log')
+            run(['riscv64-unknown-elf-objdump','-d',directory/'firmware.elf'],directory,directory/'firmware.disassembly')
         run([root/'model/sim-verilator/Vrecovery_tb','+firmware='+str(directory/'firmware.hex')],directory,directory/'console.log')
         results.append(analyze(directory,kind,width))
     (experiment/'results.json').write_text(json.dumps(results,indent=2)+'\n')
     (root/'latest-experiment.txt').write_text(str(experiment)+'\n')
-    return 1 if any(r['status']=='not_reproduced' for r in results) else 0
+    return 1 if any(r['status']!='passed' for r in results) else 0
 if __name__=='__main__':raise SystemExit(main())

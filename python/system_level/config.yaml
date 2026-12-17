@@ -157,9 +157,9 @@ frontend:
     update: per_branch       # per_branch | per_bundle
     stale_policy: relookup   # relookup | use_stale
   l0_btb: {enabled: true, entries: 16, ways: 16, tag_bits: 12, offset_bits: 13, counter_bits: 2,
-           replacement: lru, latency: 0, organization: per_slot}
-  l1_btb: {sets: 128, ways: 2, tag_bits: 13, offset_bits: 13, extended_entries: 128, replacement: lru,
-           latency: 2, organization: per_slot, read_ports: 1, write_ports: 1, single_port: false}
+           replacement: lru, latency: 0, organization: per_bundle}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 13, offset_bits: 13, extended_entries: 128, extended_offset_bits: full,
+           rtl_compatible: false, replacement: lru, latency: 2, organization: per_bundle, read_ports: 1, write_ports: 1, single_port: false}
   bim: {entries: 2048, counter_bits: 2, read_ports: 1, write_ports: 1, single_port: false}
   gshare: {entries: 4096, history_length: 16, counter_bits: 2, latency: 1, start: response,
            organization: per_slot, history_compression: xor_fold, history: speculative, train_index: saved,

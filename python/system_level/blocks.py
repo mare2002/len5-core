@@ -33,6 +33,13 @@ class Registers:
     def occupancy(self, bank: str) -> int:
         return self.capacity[bank] - len(self.free[bank])
 
+    @property
+    def resources(self):
+        return (("x", "integer_prf"), ("f", "fp_prf"))
+
+    def available(self, bank):
+        return self.growable[bank] or bool(self.free[bank])
+
     def allocate(self, bank: str) -> Physical:
         if self.free[bank]:
             index = heappop(self.free[bank])
@@ -77,7 +84,9 @@ class Span:
     stores: list[Entry] = field(default_factory=list)
     discarded_destinations: list[Physical] = field(default_factory=list)
     controls: list[Entry] = field(default_factory=list)   # Training-queue ownership by stable uid
-    # Decoupled LEN5 frontend: incoming speculative history and this block's attributed contribution.
+    fault: Entry | None = None
+    serializing: bool = False
+    # Incoming speculative history and this block's attributed contribution.
     hist_in: int | None = None
     hbits: tuple = NONE
 
@@ -90,7 +99,7 @@ class Span:
         if reg in self.mapping:
             self.ownership[bank] &= ~(1 << self.mapping[reg][1])
         self.mapping[reg] = physical
-        self.ownership[bank] |= 1 << index
+        self.ownership[bank] = self.ownership.get(bank, 0) | (1 << index)
 
 
 @dataclass
@@ -110,8 +119,8 @@ class Group:
     def ownership(self) -> dict[str, int]:
         bits = {"x": 0, "f": 0}
         for span in self.spans:
-            for bank in bits:
-                bits[bank] |= span.ownership[bank]
+            for bank, owned in span.ownership.items():
+                bits[bank] = bits.get(bank, 0) | owned
         return bits
 
 
@@ -171,12 +180,14 @@ class Blocks:
         if span is None and not self.slots_unbounded and (None not in self.pool if self.pool is not None
                              else self.reserved >= self.config["max_active_blocks"]):
             return "block_capacity"
-        if (dest is not None and not self.prf.growable[dest[0]] and (span is None or dest not in span.mapping)
-                and not self.prf.free[dest[0]]):
+        if (dest is not None and (span is None or dest not in span.mapping)
+                and not self.prf.available(dest[0])):
             # Closing a partially filled block lets its results replace the architectural map.
             if span is not None:
                 span.sealed = True
                 self.stats.counts["register_pressure_block_splits"] += 1
+            if isinstance(self.prf, UnifiedRegisters):
+                return "unified_prf"
             return "integer_prf" if dest[0] == "x" else "fp_prf"
         return ""
 
@@ -248,12 +259,15 @@ class Blocks:
         if entry.physical is not None:
             self.prf.write(entry.physical, entry.uid)
 
-    def read(self, reg: Register) -> int:
+    def mapping(self, reg: Register) -> Physical:
         for group in reversed(self.groups):
             for span in reversed(group.spans):
                 if reg in span.mapping:
-                    return self.prf.values[span.mapping[reg]]
-        return self.prf.values[self.prf.architectural[reg]]
+                    return span.mapping[reg]
+        return self.prf.architectural[reg]
+
+    def read(self, reg: Register) -> int:
+        return self.prf.values[self.mapping(reg)]
 
     def retire(self, entry: Entry) -> None:
         span = self.owners.pop(entry.uid)
@@ -305,15 +319,17 @@ class Blocks:
                 if reg in older.mapping:
                     self.prf.release(older.mapping[reg])
                 older.map_register(reg, physical)
+            older.serializing |= younger.serializing
             older.count += younger.count
             older.retired += younger.retired
             older.stores.extend(younger.stores)
             older.controls.extend(younger.controls)
         group.spans = kept
 
-    def publish(self, cycle: int) -> int:
+    def publish(self, cycle: int, frontend=None, width=None) -> int:
         committed = 0
-        while self.groups:
+        self.published_groups = 0
+        while self.groups and (width is None or self.published_groups < width):
             group = self.groups[0]
             # A store retires locally after preparation, so its group can complete before memory service.
             if not group.complete or group.recovering:
@@ -329,8 +345,11 @@ class Blocks:
                     # Publication is the irrevocable commitment that makes training safe.
                     for control in span.controls:
                         self.btq.commit(control.uid, cycle)
+                        if frontend is not None:
+                            frontend.record_prediction(control.fetch)
             self.groups.pop(0)
             self.release_group(group)
+            self.published_groups += 1
             self.stats.counts["block_groups_published"] += 1
             self.stats.event(cycle, "block_publish", block=group.age)
         return committed
@@ -457,11 +476,157 @@ class Blocks:
             return any(span.stores for span in spans)
         assert destination is not None
         refs = Counter(p for span in spans for p in (*span.mapping.values(), *span.discarded_destinations)
-                       if p[0] == destination[0])
+                       if p[0] in ("p", destination[0]))
         return any(count == self.prf.refs[p] for p, count in refs.items())
 
     def observe(self, cycles: int = 1) -> None:
         self.stats.samples["block_occupancy"].add(self.reserved, cycles)
         self.stats.samples["flush_backlog"].add(len(self.reclaim), cycles)
-        self.stats.samples["integer_prf_occupancy"].add(self.prf.occupancy("x"), cycles)
-        self.stats.samples["fp_prf_occupancy"].add(self.prf.occupancy("f"), cycles)
+        for bank, name in self.prf.resources:
+            self.stats.samples[name + "_occupancy"].add(self.prf.occupancy(bank), cycles)
+
+
+class UnifiedRegisters(Registers):
+    """One bounded free list per hardware thread, shared by both namespaces."""
+
+    resources = (("p", "unified_prf"),)
+
+    def __init__(self, config):
+        size = config["unified_physical"]
+        self.growable = {"p": False}
+        self.unbounded = False
+        self.capacity = {"p": size}
+        self.free = {"p": list(range(63, size))}
+        self.architectural = {**{("x", i): ("p", i - 1) for i in range(1, 32)},
+                              **{("f", i): ("p", 31 + i) for i in range(32)}}
+        self.refs = Counter(self.architectural.values())
+        self.values = dict.fromkeys(self.refs, 0)
+        self.pending = {}
+        self.freed = 0
+
+    def available(self, bank):
+        return bool(self.free["p"])
+
+    def allocate(self, bank):
+        return super().allocate("p")
+
+    def release(self, physical):
+        super().release(physical)
+        if physical not in self.refs:
+            self.pending.pop(physical, None)
+
+    def check(self):
+        free = self.free["p"]
+        assert len(free) == len(set(free))
+        assert not any(("p", i) in self.refs for i in free)
+        assert len(self.refs) + len(free) == self.capacity["p"]
+        assert self.pending.keys() <= self.refs.keys()
+
+
+class UnifiedBlocks(Blocks):
+    """Sparse block maps inherit from older maps, without copying their ownership."""
+
+    def __init__(self, config, memory, stats, pool=None, thread_id=0):
+        super().__init__(config, memory, stats, pool, thread_id)
+        self.prf = UnifiedRegisters(config["registers"])
+        self.writeback = []
+        self.replay_fault = None
+        self.confirmed_ras = None
+
+    def reset_registers(self):
+        assert not self.writeback and not self.prf.pending
+        freed = self.prf.freed
+        self.prf = UnifiedRegisters(self.config["registers"])
+        self.prf.freed = freed
+
+    def insert(self, entry, cycle):
+        super().insert(entry, cycle)
+        if entry.physical is not None:
+            # Revoke the previous producer even if its result has already
+            # crossed the CDB. Its readers still wait on its dynamic identity.
+            prior = self.prf.pending.get(entry.physical)
+            if prior is not None:
+                prior.write_enabled = False
+            entry.write_enabled = True
+            self.prf.pending[entry.physical] = entry
+        # A CSR stays a dispatch barrier after release of its ROB entry.
+        self.owners[entry.uid].serializing = entry.instruction.serializing
+        if self.replay_fault is not None or entry.instruction.serializing:
+            self.seal()
+
+    def capture(self, entry, cycle):
+        span = self.owners[entry.uid]
+        if entry.faulted:
+            if span.fault is None or entry.uid < span.fault.uid:
+                span.fault = entry
+            entry.write_enabled = False
+            span.sealed = True
+        self.writeback.append(entry)
+        self.stats.event(cycle, "prf_capture", uid=entry.uid, slot=entry.slot,
+                         write=int(entry.write_enabled))
+
+    def read(self, reg):
+        physical = self.mapping(reg)
+        for entry in self.writeback:
+            if entry.write_enabled and entry.physical == physical:
+                return entry.uid
+        return self.prf.values[physical]
+
+    def drain_writeback(self, cycle):
+        captured, self.writeback = self.writeback, []
+        for entry in captured:
+            if not entry.valid:
+                continue
+            dest = entry.physical
+            if dest is not None and self.prf.pending.get(dest) is entry:
+                del self.prf.pending[dest]
+                if entry.write_enabled:
+                    self.prf.values[dest] = entry.uid
+                    self.stats.event(cycle, "prf_write", uid=entry.uid, physical=dest[1])
+            elif dest is not None:
+                self.stats.counts["prf_suppressed_writes"] += 1
+            if entry.faulted:
+                self.owners.pop(entry.uid)
+                self.release_destination(entry)
+            else:
+                self.retire(entry)
+                self.stats.event(cycle, "local_retire", index=entry.index, uid=entry.uid)
+        return len(captured)
+
+    def candidates(self, conflicts):
+        if self.replay_fault is not None:
+            return []
+        result = []
+        for index in super().candidates(conflicts):
+            older, younger = (g.spans[0] for g in self.groups[index - 1:index + 1])
+            if older.branch or older.fault or younger.fault:
+                continue
+            # A younger mapping must not replace a live older producer.
+            if any(older.mapping.get(reg) in self.prf.pending for reg in younger.mapping):
+                continue
+            result.append(index)
+        return result
+
+    def merge(self, cycle, width=None):
+        return super().merge(cycle, min(1, width) if width is not None else 1)
+
+    def flush(self, cycle, width=None):
+        return super().flush(cycle, min(1, width) if width is not None else 1)
+
+    def publish(self, cycle, frontend=None, width=None):
+        if frontend and frontend.ras:
+            for group in self.groups[:width]:
+                if not group.complete or group.recovering:
+                    break
+                for control in group.spans[0].controls:
+                    self.confirmed_ras = control.fetch.ras
+        return super().publish(cycle, frontend, width)
+
+    def discard_speculation(self):
+        if self.pool is not None:
+            for i, group in enumerate(self.pool):
+                if group and group.thread_id == self.thread_id:
+                    self.pool[i] = None
+        self.writeback.clear()
+        self.prf.pending.clear()
+        super().discard_speculation()

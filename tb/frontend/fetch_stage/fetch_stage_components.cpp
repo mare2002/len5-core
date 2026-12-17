@@ -65,6 +65,149 @@ PredictorUpdate Predictor::update(const Resolution &r) {
         e = {true, w / targets_.size(), r.target / 4};
     return u;
 }
+
+Cfi cfi_kind(uint32_t word) {
+    const auto decoded = early::decode(word);
+    if (decoded.kind == early::Kind::Branch) return Cfi::Branch;
+    if ((word & 0x7f) == 0x6f && decoded.control()) return Cfi::Jal;
+    if (decoded.control()) return Cfi::Jalr;
+    return Cfi::None;
+}
+
+void HierarchicalPredictor::reset() {
+    l0_ = {};
+    l1_ = {};
+    extended_ = {};
+    l1_victim_ = {};
+    counters_ = {};
+    for (auto &row : counters_) row.fill(cfg_.initial);
+    generations_ = {};
+    l1_recent_ = direction_recent_ = {};
+    l0_victim_ = initialized_ = l1_next_ = direction_next_ = 0;
+}
+
+HierarchicalPredictor::Lookup HierarchicalPredictor::lookup(uint64_t pc) const {
+    Lookup result;
+    const auto bundle = pc / cfg_.bytes(), base = bundle * cfg_.bytes();
+    const auto l0_tag = bundle % 4096;
+    const auto l0 = std::find_if(l0_.begin(), l0_.end(), [=](const auto &row) { return row.tag == l0_tag; });
+    const auto &ways = l1_[bundle % Sets];
+    const auto l1_tag = (bundle / Sets) % (1u << 18);
+    const auto l1 = std::find_if(ways.begin(), ways.end(), [=](const auto &row) { return row.tag == l1_tag; });
+    if (l1 != ways.end()) result.l1_way = unsigned(l1 - ways.begin());
+    for (unsigned slot = 0; slot < cfg_.lanes; ++slot) {
+        const auto lane_pc = base + 4 * slot;
+        const auto opinion = [lane_pc](TargetColumn col, uint64_t target) {
+            const bool hit = col.kind != Cfi::None;
+            return Opinion{{lane_pc, target, hit, hit && (col.kind != Cfi::Branch || col.counter >= 2)},
+                           col.kind, col.counter};
+        };
+        const auto column = l0 != l0_.end() ? l0->columns[slot] : TargetColumn{};
+        result.l0[slot] = result.early[slot] = opinion(column, lane_pc + column.offset);
+        if (l1 == ways.end() || l1->columns[slot].kind == Cfi::None) continue;
+        const auto other = l1->columns[slot];
+        auto target = lane_pc + other.offset;
+        if (other.extended) {
+            const auto &full = extended_[bundle % ExtendedRows];
+            if (!full.valid || full.set != bundle % Sets || full.way != result.l1_way || full.slot != slot) continue;
+            target = full.target;
+        }
+        result.early[slot] = opinion(other, target);
+        result.l1_hits |= 1u << slot;
+    }
+    return result;
+}
+
+unsigned HierarchicalPredictor::index(uint64_t pc, uint64_t history) const {
+    unsigned folded = 0;
+    for (; history; history >>= 8) folded ^= unsigned(history & 255);
+    return unsigned((pc / cfg_.bytes()) % Rows) ^ folded;
+}
+
+HierarchicalPredictor::Direction HierarchicalPredictor::direction(uint64_t pc, uint64_t history) const {
+    const auto row = index(pc, history);
+    return {initialized_ == Rows, row, history, counters_[row], generations_[row]};
+}
+
+unsigned HierarchicalPredictor::counter(unsigned slot_index) const {
+    return counters_.at(slot_index / cfg_.lanes).at(slot_index % cfg_.lanes);
+}
+
+uint64_t HierarchicalPredictor::generation(unsigned slot_index) const {
+    return generations_.at(slot_index / cfg_.lanes).at(slot_index % cfg_.lanes);
+}
+
+HierarchicalPredictor::Recent* HierarchicalPredictor::find_recent(std::array<Recent, 2>& buffer,
+                                                                 unsigned row, unsigned way, unsigned slot) {
+    for (auto &entry : buffer)
+        if (entry.valid && entry.row == row && entry.way == way && entry.slot == slot) return &entry;
+    return nullptr;
+}
+
+std::optional<PredictorUpdate> HierarchicalPredictor::train(const Training &t) {
+    if (!t.id || t.kind == Cfi::None) return {};
+    const auto bundle = t.pc / cfg_.bytes();
+    const unsigned slot = unsigned(t.pc / 4 % cfg_.lanes);
+    const auto delta = t.target - t.pc;
+    const auto fits = [delta](uint64_t limit) { return delta < limit || delta >= uint64_t(0) - limit; };
+    const auto step = [&t](unsigned old) { return t.taken ? std::min(3u, old + 1) : (old ? old - 1 : 0); };
+    const auto weak = t.taken ? 2u : 1u;
+    const bool aligned = t.target % 4 == 0;
+    const bool conditional = t.kind == Cfi::Branch;
+    const auto train_row = [](auto &ways, uint64_t tag, unsigned &victim, bool usable) {
+        const auto found = std::find_if(ways.begin(), ways.end(), [=](const auto &row) { return row.tag == tag; });
+        if (found != ways.end() || !usable) return std::make_pair(found, true);
+        const auto free = std::find_if(ways.begin(), ways.end(), [](const auto &row) { return !row.tag; });
+        auto selected = free;
+        if (selected == ways.end()) {
+            selected = ways.begin() + victim;
+            victim = unsigned((victim + 1) % ways.size());
+        }
+        *selected = {};
+        selected->tag = tag;
+        return std::make_pair(selected, false);
+    };
+    const bool short_target = fits(4096) && aligned;
+    auto [l0, l0_hit] = train_row(l0_, bundle % 4096, l0_victim_, short_target);
+    if (l0 != l0_.end()) {
+        auto &column = l0->columns[slot];
+        const auto counter = l0_hit && column.kind == Cfi::Branch ? step(column.counter) : weak;
+        column = {short_target ? t.kind : Cfi::None, int64_t(delta), counter, false};
+    }
+    const unsigned set = unsigned(bundle % Sets);
+    auto &ways = l1_[set];
+    auto [l1, l1_hit] = train_row(ways, (bundle / Sets) % (1u << 18), l1_victim_[set], aligned);
+    if (l1 != ways.end()) {
+        const unsigned way = unsigned(l1 - ways.begin());
+        if (!l1_hit)
+            for (auto &entry : l1_recent_)
+                if (entry.row == set && entry.way == way) entry.valid = false;
+        auto *previous = find_recent(l1_recent_, set, way, slot);
+        const unsigned value = !conditional ? 2 : previous ? step(previous->counter) :
+            l1_hit && t.l1_valid && t.l1_way == way ? step(t.l1_counter) : weak;
+        if (!previous) {
+            previous = &l1_recent_[l1_next_];
+            l1_next_ ^= 1;
+        }
+        *previous = {set, way, slot, value, aligned && conditional};
+        const bool far = !fits(4096);
+        l1->columns[slot] = {aligned ? t.kind : Cfi::None, int64_t(delta), value, far};
+        if (aligned && far) extended_[bundle % ExtendedRows] = {set, t.target, way, slot, true};
+    }
+    if (!conditional || !t.dir_valid || initialized_ < Rows) return {};
+    auto *previous = find_recent(direction_recent_, t.dir_row, 0, slot);
+    const unsigned before = previous ? previous->counter : t.dir_counter;
+    const unsigned after = step(before);
+    if (!previous) {
+        previous = &direction_recent_[direction_next_];
+        direction_next_ ^= 1;
+    }
+    *previous = {t.dir_row, 0, slot, after, true};
+    counters_.at(t.dir_row)[slot] = after;
+    ++generations_.at(t.dir_row)[slot];
+    return PredictorUpdate{0, t.dir_row * cfg_.lanes + slot, before, after, set, !l1_hit, false};
+}
+
 void LatencyOptions::validate() const {
     static const std::set<std::string> names = {"uniform",         "fixed",           "triangular-early",
                                                 "triangular-late", "triangular-mode", "truncated-geometric",
@@ -247,6 +390,8 @@ Backend::Backend(Config c, LatencyOptions l, uint64_t seed) : cfg_(c), sampler_(
     reset();
 }
 void Backend::reset() {
+    training_ = {};
+    safe_cfi_ = UINT64_MAX;
     committed_.fill(0);
     for (auto &v : versions_)
         v.clear();
@@ -518,6 +663,7 @@ void Backend::consume_feedback(const Feedback &f, uint64_t cycle) {
     }
 }
 void Backend::advance(uint64_t cycle, bool retirement_ready) {
+    training_ = {};
     if (last_advance_ != UINT64_MAX && cycle <= last_advance_)
         throw std::logic_error("FE17: duplicate/nonmonotonic scheduler edge (excess issue/publication/retirement)");
     if (!events_.empty() && events_.begin()->first <= cycle)
@@ -638,15 +784,50 @@ void Backend::advance(uint64_t cycle, bool retirement_ready) {
             expected_retire_pc_ = s.next;
             r.retired = true;
             r.retire = cycle;
+            if (r.payload.cfi_sequence != UINT64_MAX) safe_cfi_ = r.payload.cfi_sequence;
+            if (r.semantic.control && !r.payload.error &&
+                (!r.semantic.taken || r.semantic.target % 4 == 0)) {
+                const auto &lane = r.payload;
+                training_ = {r.id, r.pc, r.semantic.target, cfi_kind(lane.word), r.semantic.taken,
+                             lane.direction_valid, lane.l1_valid,
+                             lane.prediction_index / cfg_.lanes, lane.prediction_counter,
+                             lane.l1_way, lane.l1_counter, lane.history_position};
+            }
             ++stats.retired;
             break;
         }
     audit();
 }
 void Backend::cancel_all() {
+    training_ = {};
     rollback(0);
     events_.clear();
     freeze_id_ = resume_cycle_ = 0;
+}
+Recovery Backend::recovery(uint64_t after_instruction) const {
+    Recovery result;
+    result.valid = true;
+    result.ras.reset();
+    early::Config ras_cfg;
+    ras_cfg.depth = cfg_.ras_depth;
+    const early::Contract ras_contract;
+    for (const auto &r : records_) {
+        if (after_instruction && r.id > after_instruction) break;
+        if (r.canceled || !(after_instruction ? r.completed : r.retired) ||
+            !r.semantic.control || r.payload.error || (r.semantic.taken && r.semantic.target % 4)) continue;
+        if (r.payload.cfi_sequence != UINT64_MAX) result.cut = r.payload.cfi_sequence;
+        if (cfi_kind(r.payload.word) == Cfi::Branch) {
+            result.history = (result.history << 1) | r.semantic.taken;
+            ++result.history_position;
+        }
+        const auto action = early::ras_hint(r.semantic.decoded);
+        if (action != early::Operation::None) {
+            early::Entry link{r.pc + 4, r.id, r.execute, r.pc, r.payload.word, {}};
+            link.writer = r.payload.cfi_sequence;
+            result.ras.apply(action, link, ras_cfg, ras_contract);
+        }
+    }
+    return result;
 }
 size_t Backend::pending() const {
     size_t n = 0;

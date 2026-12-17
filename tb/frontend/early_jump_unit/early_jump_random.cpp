@@ -50,14 +50,17 @@ Stimulus RandomScenarios::generated(Campaign campaign,bool guided) {
             s.inputs.words[k]=payloads_()%5?ordinary(payloads_,payloads_()%11):jalr(unsigned(payloads_()%32),unsigned(payloads_()%32),int64_t(payloads_()%1024)*4-2048); break;
         case 1: s.inputs.words[k]=jal(1,off); break;
         case 2: s.inputs.words[k]=jal(payloads_()%2?5:0,off); break;
-        case 3: s.inputs.words[k]=jalr(0,1,0); break;
+        case 3: s.inputs.words[k]=payloads_()%4==0?jalr(5,1,0):jalr(0,1,0); break;
         default: { const unsigned f[]={0,1,4,5,6,7}; s.inputs.words[k]=branch(f[payloads_()%6],payloads_()%32,payloads_()%32,int64_t(payloads_()%2048)*4-4096); }
         }
         auto& p=s.inputs.predictions[k]; const unsigned pred=payloads_()%4; p.hit=pred&2; p.taken=pred&1;
         const auto d=decode(s.inputs.words[k]);
         // No normal branch producer corrects ordinary taken-hit metadata in this abstract architecture policy.
         if(campaign==Campaign::Architectural && !d.control() && p.hit && p.taken) p.taken=false;
-        p.target=d.kind==Kind::Call || d.kind==Kind::Jal?(payloads_()%3?p.pc+uint64_t(d.immediate):address()):address();
+        const bool short_direct=(d.kind==Kind::Call || d.kind==Kind::Jal) &&
+            d.immediate>=-4096 && d.immediate<=4092;
+        p.target=short_direct && payloads_()%3 ? p.pc+uint64_t(d.immediate) :
+            p.pc+4*(payloads_()%2048)-4096;
         s.rs1_value[k]=d.kind==Kind::Return && sim_.state().predictive.top().known && payloads_()%4?
             sim_.state().predictive.top().value:address();
         s.rs2_value[k]=payloads_()%3?payloads_():s.rs1_value[k];
@@ -77,7 +80,7 @@ Stimulus RandomScenarios::generated(Campaign campaign,bool guided) {
             s.inputs.predictions[lane].hit=selected_pred&2; s.inputs.predictions[lane].taken=selected_pred&1; ++guided_choices_;
         }
     }
-    s.inputs.mask=request_mask(s.request_pc,s.inputs.predictions,cfg);
+    s.inputs.mask=request_mask(s.request_pc,cfg);
     for(unsigned k=0;k<cfg.lanes;++k) {
         const auto executed=outcome(s.inputs.words[k],s.inputs.predictions[k].pc,s.rs1_value[k],s.rs2_value[k]);
         s.executed_taken[k]=executed.taken; s.executed_target[k]=executed.target;
@@ -112,11 +115,15 @@ Stimulus RandomScenarios::architectural() {
     else if(events_()%100<weights_.confirm) {
         const auto sources=sim_.environment().pending(sim_.cycles());
         if(!sources.empty()) {
-            const auto& r=sources[0]; const auto d=decode(r.word);
+            const auto& r=sources[0];
+            const auto action=ras_hint(decode(r.word));
             const bool prediction=r.prediction.hit && r.prediction.taken;
             const bool wrong=prediction!=r.actual_taken || (prediction && r.prediction.target!=r.actual_target);
-            if(d.kind==Kind::Call || d.kind==Kind::Return) {
-                s.confirmation_id=r.id; s.inputs.call_confirm=d.kind==Kind::Call; s.inputs.ret_confirm=d.kind==Kind::Return;
+            if(action!=Operation::None && !r.fault) {
+                s.confirmation_id=r.id;
+                s.confirmation_action=action;
+                s.inputs.call_confirm=action==Operation::Push || action==Operation::PopPush;
+                s.inputs.ret_confirm=action==Operation::Pop;
                 s.inputs.link=r.pc+4; s.reason=wrong?"confirmed-mispredicted":"confirmed-correct";
             } else sim_.environment().resolve_correct(r.id);
             if(wrong) recovery_=r.id;
@@ -125,35 +132,53 @@ Stimulus RandomScenarios::architectural() {
     if(s.inputs.valid && s.inputs.ready) response_.reset();
     return s;
 }
+void RandomScenarios::stress_confirm(Stimulus& s) {
+    s.owned_checkpoint=true;
+    if(s.inputs.call_confirm && s.inputs.ret_confirm) return;
+    s.inputs.call_confirm=s.inputs.ret_confirm=false;
+    if(ras_actions_.empty() || events_()%100>=weights_.confirm) return;
+    const auto action=ras_actions_.front();
+    ras_actions_.pop_front();
+    s.confirmation_id=s.confirmation_bundle=action.bundle;
+    s.confirmation_action=action.operation;
+    s.inputs.call_confirm=action.operation!=Operation::Pop;
+    s.inputs.ret_confirm=action.operation==Operation::Pop;
+    s.inputs.link=action.link;
+}
+
 Stimulus RandomScenarios::stress(bool characterization) {
     const auto campaign=characterization?Campaign::Characterization:Campaign::Stress;
     if(response_) {
         auto s=*response_; s.inputs.ready=stall_left_==0;
         if(characterization && events_()%11==0) {
             const unsigned lane=payloads_()%sim_.config().lanes;
-            s.inputs.predictions[lane].target=address(); s.inputs.predictions[lane].hit=events_()%2;
+            s.inputs.predictions[lane].target=s.inputs.predictions[lane].pc+4*(payloads_()%2048)-4096; s.inputs.predictions[lane].hit=events_()%2;
             s.inputs.predictions[lane].taken=events_()%2; s.malformed=true; s.scenario="RC-held-metadata-change";
             response_=s;
         }
         if(stall_left_) --stall_left_; else response_.reset();
         s.inputs.call_confirm=s.inputs.ret_confirm=false;
-        if(events_()%100<weights_.confirm) { s.inputs.call_confirm=events_()%2; s.inputs.ret_confirm=!s.inputs.call_confirm; s.inputs.link=address(); }
+        stress_confirm(s);
         return s;
     }
     auto s=generated(campaign,options_.guided);
     s.inputs.valid=events_()%8!=0; s.inputs.ready=events_()%100>=weights_.stall;
     s.inputs.flush=events_()%100<weights_.restore; s.reason=events_()%4?"misprediction":"exception";
-    if(events_()%100<weights_.confirm) { s.inputs.call_confirm=events_()%2; s.inputs.ret_confirm=!s.inputs.call_confirm; s.inputs.link=address(); }
     if(options_.guided && events_()%2==0) {
-        unsigned candidates[18],n=0;
-        for(unsigned op=0;op<3;++op) for(unsigned c=0;c<3;++c) for(unsigned f=0;f<2;++f)
+        unsigned candidates[24],n=0;
+        for(unsigned op=0;op<=unsigned(Operation::PopPush);++op) for(unsigned c=0;c<3;++c) for(unsigned f=0;f<2;++f)
             if(sim_.scoreboard().coverage.combination(campaign,op,c,f)<5) candidates[n++]=op*6+c*2+f;
         if(n) {
-            const unsigned chosen=candidates[events_()%n],op=chosen/6,c=(chosen/2)%3;
+            const unsigned chosen=candidates[events_()%n],op=chosen/6;
             s.inputs.valid=true; s.inputs.mask=sim_.config().all_lanes();
             for(unsigned k=0;k<sim_.config().lanes;++k) s.inputs.words[k]=ordinary(payloads_,payloads_()%11);
-            s.inputs.words[0]=op==1?jal(1,8):op==2?jalr(0,1,0):s.inputs.words[0];
-            s.inputs.call_confirm=c==1; s.inputs.ret_confirm=c==2; s.inputs.flush=chosen%2; s.inputs.link=address(); ++guided_choices_;
+            if(op==unsigned(Operation::Push)) s.inputs.words[0]=jal(1,8);
+            if(op==unsigned(Operation::Pop)) s.inputs.words[0]=jalr(0,1,0);
+            if(op==unsigned(Operation::PopPush)) s.inputs.words[0]=jalr(5,1,0);
+            if(op==unsigned(Operation::Pop) || op==unsigned(Operation::PopPush))
+                s.inputs.predictions[0].hit=s.inputs.predictions[0].taken=true;
+            s.inputs.flush=chosen%2;
+            ++guided_choices_;
         }
     }
     if(characterization) {
@@ -162,13 +187,20 @@ Stimulus RandomScenarios::stress(bool characterization) {
         case 1: s.inputs.words[payloads_()%sim_.config().lanes]=uint32_t(payloads_()); s.scenario="RC-raw-word"; break;
         case 2: s.inputs.mask=payloads_()&sim_.config().all_lanes(); s.scenario="RC-holey-mask"; break;
         case 3: s.inputs.feedback=payloads_(); s.feedback_explicit=true; s.scenario="RC-feedback"; break;
-        case 4: s.inputs.predictions[0].pc|=payloads_()%4; s.scenario="RC-raw-address"; break;
+        case 4: {
+            // A response owns an aligned bundle. Exercise a halfword-aligned target instead.
+            const auto lane=(s.request_pc%sim_.config().bundle_bytes())/4;
+            s.inputs.words[lane]=jal(1,2);
+            s.scenario="RC-misaligned-target";
+            break;
+        }
         case 5: s.inputs.words[payloads_()%sim_.config().lanes]=near_miss(payloads_); s.scenario="RC-near-miss"; break;
         case 6: s.inputs.words[payloads_()%sim_.config().lanes]=0xffffffff; s.scenario="RC-unsupported-word"; break;
         default: break;
         }
     }
     if(!s.inputs.ready && s.inputs.valid && !s.inputs.flush) { response_=s; stall_left_=1+latencies_()%40; }
+    stress_confirm(s);
     return s;
 }
 void RandomScenarios::run() {
@@ -192,13 +224,20 @@ void RandomScenarios::run() {
             options_.campaign=="stress"?Campaign::Stress:Campaign::Characterization;
         const bool reset=index==0 || desired!=campaign_ || events_()%100<weights_.reset;
         if(reset) {
-            campaign_=desired; response_.reset(); recovery_=stall_left_=cooldown_=0;
+            campaign_=desired; response_.reset(); ras_actions_.clear(); recovery_=stall_left_=cooldown_=0;
             Stimulus s; s.campaign=campaign_; s.scenario="R-reset"; s.inputs.rst_n=false;
             sim_.probe(s); sim_.step(s); release_=true; continue;
         }
         if(release_) { Stimulus s; s.campaign=campaign_; s.scenario="R-release"; sim_.step(s); release_=false; continue; }
         auto s=campaign_==Campaign::Architectural?architectural():stress(campaign_==Campaign::Characterization);
-        sim_.step(s);
+        const auto transition=sim_.step(s);
+        if(s.owned_checkpoint) {
+            if(s.inputs.flush) ras_actions_.clear();
+            if(transition.accepted && transition.speculative!=Operation::None) {
+                const auto& p=s.inputs.predictions[transition.selection.lane];
+                ras_actions_.push_back({s.bundle_id,p.pc+4,transition.speculative});
+            }
+        }
         if(!response_ && !s.inputs.flush && sim_.cycles()%17==0) sim_.guard("R-temporal-noop-witness",campaign_==Campaign::Characterization?Campaign::Characterization:Campaign::Stress);
     }
     sim_.scoreboard().random_run(metadata(),replay);

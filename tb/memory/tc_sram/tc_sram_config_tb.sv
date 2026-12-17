@@ -148,7 +148,8 @@ module tc_sram_config_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     parameter int unsigned MEMORY_BACKEND = int'(tb_config_pkg::DefaultTbCfg.MEMORY_BACKEND),

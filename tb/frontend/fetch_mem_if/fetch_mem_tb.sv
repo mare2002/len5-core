@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+`include "len5_typedef.svh"
 // Public ports and static configuration only. No hierarchical DUT observations.
 module fetch_mem_tb #(
     parameter logic [31:0] BOOT_PC_HI = 32'((0) >> 32),
@@ -148,7 +149,8 @@ module fetch_mem_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     parameter int unsigned MEM_DEPTH = 2
@@ -221,23 +223,54 @@ module fetch_mem_tb #(
   assign config_req_skip_o   = 32'(Len5Cfg.FETCH_REQ_SPILL_SKIP);
   assign config_ans_skip_o   = 32'(Len5Cfg.FETCH_ANS_SPILL_SKIP);
   // This existing oracle models a memory that cancels requests on flush.
+  typedef `LEN5_FETCH_TARGETS_T(Len5Cfg) targets_t;
+  typedef `LEN5_FETCH_STEERING_T(Len5Cfg, targets_t) steering_t;
+  logic unused_head_reply;
+  `LEN5_MEM_IF_ANS_REG_T(Len5Cfg, steering_t) unused_answer;
+  steering_t steering;
+  always_comb begin
+    steering = '0;
+    steering.targets.format = fetch_pkg::FIRST_FULL_NO_ALT;
+    steering.targets.wide_data = fetch_pkg::aligned_pc_t'((predictions[0].pc + 4*N) >> 2);
+    for (int i = 0; i < N; i++) begin
+      steering.branch_taken[i] = predictions[i].hit && predictions[i].taken;
+      if (!steering.first_taken && valid_instr_i[i] && steering.branch_taken[i]) begin
+        steering.first_slot = $bits(steering.first_slot)'(i);
+        steering.first_taken = 1;
+        steering.targets.wide_data = predictions[i].target[63:2];
+      end
+    end
+  end
+  for (genvar lane = 0; lane < N; lane++) begin : gen_prediction
+    assign issue_predictions[lane] = '{pc: unused_answer.bundle_pc + 64'(4*lane),
+        hit: unused_answer.steering.first_taken && int'(unused_answer.steering.first_slot) == lane,
+        taken: unused_answer.steering.branch_taken[lane],
+        target: {unused_answer.steering.targets.wide_data, 2'b00}};
+    assign instructions[lane].raw = unused_answer.instr[lane];
+  end
+  assign valid_instr_o = unused_answer.valid_instr;
+  assign issue_except_raised_o = unused_answer.except_raised;
+  assign issue_causes = unused_answer.except_code;
   fetch_mem_if #(
-      .Len5Cfg(Len5Cfg)
+      .Len5Cfg(Len5Cfg),
+      .RawRequests(1'b1)
   ) dut (
       .clk_i,
       .rst_ni,
+      .discard_younger_i(1'b0),
+      .delayed_valid_i(1'b0),
+      .steering_i(steering),
+      .hold_prediction_i(1'b0), .head_reply_o(unused_head_reply),
+      .delayed_snapshot_valid_i('0),
+      .delayed_counter_i('0),
+      .delayed_way_i('0),
+      .issue_bundle_o(unused_answer),
       .flush_i,
       .fetch_valid_i,
       .fetch_ready_o,
-      .fetch_pred_i       (predictions),
-      .valid_instr_i,
-      .valid_instr_o,
+      .fetch_request_i      ({valid_instr_i, predictions[0].pc}),
       .issue_valid_o,
       .issue_ready_i,
-      .issue_instr_o      (instructions),
-      .issue_pred_o       (issue_predictions),
-      .issue_except_raised_o,
-      .issue_except_code_o(issue_causes),
       .instr_valid_i,
       .instr_ready_i,
       .instr_ready_o,

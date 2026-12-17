@@ -27,6 +27,29 @@ void Simulator::drive(const Inputs &i) {
     dut_->res_target_i = i.feedback.resolution.target;
     dut_->res_taken_i = i.feedback.resolution.taken;
     dut_->res_mispredict_i = i.feedback.resolution.mispredict;
+    const auto &train = i.training;
+    dut_->train_valid_i = train.id != 0;
+    dut_->train_kind_i = unsigned(train.kind);
+    dut_->train_pc_i = train.pc;
+    dut_->train_target_i = train.target;
+    dut_->train_taken_i = train.taken;
+    dut_->train_dir_valid_i = train.dir_valid;
+    dut_->train_history_ptr_i = train.history_position;
+    dut_->train_counter_i = train.dir_counter;
+    dut_->train_l1_valid_i = train.l1_valid;
+    dut_->train_way_i = train.l1_way;
+    dut_->train_l1_counter_i = train.l1_counter;
+    dut_->recovery_i = i.recovery.valid;
+    dut_->recovery_cut_i = i.recovery.cut & cfi_mask_;
+    dut_->recovery_ptr_i = i.recovery.history_position;
+    dut_->recovery_resolve_i = i.recovery.history_position != 0;
+    dut_->recovery_taken_i = i.recovery.history & 1u;
+    dut_->safe_cfi_i = i.safe_cfi & cfi_mask_;
+    dut_->recovery_sp_i = 0;
+    dut_->recovery_count_i = 0;
+    dut_->recovery_top_valid_i = false;
+    dut_->recovery_top_i = 0;
+    dut_->recovery_writer_i = 0;
     dut_->bu_link_addr_i = i.feedback.link;
     dut_->comm_except_raised_i = i.commit;
     dut_->comm_except_pc_i = i.commit_pc;
@@ -51,6 +74,9 @@ Inputs Simulator::read_inputs() const {
     i.feedback.resolution = {dut_->res_pc_i, dut_->res_target_i, bool(dut_->res_taken_i),
                              bool(dut_->res_mispredict_i)};
     i.feedback.link = dut_->bu_link_addr_i;
+    i.training = {dut_->train_valid_i, dut_->train_pc_i, dut_->train_target_i, Cfi(dut_->train_kind_i),
+                  bool(dut_->train_taken_i), bool(dut_->train_dir_valid_i), bool(dut_->train_l1_valid_i),
+                  dut_->train_row_o, dut_->train_counter_i, dut_->train_way_i, dut_->train_l1_counter_i};
     i.commit = dut_->comm_except_raised_i;
     i.commit_pc = dut_->comm_except_pc_i;
     i.response.errors = dut_->instr_except_raised_i;
@@ -67,7 +93,7 @@ Outputs Simulator::outputs() const {
     o.write = dut_->instr_we_o;
     o.response_ready = dut_->instr_ready_o;
     o.valid = dut_->issue_valid_o;
-    o.early_flush = dut_->early_jump_mem_flush_o;
+    o.early_flush = dut_->predecode_discard_younger_o;
     o.branch_ready = dut_->bu_pcgen_ready_o;
     o.bundle.mask = dut_->issue_valid_instr_o;
     for (unsigned k = 0; k < cfg_.lanes; ++k) {
@@ -103,11 +129,16 @@ Simulator::Simulator(Options o, int argc, char **argv)
     dut_->clk_i = 0;
     drive(Inputs{});
     dut_->eval();
+    const auto cfi_bits = dut_->config_cfi_bits_o;
+    if (cfi_bits == 0 || cfi_bits >= 64)
+        throw std::invalid_argument("FE01: unexpected CFI identity width");
+    cfi_mask_ = (UINT64_C(1) << cfi_bits) - 1;
     if (dut_->config_issues_o != cfg_.lanes || dut_->config_depth_o != cfg_.depth ||
         dut_->config_xlen_o != 64 || dut_->config_ilen_o != 32 || dut_->config_hlen_o != cfg_.hlen ||
         dut_->config_btb_bits_o != cfg_.btb_bits || dut_->config_initial_o != cfg_.initial ||
         dut_->config_ras_depth_o != cfg_.ras_depth || dut_->config_boot_o != cfg_.boot ||
-        dut_->config_req_skip_o != 1 || dut_->config_ans_skip_o != 0 || dut_->config_cause_bits_o != 5)
+        dut_->config_req_skip_o != 1 || dut_->config_ans_skip_o != 0 || dut_->config_cause_bits_o != 5 ||
+        bool(dut_->config_drain_on_flush_o) != cfg_.drain_on_flush)
         throw std::invalid_argument("FE01: source/elaboration mismatch");
     if (o.waves) {
         trace_ = std::make_unique<VerilatedFstC>();
@@ -236,29 +267,32 @@ bool Simulator::sample(const Inputs &i, const CompositionPlan &p, const char *ph
             did = true;
         } else if (a.valid && a.bundle.mask) {
             unsigned k = 0;
-            while (!(a.bundle.mask & (1u << k)))
+            while (k < cfg_.lanes && (!(a.bundle.mask & (1u << k)) ||
+                (options_.inject == "target" && !p.expected.lanes[k].target.known)))
                 ++k;
-            if (options_.inject == "word") {
-                a.bundle.lanes[k].word ^= 4;
-                did = true;
-            } else if (options_.inject == "pc") {
-                a.bundle.lanes[k].prediction.pc ^= 4;
-                did = true;
-            } else if (options_.inject == "target" && p.expected.lanes[k].target.known) {
-                a.bundle.lanes[k].prediction.target ^= 4;
-                did = true;
-            } else if (options_.inject == "taken") {
-                a.bundle.lanes[k].prediction.taken = !a.bundle.lanes[k].prediction.taken;
-                did = true;
-            } else if (options_.inject == "error") {
-                a.bundle.lanes[k].error = !a.bundle.lanes[k].error;
-                did = true;
-            } else if (options_.inject == "cause" && a.bundle.lanes[k].error) {
-                a.bundle.lanes[k].cause ^= 1;
-                did = true;
-            } else if (options_.inject == "mask") {
-                a.bundle.mask ^= 1u << k;
-                did = true;
+            if (k < cfg_.lanes) {
+                if (options_.inject == "word") {
+                    a.bundle.lanes[k].word ^= 4;
+                    did = true;
+                } else if (options_.inject == "pc") {
+                    a.bundle.lanes[k].prediction.pc ^= 4;
+                    did = true;
+                } else if (options_.inject == "target" && p.expected.lanes[k].target.known) {
+                    a.bundle.lanes[k].prediction.target ^= 4;
+                    did = true;
+                } else if (options_.inject == "taken") {
+                    a.bundle.lanes[k].prediction.taken = !a.bundle.lanes[k].prediction.taken;
+                    did = true;
+                } else if (options_.inject == "error") {
+                    a.bundle.lanes[k].error = !a.bundle.lanes[k].error;
+                    did = true;
+                } else if (options_.inject == "cause" && a.bundle.lanes[k].error) {
+                    a.bundle.lanes[k].cause ^= 1;
+                    did = true;
+                } else if (options_.inject == "mask") {
+                    a.bundle.mask ^= 1u << k;
+                    did = true;
+                }
             }
         }
         if (did)
@@ -270,7 +304,7 @@ bool Simulator::sample(const Inputs &i, const CompositionPlan &p, const char *ph
     compare(e.write, a.write, "instr_we_o", phase, failed);
     compare(e.response_ready, a.response_ready, "instr_ready_o", phase, failed);
     compare(e.valid, a.valid, "issue_valid_o", phase, failed);
-    compare(e.early_flush, a.early_flush, "early_jump_mem_flush_o", phase, failed);
+    compare(e.early_flush, a.early_flush, "predecode_discard_younger_o", phase, failed);
     compare(e.branch_ready, a.branch_ready, "bu_pcgen_ready_o", phase, failed);
     compare(e.mask, a.bundle.mask, "issue_valid_instr_o", phase, failed);
     for (unsigned k = 0; k < cfg_.lanes; ++k) {
@@ -327,8 +361,10 @@ void Simulator::cancel_memory_obligations(const std::string &reason, bool younge
     for (auto &entry : memory_ledger_) {
         auto &m = entry.second;
         if (m.window == reset_window_ && m.delivery == UINT64_MAX && m.cancellation.empty() &&
-            (!younger_only || m.transfer == UINT64_MAX))
+            (!younger_only || m.transfer == UINT64_MAX)) {
             m.cancellation = reason;
+            ++stats.canceled;
+        }
     }
 }
 void Simulator::capture_backend_obligations(const std::string &stop) {
@@ -360,29 +396,48 @@ void Simulator::step(Inputs i, bool schedule_backend) {
     if (cycle_ >= options_.max_cycles)
         throw std::runtime_error("incomplete: maximum cycles reached");
     const Feedback backend_feedback = i.feedback;
-    if (scenario_.id == "FE-T20" && i.feedback.id && i.feedback.train && !i.feedback.resolution.mispredict &&
-        i.feedback.resolution.pc == program_.labels.at("loop") + 8 && !local_["poisoned-recovery"]) {
-        i.feedback.resolution.target += 0x100;
+    i.bus_canceled = i.flush && !cfg_.drain_on_flush;
+    if (schedule_backend && i.rst_n) {
+        i.training = backend_->training();
+        i.safe_cfi = backend_->safe_cfi();
+        if (backend_feedback.id && (backend_feedback.call || backend_feedback.ret)) {
+            const auto &record = backend_->record(backend_feedback.id);
+            i.confirmation_cfi = record.payload.cfi_sequence;
+            i.confirmation_action = early::ras_hint(record.semantic.decoded);
+        }
+        if (i.flush)
+            i.recovery = backend_->recovery(backend_feedback.flush ? backend_feedback.id : 0);
+    }
+    if (scenario_.id == "FE-T20" && i.training.id && i.training.kind == Cfi::Jal &&
+        i.training.pc == program_.labels.at("loop") + 8 && !local_["poisoned-target-corrected-before-execution"]) {
+        i.training.target += 0x100;
         counter("poisoned-update");
     }
-    drive(i);
-    dut_->eval();
     model_->input_change(i);
-    // Real external memory withdraws grant on public combined cancellation.
-    for (unsigned tries = 0; tries < 4; ++tries) {
-        bool g = i.grant && !i.flush && !dut_->early_jump_mem_flush_o;
-        if (g == bool(dut_->instr_ready_i))
-            break;
-        i.grant = g;
-        drive(i);
-        dut_->eval();
+    auto p = model_->plan(i, cycle_);
+    drive(i);
+    const auto &stack = p.et.next.confirmed;
+    if (i.recovery.valid && stack.known) {
+        dut_->recovery_sp_i = stack.top_slot;
+        dut_->recovery_count_i = stack.entries.size();
+        if (!stack.entries.empty()) {
+            const auto &top = stack.entries.back();
+            dut_->recovery_top_valid_i = top.valid;
+            dut_->recovery_top_i = top.address;
+            dut_->recovery_writer_i = top.writer & cfi_mask_;
+        }
     }
+    dut_->eval();
+    // The native memory keeps outstanding and already offered addresses
+    // across frontend cuts, including responses returning on the cut edge.
     auto read = read_inputs();
     read.feedback.id = i.feedback.id;
+    if (read.training.id) read.training.id = i.training.id;
+    if (!i.training.dir_valid) read.training.dir_row = i.training.dir_row;
     read.reason = i.reason;
+    read.bus_canceled = i.bus_canceled;
     if (inputs_json(read, cfg_.lanes) != inputs_json(i, cfg_.lanes))
         throw std::logic_error("FE24: driver/input readback mismatch");
-    auto p = model_->plan(i, cycle_);
     const auto actual = outputs();
     const unsigned admission_mask = p.expected.mask.known ? unsigned(p.expected.mask.value) : (1u << cfg_.lanes) - 1;
     const bool capacity_ready = backend_->ready(admission_mask);
@@ -413,7 +468,7 @@ void Simulator::step(Inputs i, bool schedule_backend) {
                                 life.delivery == UINT64_MAX;
         }
         if (r && !i.ready) counter("memory-return-during-output-stall");
-        if (held_completions == cfg_.depth + 4 && actual.valid && !i.ready && !actual.request)
+        if (held_completions == cfg_.depth + 3 && actual.valid && !i.ready && !actual.request)
             counter("memory-completed-saturation");
         if (local_["memory-completed-saturation"] && d)
             counter("memory-saturation-drained");
@@ -493,18 +548,22 @@ void Simulator::step(Inputs i, bool schedule_backend) {
                             } else
                                 counter("return-empty");
                         }
-                        if (dec.kind == early::Kind::Branch && l.raw.hit && site_updates_[l.prediction.pc])
+                        if (dec.kind == early::Kind::Branch &&
+                            ((l.raw.hit && site_updates_[l.prediction.pc]) ||
+                             (l.direction_valid && l.prediction_generation)))
                             counter("conditional-trained");
-                        if (dec.kind == early::Kind::Branch && !l.rewritten &&
+                        if (dec.kind == early::Kind::Branch && l.direction_valid &&
                             interference_.count(l.prediction_index) &&
-                            l.request_cycle > interference_[l.prediction_index])
+                            l.accepted_cycle > interference_[l.prediction_index])
                             counter("gshare-interference-witness");
-                        if (scenario_.id == "FE-T14" && dec.kind == early::Kind::Branch && !l.raw.hit &&
-                            conflict_cycle_ && l.request_cycle > conflict_cycle_ &&
-                            (l.prediction.pc == cfg_.boot + 0x18 ||
-                             l.prediction.pc == cfg_.boot + 0x18 + 4 * (uint64_t(1) << cfg_.btb_bits)))
-                            counter("btb-conflict-miss");
+                        if (scenario_.id == "FE-T14" && !l.raw.hit && conflict_cycle_ &&
+                        l.request_cycle > conflict_cycle_ && l.prediction.pc == program_.labels.at("collision-0"))
+                        counter("btb-conflict-miss");
                     }
+                    if (scenario_.id == "FE-T19" && l.prediction.pc == program_.labels.at("jal-alias-jump") &&
+                        l.direction_valid && l.prediction_counter < 2 && l.prediction.hit &&
+                        l.prediction.taken && l.prediction.target == program_.marker)
+                        counter("jal-ignores-not-taken-direction");
                 }
             if (!fault && local_["fault-delivery"] && local_["frontend-flush"])
                 counter("new-epoch-clean");
@@ -520,32 +579,36 @@ void Simulator::step(Inputs i, bool schedule_backend) {
         }
         if (r) {
             auto &record = memory_ledger_.at({reset_window_, physical_.front().id});
-            if (record.response != UINT64_MAX || !record.cancellation.empty())
-                throw std::logic_error("FE20: duplicate/canceled memory response obligation");
+            if (record.response != UINT64_MAX)
+                throw std::logic_error("FE20: duplicate memory response obligation");
             record.response = cycle_;
             physical_.pop_front();
             ++stats.responses;
             counter("FEV01/response");
         }
         if (i.flush || actual.early_flush) {
-            stats.canceled += p.mt.canceled_ids.size() + (i.flush ? p.output : 0);
             cancel_memory_obligations(i.flush ? "frontend-" + i.reason : "early-memory-flush", !i.flush);
-            physical_.clear();
+            if (i.flush && !cfg_.drain_on_flush)
+                physical_.clear();
             counter(actual.early_flush ? "early-flush" : "frontend-flush");
         }
         if (k) {
             if (physical_.size() >= cfg_.depth)
                 throw std::invalid_argument("FE13: overcapacity physical grant");
             MemoryLife record;
-            record.id = physical_id_;
+            record.id = p.mt.accepted_id;
             record.window = reset_window_;
             record.address = actual.address;
             record.accepted = cycle_;
-            if (!memory_ledger_.emplace(std::make_pair(reset_window_, physical_id_), record).second)
+            if (p.mt.accepted_discarded) {
+                record.cancellation = "discarded-held-request";
+                ++stats.canceled;
+            }
+            if (!memory_ledger_.emplace(std::make_pair(reset_window_, record.id), record).second)
                 throw std::logic_error("FE20: duplicate physical request identity");
             auto payload = program_.read(actual.address, cfg_.lanes);
             physical_.push_back(
-                {physical_id_++, actual.address, cycle_, cycle_ + 1 + bounded(memory_rng_, 8), payload});
+                {record.id, actual.address, cycle_, cycle_ + 1 + bounded(memory_rng_, 8), payload});
             ++stats.requests;
             counter("FEV01/request");
             if (local_["priority-triple"] && actual.address == program_.marker)
@@ -553,17 +616,22 @@ void Simulator::step(Inputs i, bool schedule_backend) {
         }
         if (schedule_backend)
             backend_->consume_feedback(backend_feedback, cycle_);
-        if (i.feedback.train && !i.flush_bpu) {
+        if (i.training.id) {
             ++stats.updates;
-            site_updates_[i.feedback.resolution.pc]++;
+            site_updates_[i.training.pc]++;
             for (auto &goal : learning_)
                 if (goal.superseded == UINT64_MAX &&
                     (goal.pc / 4) % (uint64_t(1) << cfg_.btb_bits) ==
-                        (i.feedback.resolution.pc / 4) % (uint64_t(1) << cfg_.btb_bits))
+                        (i.training.pc / 4) % (uint64_t(1) << cfg_.btb_bits))
                     goal.superseded = cycle_;
-            learning_.push_back({i.feedback.id, i.feedback.resolution.pc, cycle_, false, false, false,
+            learning_.push_back({i.training.id, i.training.pc, cycle_, false, false, false,
                                  UINT64_MAX, reset_window_, {}});
             counter("update");
+            if (scenario_.id == "FE-T14" && i.training.pc == program_.labels.at("collision-7") &&
+                site_updates_[program_.labels.at("collision-0")]) {
+                counter("btb-conflict-replacement");
+                conflict_cycle_ = cycle_;
+            }
         }
         if (i.feedback.call || i.feedback.ret) {
             ++stats.confirmations;
@@ -572,12 +640,8 @@ void Simulator::step(Inputs i, bool schedule_backend) {
         if (i.feedback.flush) {
             ++stats.recoveries;
             counter("recovery");
-            if (scenario_.id == "FE-T20" &&
-                backend_->record(i.feedback.id).semantic.decoded.kind == early::Kind::Jal)
-                counter("poisoned-recovery");
         }
     } else {
-        stats.canceled += physical_.size();
         cancel_memory_obligations("reset");
         physical_.clear();
     }
@@ -587,10 +651,10 @@ void Simulator::step(Inputs i, bool schedule_backend) {
             confirm_pc = backend_->record(i.feedback.id).pc;
         ras_witness_.edge(p, model_->ras(), cycle_, model_->epoch(), i.flush, i.reason, confirm_pc);
     }
-    if (i.rst_n && i.commit && p.pi.recovery() && p.pi.early)
-        counter("priority-triple");
-    const unsigned lookup_before = i.feedback.id && schedule_backend
-        ? model_->predictor().counter(backend_->record(i.feedback.id).payload.prediction_index) : 0;
+    const unsigned lookup_before = i.training.dir_valid
+        ? model_->predictor().counter(i.training.dir_row * cfg_.lanes + unsigned(i.training.pc / 4 % cfg_.lanes))
+        : 0;
+    const auto training_history = model_->history();
     const auto update = model_->edge(i, p);
     context_->timeInc(1);
     dut_->clk_i = 1;
@@ -617,27 +681,22 @@ void Simulator::step(Inputs i, bool schedule_backend) {
             }
     }
     if (update) {
-        if (scenario_.id == "FE-T15" && (update->before >= 2) != (update->after >= 2)) {
+        if ((scenario_.id == "FE-T15" || scenario_.id == "GH01") &&
+            (update->before >= 2) != (update->after >= 2)) {
             Threshold t{update->index, update->before, update->after, cycle_,
                         model_->predictor().generation(update->index), {}, {}, false};
             thresholds_.push_back(t);
         }
-        const auto pc = i.feedback.resolution.pc;
+        const auto pc = i.training.pc;
         auto old = last_pht_.find(update->index);
         if (old != last_pht_.end() && old->second.pc != pc &&
-            old->second.taken != i.feedback.resolution.taken) {
+            old->second.taken != i.training.taken) {
             counter("gshare-opposing-update");
             interference_[update->index] = cycle_;
         }
-        last_pht_[update->index] = {pc, cycle_, i.feedback.resolution.taken};
-        if (scenario_.id == "FE-T14" && update->replacement &&
-            (pc == cfg_.boot + 0x18 || pc == cfg_.boot + 0x18 + 4 * (uint64_t(1) << cfg_.btb_bits))) {
-            counter("btb-conflict-replacement");
-            if (!conflict_cycle_)
-                conflict_cycle_ = cycle_;
-        }
-        if (i.feedback.id && schedule_backend) {
-            const auto &r = backend_->record(i.feedback.id);
+        last_pht_[update->index] = {pc, cycle_, i.training.taken};
+        if (i.training.id && schedule_backend) {
+            const auto &r = backend_->record(i.training.id);
             const auto &l = r.payload;
             training_ << "{\"event\":\"history-attribution\",\"id\":" << r.id
                       << ",\"instance\":" << instance_ << ",\"window\":" << reset_window_ << ",\"epoch\":" << r.epoch
@@ -648,26 +707,24 @@ void Simulator::step(Inputs i, bool schedule_backend) {
                       << ",\"prediction_index\":" << l.prediction_index
                       << ",\"prediction_counter\":" << l.prediction_counter
                       << ",\"resolution_cycle\":" << r.execute << ",\"update_cycle\":" << cycle_
-                      << ",\"resolution_history\":" << update->history
+                      << ",\"training_history\":" << training_history
                       << ",\"update_index\":" << update->index
                       << ",\"counter_before\":" << update->before << ",\"counter_after\":" << update->after
                       << ",\"lookup_counter_before\":" << lookup_before
                       << ",\"lookup_counter_after\":" << model_->predictor().counter(l.prediction_index)
                       << ",\"taken\":" << r.semantic.taken << ",\"mispredict\":" << r.wrong << ",\"rewritten\":" << l.rewritten
                       << ",\"index_differs\":" << (l.prediction_index != update->index) << "}\n";
-            if (l.prediction_index != update->index)
-                counter("gshare-lookup-update-index-differs");
-            if (scenario_.id == "GH01" && r.pc == program_.labels.at("history-B") &&
-                l.prediction_history == 1 && l.prediction_index == 0 && update->history == 2 &&
-                update->index == 3 && update->before == 2 && update->after == 1)
-                counter("history-index-discrepancy");
+            const auto current_index = model_->predictor().index(r.pc, training_history) * cfg_.lanes +
+                l.source_lane;
+            if (l.prediction_index == update->index && update->index != current_index)
+                counter("history-saved-index-witness");
         }
         training_ << "{\"scenario\":" << json_quote(scenario_.id)
-                  << ",\"event\":\"bpu-update\",\"id\":" << i.feedback.id
+                  << ",\"event\":\"bpu-update\",\"id\":" << i.training.id
                   << ",\"pc\":" << json_quote(hex64(pc)) << ",\"instance\":" << instance_
-                  << ",\"cycle\":" << cycle_ << ",\"history_before\":" << update->history
+                  << ",\"cycle\":" << cycle_ << ",\"history_before\":" << training_history
                   << ",\"index\":" << update->index << ",\"counter_before\":" << update->before
-                  << ",\"counter_after\":" << update->after << ",\"taken\":" << i.feedback.resolution.taken
+                  << ",\"counter_after\":" << update->after << ",\"taken\":" << i.training.taken
                   << ",\"lookup_counter_at_resolution\":" << lookup_before
                   << ",\"replacement\":" << update->replacement << ",\"deletion\":" << update->deletion
                   << "}\n";
@@ -676,12 +733,10 @@ void Simulator::step(Inputs i, bool schedule_backend) {
         for (unsigned k = 0; k < cfg_.lanes; ++k)
             if (p.dispatched.mask & (1u << k)) {
                 const auto &l = p.dispatched.lanes[k];
-                if (!l.rewritten && early::decode(l.word).kind == early::Kind::Branch) {
-                    if (scenario_.id == "GH01" && l.prediction.pc == program_.labels.at("history-probe") &&
-                        l.prediction_history == 4 && l.prediction_index == 3 && l.prediction_counter == 1 && !l.raw.taken)
-                        counter("history-public-post-probe");
+                if (l.direction_valid && early::decode(l.word).kind == early::Kind::Branch) {
                     public_directions_[{l.prediction_index, l.prediction_generation}] =
-                        {l.request_cycle, cycle_, l.prediction.pc, l.prediction_generation, l.prediction_counter, l.raw.hit};
+                        {l.accepted_cycle - 1, cycle_, l.prediction.pc, l.prediction_generation,
+                        l.prediction_counter, l.prediction.taken == (l.prediction_counter >= 2)};
                     training_ << "{\"event\":\"public-direction\",\"cycle\":" << cycle_
                               << ",\"request_cycle\":" << l.request_cycle << ",\"pc\":" << json_quote(hex64(l.prediction.pc))
                               << ",\"history\":" << l.prediction_history << ",\"index\":" << l.prediction_index
@@ -722,11 +777,11 @@ void Simulator::step(Inputs i, bool schedule_backend) {
             counter("EJU-stalled");
         if (p.early)
             counter("FEV10/early-completion");
-        if (i.feedback.train && p.a && p.early)
+        if (i.training.id && p.a && p.early)
             counter("training-and-early-correction");
         if ((i.feedback.call || i.feedback.ret) && (!i.ready || !i.grant))
             counter("confirmation-during-stall");
-        if (i.feedback.train && update) {
+        if (update) {
             counter("FEV06/transition/" + std::to_string(update->before) + "-" +
                     std::to_string(update->after));
             if (update->replacement)
@@ -778,7 +833,7 @@ void Simulator::threshold_witnesses() {
         if (t.prior && t.later && !t.credited) {
             counter(t.after >= 2 ? "gshare-public-threshold-up" : "gshare-public-threshold-down");
             if (t.prior->hit && t.later->hit)
-                counter(t.after >= 2 ? "gshare-public-hit-threshold-up" : "gshare-public-hit-threshold-down");
+                counter(t.after >= 2 ? "gshare-public-direction-threshold-up" : "gshare-public-direction-threshold-down");
             t.credited = true;
             training_ << "{\"event\":\"public-threshold-witness\",\"index\":" << t.index
                       << ",\"update_cycle\":" << t.cycle << ",\"before\":" << t.before
@@ -805,8 +860,11 @@ void Simulator::collect_backend() {
                 counter("branch-execution");
                 counter(r.wrong ? "wrong-effective" : "correct-effective");
                 if (r.semantic.decoded.kind == early::Kind::Jal && r.payload.raw.hit && r.payload.raw.taken &&
-                    !r.payload.rewritten && r.payload.raw.target != r.semantic.target)
+                    r.payload.rewritten && r.payload.raw.target != r.semantic.target) {
                     counter("wrong-target-jal-suppressed");
+                    if (!r.wrong && r.payload.prediction.target == r.semantic.target)
+                        counter("poisoned-target-corrected-before-execution");
+                }
                 if (r.semantic.decoded.kind == early::Kind::Branch)
                     counter(r.semantic.taken ? "conditional-taken" : "conditional-not-taken");
                 if (r.semantic.decoded.kind == early::Kind::Return) {
@@ -855,11 +913,10 @@ void Simulator::collect_backend() {
             }
         }
         if (r.trained && trained_.insert(r.id).second) {
-            const auto &bp = model_->predictor();
             training_ << "{\"scenario\":" << json_quote(scenario_.id)
                       << ",\"event\":\"update\",\"id\":" << r.id << ",\"pc\":" << json_quote(hex64(r.pc))
                       << ",\"cycle\":" << r.update << ",\"taken\":" << r.semantic.taken
-                      << ",\"history_after\":" << bp.history() << "}\n";
+                      << ",\"history_after\":" << model_->history() << "}\n";
         }
         if (r.confirmed && confirmed_.insert(r.id).second)
             counter("FEV13/confirmed");
@@ -912,7 +969,6 @@ void Simulator::reset() {
     }
     backend_ = std::make_unique<Backend>(cfg_, active_latency_, active_latency_seed_);
     physical_.clear();
-    physical_id_ = 1;
     executed_.clear();
     trained_.clear();
     confirmed_.clear();
@@ -1079,7 +1135,7 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
                 reset_ready = !model_->ras().confirmed.entries.empty() &&
                               !model_->ras().predictive.entries.empty() && !site_updates_.empty() &&
                               state_probe.q + model_->memory_state().completed.size() == cfg_.depth &&
-                              state_probe.answers == 2 && state_probe.output == 2 &&
+                              state_probe.answers == 1 && state_probe.output == 2 &&
                               pending_control;
             }
             if (reset_ready) {
@@ -1093,7 +1149,6 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
                 ras_windows_.push_back(ras_witness_.json("populated-history-reset"));
                 cancel_memory_obligations("populated-history-reset");
                 capture_backend_obligations("populated-history-reset");
-                stats.canceled += model_->pending();
                 stats.dynamic += backend_->stats.dispatched;
                 stats.backend_canceled += backend_->stats.canceled + backend_->pending();
                 backend_->cancel_all();
@@ -1113,17 +1168,13 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
             i.ready = backend_->ready(mask) && random_ready;
             admission_external_ready_ = random_ready;
             i.grant = physical_.size() < cfg_.depth && bounded(events_, 100) < grant_weight_;
-            if (program_.labels.count("threshold-up")) {
-                const auto pc = model_->cursor();
-                if (pc.known) {
-                    const auto base = pc.value - pc.value % cfg_.bytes();
-                    for (const auto &gate : {std::make_pair(0x40u, "threshold-down"),
-                                            std::make_pair(0x80u, "threshold-up"),
-                                            std::make_pair(0xc0u, "threshold-post")})
-                        if (base >= cfg_.boot + gate.first &&
-                            !site_updates_[program_.labels.at(gate.second)])
-                            i.grant = false;
-                }
+            if (program_.labels.count("threshold-up") && head.expected.address.known) {
+                const auto offered = head.expected.address.value;
+                if ((offered == program_.labels.at("threshold-up") &&
+                     !site_updates_[program_.labels.at("threshold-down")]) ||
+                    (offered == program_.labels.at("threshold-post") &&
+                     !site_updates_[program_.labels.at("threshold-up")]))
+                    i.grant = false;
             }
             if (program_.labels.count("history-seed")) {
                 const auto pc = model_->cursor();
@@ -1134,6 +1185,10 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
                         i.grant = false;
                 }
             }
+            if (program_.labels.count("jal-alias-jump") && head.expected.address.known &&
+                head.expected.address.value == program_.labels.at("jal-alias-jump") &&
+                !site_updates_[program_.labels.at("jal-alias-branch")])
+                i.grant = false;
             i.feedback = backend_->feedback(cycle_);
             i.flush = i.feedback.flush;
             if (i.flush)
@@ -1167,8 +1222,13 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
                     i.commit_pc = program_.marker;
                 }
             }
-            if (s.id == "FE-T44" && !simultaneous_cycle && model_->plan(i, cycle_).pi.early) {
+            const auto corrects_without_flush = [&] {
+                const auto candidate = model_->plan(i, cycle_);
+                return candidate.es.inputs.valid && candidate.ee.early.known && candidate.ee.early.value;
+            };
+            if (s.id == "FE-T44" && !simultaneous_cycle && corrects_without_flush()) {
                 simultaneous_cycle = cycle_;
+                counter("priority-triple");
                 i.flush = true;
                 i.reason = "branch";
                 i.commit = true;
@@ -1301,7 +1361,7 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
         stats.dynamic += backend_->stats.dispatched;
     }
     if (model_) {
-        const auto canceled_before = stats.canceled;
+        cancel_memory_obligations("controlled-stop");
         Inputs end;
         end.rst_n = false;
         end.ready = false;
@@ -1311,7 +1371,6 @@ void Simulator::run(const Scenario &s, uint64_t limit) {
             if (problem.empty())
                 problem = e.what();
         }
-        stats.canceled = canceled_before + mpending;
     }
     obligations << ",\"memory\":[";
     bool first_memory = true;
@@ -1530,7 +1589,8 @@ int Simulator::finish() {
            << ",\"config\":{\"LEN5_MULTIPLE_ISSUES\":" << cfg_.lanes
            << ",\"boot_pc\":" << json_quote(hex64(cfg_.boot))
            << ",\"fingerprint\":" << json_quote(cfg_.fingerprint)
-           << "},\"latency\":" << options_.latency.json() << ",\"cycles_executed\":" << stats.cycles
+           << "},\"direction_initial\":" << cfg_.initial
+           << ",\"latency\":" << options_.latency.json() << ",\"cycles_executed\":" << stats.cycles
            << ",\"sampled_records\":" << stats.samples << ",\"transactions\":" << stats.transactions
            << ",\"field_checks\":" << stats.checks << ",\"field_errors\":" << stats.field_errors
            << ",\"confirmed_mismatches\":" << stats.confirmed

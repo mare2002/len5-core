@@ -14,7 +14,7 @@
 // Date: 14/07/2022
 
 /**
- * @brief Reaorder Buffer
+ * @brief Reorder buffer
  *
  * @details Based on a simple FIFO queue and expanded to support
  *          updates from the CDB.
@@ -24,12 +24,23 @@ module rob #(
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam type issue_count_t = `LEN5_ISSUE_COUNT_T(Len5Cfg),
-  localparam int DEPTH = Len5Cfg.ROB_DEPTH
+  localparam int DEPTH = Len5Cfg.ROB_DEPTH,
+  localparam type ras_checkpoint_t = `LEN5_RAS_CHECKPOINT_T(Len5Cfg)
 ) (
   // Clock and reset
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
+
+  // Branch resolution and recovery
+  input  rob_idx_t                                              branch_slot_i,
+  input  ras_checkpoint_t             [Len5Cfg.ISSUE_WIDTH-1:0] issue_ras_checkpoint_i,
+  output ras_checkpoint_t                                       branch_ras_checkpoint_o,
+  output logic                                                  commit_ras_action_o,
+  output `LEN5_RAS_SP_T(Len5Cfg)                                commit_ras_sp_o,
+  output `LEN5_RAS_COUNT_T(Len5Cfg)                             commit_ras_count_o,
+  output logic [(Len5Cfg.BP.RAS_EN ? len5_pkg::ALEN : 1)-1:0]   commit_ras_top_o,
+  output logic                                                  commit_ras_top_valid_o,
 
   // Issue stage
   input logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_valid_i,  // ordered request prefix
@@ -55,34 +66,71 @@ module rob #(
   output logic     sb_mem_clear_o, // store is clear to execute
 
   // Commit stage
-  output logic                   comm_valid_o,  // to downstream hardware
-  input  logic                   comm_ready_i,  // from downstream hardware
-  output expipe_pkg::rob_entry_t comm_data_o,
-  output rob_idx_t               comm_idx_o,    // ROB head idx to update register status
+  output logic                      comm_valid_o,  // to downstream hardware
+  input  logic                      comm_ready_i,  // from downstream hardware
+  output expipe_pkg::commit_entry_t comm_data_o,
+  output rob_idx_t                  comm_idx_o,    // ROB head idx to update register status
+  output logic                      comm_selected_head_o,
 
   // Common data bus (CDB)
   input  logic      cdb_valid_i,
   input  cdb_data_t cdb_data_i,
   output logic      cdb_ready_o
 );
+
   //%TODO redo it later on when redoing the commit unit
   import expipe_pkg::*;
   import len5_pkg::XLEN;
   import len5_pkg::REG_IDX_LEN;
   import len5_pkg::E_MISPREDICTION;
 
+  // ----------------
   // INTERNAL SIGNALS
   // ----------------
+
   // Head and tail counters
+  // ----------------------
   logic [$clog2(DEPTH)-1:0] head_idx, tail_idx, clear_idx, work_idx, commit_idx;
   logic head_reg_en, tail_cnt_en, clear_cnt_en, work_cnt_en;
   logic head_reg_clr, tail_cnt_clr, clear_cnt_clr, work_cnt_clr;
 
   // FIFO data
+  // ---------
   logic       data_valid[DEPTH];
   rob_entry_t data      [DEPTH];
+  ras_checkpoint_t checkpoint_write[DEPTH];
 
-  // FIFO control
+  // RAS checkpoints
+  // ---------------
+  if (Len5Cfg.BP.RAS_EN) begin : gen_ras_checkpoints
+    ras_checkpoint_t checkpoint_q[DEPTH];
+
+    for (genvar slot = 0; slot < DEPTH; slot++) begin : gen_slot
+      always_ff @(posedge clk_i) begin
+        if (issue_write_en[slot]) checkpoint_q[slot] <= checkpoint_write[slot];
+      end
+    end
+
+    assign branch_ras_checkpoint_o = checkpoint_q[branch_slot_i];
+    assign commit_ras_action_o     = checkpoint_q[commit_idx].action;
+    assign commit_ras_sp_o         = checkpoint_q[commit_idx].sp;
+    assign commit_ras_count_o      = checkpoint_q[commit_idx].count;
+    assign commit_ras_top_o        = checkpoint_q[commit_idx].top;
+    assign commit_ras_top_valid_o  = checkpoint_q[commit_idx].top_valid;
+  end else begin : gen_no_ras_checkpoints
+    logic unused_ras_checkpoint;
+
+    assign unused_ras_checkpoint   = ^{branch_slot_i, issue_ras_checkpoint_i, checkpoint_write[0]};
+    assign branch_ras_checkpoint_o = '0;
+    assign commit_ras_action_o     = '0;
+    assign commit_ras_sp_o         = '0;
+    assign commit_ras_count_o      = '0;
+    assign commit_ras_top_o        = '0;
+    assign commit_ras_top_valid_o  = '0;
+  end
+
+  // FIFO control signals
+  // --------------------
   logic fifo_push, fifo_pop, update_res;
   logic rob_full;
   logic [Len5Cfg.ISSUE_WIDTH-1:0] alloc_available, issue_accept;
@@ -102,13 +150,16 @@ module rob #(
   // -----------------
   // FIFO CONTROL UNIT
   // -----------------
-  // Push/pop/update control
+
+  // Push, pop and update control
+  // ----------------------------
   assign fifo_push     = |alloc_count;
   assign fifo_pop      = commit_valid & comm_ready_i;
   assign update_res    = cdb_valid_i;
   assign rob_full      = data_valid[tail_idx];
 
-  // Counters control
+  // Counter control
+  // ---------------
   assign head_reg_clr  = flush_i;
   assign tail_cnt_clr  = flush_i;
   assign clear_cnt_clr = flush_i;
@@ -118,6 +169,8 @@ module rob #(
   assign clear_cnt_en  = mem_instr_clear;
   assign work_cnt_en   = commit_valid & comm_ready_i;  // in- OR out-of-order commit
 
+  // ROB allocation
+  // --------------
   // DEPTH is a power of two and ISSUE_WIDTH < DEPTH; indices wrap by overflow.
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_alloc
     assign issue_tail_idx_o[i] = tail_idx + i[Len5Cfg.ROB_IDX_LEN-1:0];
@@ -137,11 +190,15 @@ module rob #(
 
   always_comb begin : alloc_demux
     issue_write_en = '0;
+    checkpoint_write = '{default:'0};
     foreach (issue_write_data[i]) issue_write_data[i] = '0;
+
     for (int i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin
       if (issue_accept[i]) begin
         issue_write_en[issue_tail_idx_o[i]]   = 1'b1;
         issue_write_data[issue_tail_idx_o[i]] = issue_data_i[i];
+
+        if (Len5Cfg.BP.RAS_EN) checkpoint_write[issue_tail_idx_o[i]] = issue_ras_checkpoint_i[i];
       end
     end
   end
@@ -165,6 +222,7 @@ module rob #(
                        cdb_data_i.rob_idx == clear_idx &
                        ~cdb_data_i.except_raised &
                        (cdb_data_i.except_code != E_MISPREDICTION); // check cdb is writing at clear_idx and 2),3)
+
   for (genvar i = 0; i < DEPTH; i++) begin : gen_uncleared
     assign uncleared[i] = data_valid[i] & ~data[i].mem_clear & (i[Len5Cfg.ROB_IDX_LEN-1:0] != clear_idx);
   end
@@ -253,7 +311,9 @@ module rob #(
   // ------------
   // ROB COUNTERS
   // ------------
+
   // Head register
+  // -------------
   always_ff @(posedge clk_i or negedge rst_ni) begin : head_index_register
     if (!rst_ni) begin
       head_idx <= 0;
@@ -265,6 +325,7 @@ module rob #(
   end
 
   // Tail counter
+  // ------------
   // Tracks the first available empty entry in the ROB
   modn_counter_special #(
     .N(DEPTH),
@@ -279,6 +340,7 @@ module rob #(
   );
 
   // Clear counter for store instructions
+  // ------------------------------------
   // Tracks the oldest instruction that is NOT "clear to commit"
   modn_counter #(
     .N(DEPTH)
@@ -292,6 +354,7 @@ module rob #(
   );
 
   // Work counter for out-of-order commit
+  // ------------------------------------
   // Tracks the oldest instruction that is NOT "clear to commit"
   modn_counter #(
     .N   (DEPTH),
@@ -308,20 +371,46 @@ module rob #(
   // --------------
   // OUTPUT NETWORK
   // --------------
-  // CDB
+
+  // Common data bus (CDB)
+  // ---------------------
   // NOTE: since the ROB entries are allocated at issue time, the ROB is
   // always ready to get the results from the CDB.
   assign cdb_ready_o = 1'b1;
 
   // Store buffer
+  // ------------
   // A write may fault in its memory response. Authorize only the ROB head,
   // after every older instruction has retired, to keep such faults precise.
   assign sb_mem_clear_o = data_valid[sb_mem_idx_i] && sb_mem_idx_i == head_idx;
 
   // Commit stage
-  assign comm_valid_o = commit_valid;
-  assign comm_data_o = comm_valid_in_order ? data[head_idx] :  data[work_idx] ;  // Give higher priority to in-order commit
-  assign comm_idx_o = commit_idx;
+  // ------------
+  // Only the retirement fields pass through the head/work data mux.
+  commit_entry_t retire_data[DEPTH];
+
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_retire_data
+    assign retire_data[i] = '{
+      instruction: data[i].instruction,
+      instr_pc:    data[i].instr_pc,
+      res_ready:   data[i].res_ready,
+      rd_idx:      data[i].rd_idx,
+      flags:       data[i].flags,
+      result: '{
+        res_value:     data[i].res_value,
+        except_raised: data[i].except_raised,
+        except_code:   data[i].except_code
+      }
+    };
+  end
+
+  assign comm_valid_o         = commit_valid;
+  assign comm_data_o          = comm_valid_in_order ? retire_data[head_idx] : retire_data[work_idx];
+  assign comm_idx_o           = commit_idx;
+  assign comm_selected_head_o = comm_valid_in_order;
+
+  // Operand forwarding
+  // ------------------
   // Power-of-two ROB depth makes every encoded tag a valid array index.
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_lookup_lanes
     assign opfwd_rs1_valid_o[i] = data_valid[issue_rs1_rob_idx_i[i]];

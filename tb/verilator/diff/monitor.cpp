@@ -117,6 +117,8 @@ struct Monitor::Impl {
     SpikeReference spike;
     Checker checker;
     std::vector<std::unique_ptr<Signals>> stations;
+    struct Operands { uint64_t rs1, rs2, rs3; };
+    std::map<uint64_t, Operands> execution_operands;
     std::map<uint64_t, uint64_t> load_bases;
     std::string fault;
     bool injected = false;
@@ -196,7 +198,7 @@ struct Monitor::Impl {
                 value ^= 1;
             checker.commit(comm_signals.get("comm_reg_data", "rob_idx"), pc, insn, rd,
                            comm_signals.get("int_rf_valid_o"), value,
-                           comm_signals.get("comm_reg_data", "data.except_raised"), t,
+                           comm_signals.get("comm_reg_data", "data.result.except_raised"), t,
                            comm_signals.get("fp_rf_valid_o"));
         }
         const bool back_flush = comm_signals.get("cu_mis_flush"),
@@ -210,6 +212,7 @@ struct Monitor::Impl {
         if (back_flush) {
             checker.flush_backend(t);
             load_bases.clear();
+            execution_operands.clear();
         }
         if (front_flush)
             checker.flush_frontend(t);
@@ -247,36 +250,63 @@ struct Monitor::Impl {
                                          p->get(p == &sb_signals ? "insert_idx" : "new_idx", "", lane),
                                          p == &sb_signals, t);
             }
-            if (branch_signals.get("rs_bu_valid") && branch_signals.get("bu_rs_ready") &&
-                branch_signals.get("cu_res_reg_en")) {
+            if (branch_signals.get("rs_bu_valid") && branch_signals.get("bu_rs_ready")) {
                 auto next = branch_signals.get("res_taken") ? branch_signals.get("res_target")
                                                             : branch_signals.get("link_addr");
-                checker.resolve_branch(branch_signals.get("rs_bu_rob_idx"), next,
+                const auto rob = branch_signals.get("rs_bu_rob_idx");
+                // The branch station replaces rs2 with the link before CDB acceptance.
+                execution_operands[rob] = {
+                    branch_signals.get("rs_bu_rs1"), branch_signals.get("rs_bu_rs2"), 0
+                };
+                checker.resolve_branch(rob, next,
                                        branch_signals.get("res_mispredicted"), t);
             }
             // The load buffer reuses rs1 storage after the address request is accepted.
             if (lb_signals.get("addr_accepted"))
                 load_bases[lb_signals.get("adder_req_o", "tag")] = lb_signals.get("adder_req_o", "base");
-            // Retained operands are read before the accepted CDB entry is removed.
+            // Arithmetic stations reuse their first operand field for the result.
+            // Save the values presented to each execution unit before that write.
             for (const auto &station : stations) {
                 auto *p = station.get();
+                const bool arithmetic = layouts.count(p->prefix + "ex_accepted") != 0 &&
+                    layouts.count(p->prefix + "eu_rs1_o") != 0;
+                if (arithmetic) {
+                    const auto accepted = p->get("ex_accepted");
+                    const auto units = layouts.at(p->prefix + "ex_accepted").width;
+                    for (unsigned unit = 0; unit < units; ++unit) {
+                        if (!(accepted & (uint64_t{1} << unit)))
+                            continue;
+                        const auto slot = p->get("ex_idx", "", unit);
+                        const auto rob = p->get("data", "dest_rob_idx", slot);
+                        execution_operands[rob] = {
+                            p->get("eu_rs1_o", "", unit), p->get("eu_rs2_o", "", unit),
+                            layouts.count(p->prefix + "eu_rs3_o") ?
+                                p->get("eu_rs3_o", "", unit) : 0
+                        };
+                    }
+                }
                 if (p->get("cdb_valid_o") && p->get("cdb_ready_i")) {
                     const bool load = p->prefix == lb;
+                    const bool branch = p->prefix == branch_signals.prefix + "u_branch_rs.";
                     auto idx = p->get(load ? "result_idx" :
                                       layouts.count(p->prefix + "cdb_idx") ? "cdb_idx" : "head_idx");
                     const auto &fields = layouts.at(p->prefix + "data").fields;
-                    auto rs1 = load ? load_bases.at(idx)
-                                    : p->get("data", fields.count("rs1.value") ? "rs1.value" : "rs1_value", idx);
-                    auto rs2 = fields.count("rs2.value") ? p->get("data", "rs2.value", idx) :
-                               fields.count("rs2_value") ? p->get("data", "rs2_value", idx) : 0;
-                    auto rs3 = layouts.at(p->prefix + "data").fields.count("rs3_value")
-                                   ? p->get("data", "rs3_value", idx)
-                                   : 0;
+                    const auto rob = p->get("cdb_data_o", "rob_idx");
+                    Operands operands{};
+                    if (arithmetic || branch) {
+                        operands = execution_operands.at(rob);
+                        execution_operands.erase(rob);
+                    } else {
+                        operands.rs1 = load ? load_bases.at(idx) :
+                            p->get("data", fields.count("rs1.value") ? "rs1.value" : "rs1_value", idx);
+                        operands.rs2 = fields.count("rs2.value") ? p->get("data", "rs2.value", idx) :
+                            fields.count("rs2_value") ? p->get("data", "rs2_value", idx) : 0;
+                    }
                     auto value = p->get("cdb_data_o", "res_value");
                     // Observation faults deliberately affect checker inputs only; RTL is untouched.
                     if (p->prefix.find("u_arith_rs.") != std::string::npos) {
                         if (inject("operand"))
-                            rs1 ^= 1;
+                            operands.rs1 ^= 1;
                         if (inject("cdb"))
                             value ^= 1;
                     }
@@ -287,11 +317,11 @@ struct Monitor::Impl {
                                        (1u << size) - 1, raw, true, t);
                         load_bases.erase(idx);
                     }
-                    checker.execute(p->get("cdb_data_o", "rob_idx"), rs1, rs2, value,
+                    checker.execute(rob, operands.rs1, operands.rs2, value,
                                     p->get("cdb_data_o", "except_raised"),
                                     p->get("cdb_data_o", "except_code") ==
                                         enum_values.at("E_MISPREDICTION"),
-                                    t, rs3);
+                                    t, operands.rs3);
                 }
             }
             for (auto *p : {&lb_signals, &sb_signals}) {
@@ -318,7 +348,7 @@ struct Monitor::Impl {
                 auto offset = lb_signals.get("forward_offset", "", load_index);
                 checker.load_capture(load_index, raw >> (8 * offset), false, t);
             }
-            if (constants.at("tb_bare.TbCfg.MEMORY_BACKEND") != 0 && sb_signals.get("mem_fire")) {
+            if (constants.at("tb_bare.TbCfg.MEMORY_BACKEND") != 0 && sb_signals.get("mem_accepted")) {
                 const auto index = sb_signals.get("head_idx");
                 checker.authorize(index, sb_signals.get("data", "dest_rob_idx", index), t);
             }
@@ -330,7 +360,7 @@ struct Monitor::Impl {
             const auto lanes = constants.at("tb_bare.Len5Cfg.LEN5_MULTIPLE_ISSUES");
             for (unsigned lane = 0; lane < lanes; ++lane)
                 if (valid & (uint64_t{1} << lane))
-                    checker.fetch(issue_signals.get("fetch_pred_i", "pc", lane),
+                    checker.fetch(issue_signals.get("fetch_pred_i", "first_pc") + 4ULL * lane,
                                   issue_signals.get("fetch_instr_i", "", lane), t);
         }
         if (constants.at("tb_bare.TbCfg.MEMORY_BACKEND") != 0 &&
@@ -343,9 +373,13 @@ struct Monitor::Impl {
                                    top_signals.get("dp2mem_store_wdata"), t);
         }
         // A zero-latency response follows its accepted external write observation.
-        if (!back_flush && sb_signals.get("response_fire"))
+        if (!back_flush && sb_signals.get("mem_done"))
             checker.store_response(store_index(sb_signals.get("mem_tag_i")),
                                    sb_signals.get("mem_except_raised_i"), t);
+        // ROB transfer releases the physical tag. Keep the original instruction
+        // in commit order across the spill and architectural commit register.
+        if (!back_flush && rob_signals.get("fifo_pop"))
+            checker.transfer_to_commit(rob_signals.get("commit_idx"), t);
         checker.tick(t);
     }
 };
@@ -384,7 +418,7 @@ void Monitor::before_falling(Stamp t) {
             impl_->top_signals.get("dp2mem_store_valid") &&
             impl_->top_signals.get("dp2mem_store_we")) {
             const auto head = impl_->sb_signals.get("head_idx");
-            if (impl_->sb_signals.get("mem_fire"))
+            if (impl_->sb_signals.get("mem_accepted"))
                 impl_->checker.authorize(head, impl_->sb_signals.get("data", "dest_rob_idx", head), t);
             auto index = impl_->store_index(impl_->top_signals.get("dp2mem_store_tag"));
             if (impl_->inject("store"))

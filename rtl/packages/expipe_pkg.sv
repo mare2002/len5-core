@@ -21,31 +21,20 @@ package expipe_pkg;
   // PARAMETERS
   // ----------
 
-  // COMMIT UNIT
+  // Commit unit
   // -----------
-
   localparam int unsigned ROB_EXCEPT_LEN = EXCEPT_TYPE_LEN;
 
   // Maximum number of in-flight instructions
   // NOTE: currently, the registers in the commit can hold up to 3 additional
   // instructions besides those contained of the ROB.
 
-
-  // ISSUE QUEUE
-  // -----------
-
-
-  // EXECUTION UNITS
+  // Execution units
   // ---------------
   localparam int unsigned BASE_EU_N = 4;  // load buffer, store buffer, branch unit, ALU
 
-
-  // Total number of execution units
-
-
-  // RESERVATION STATIONS
-  // --------------------
-
+  // Execution unit control widths
+  // -----------------------------
   // BRANCH UNIT
   localparam int unsigned BRANCH_TYPE_LEN = 3;
   localparam int unsigned BU_CTL_LEN = BRANCH_TYPE_LEN;  // size of 'branch_ctl_t' from len5_pkg
@@ -72,15 +61,8 @@ package expipe_pkg;
   // this must be set to the maximum of the previous parameters
   localparam int unsigned MAX_EU_CTL_LEN = FPU_CTL_LEN;
 
-
-  // REGISTER STATUS REGISTER(S)
-  // ---------------------------
-
-
-  // ----
-  // ROB
-  // ----
-  // Flags
+  // Result flags
+  // ------------
   // Currently used for floating-point flags (in FCSR) only
   // TODO: find a better way to encode these in except_code_t (e.g., when
   // except_raised is low)
@@ -90,10 +72,21 @@ package expipe_pkg;
     logic [FLAGS_LEN-1:0]  raw;
   } flags_t;
 
-  // ROB index
+  // --------------
+  // REORDER BUFFER
+  // --------------
 
+  // Commit effects
+  // --------------
+  typedef enum logic [1:0] {
+    COMMIT_EFFECT_NONE,
+    COMMIT_EFFECT_RETIRE,
+    COMMIT_EFFECT_BRANCH_RESTART,
+    COMMIT_EFFECT_DISCARD
+  } commit_effect_t;
 
   // ROB entry
+  // ---------
   typedef struct packed {
     instr_t instruction;  // the instruction
     logic [XLEN-1:0] instr_pc;  // the program counter of the instruction
@@ -109,16 +102,33 @@ package expipe_pkg;
     logic mem_clear;  // clear to commit to memory out of order (stores only)
   } rob_entry_t;
 
-  // ----
-  // CDB
-  // ----
+  // Forwarding data
+  // ---------------
+  // Result available for operand forwarding and store clearance during commit
+  typedef struct packed {
+    logic [XLEN-1:0] res_value;
+    logic            except_raised;
+    except_code_t    except_code;
+  } commit_result_t;
 
+  // Commit entry
+  // ------------
+  // Keep the result at the low end for the spill cell's buffered output.
+  typedef struct packed {
+    instr_t                 instruction;
+    logic [XLEN-1:0]        instr_pc;
+    logic                   res_ready;
+    logic [REG_IDX_LEN-1:0] rd_idx;
+    flags_t                 flags;
+    commit_result_t         result;
+  } commit_entry_t;
 
-  // --------------------
-  // RESERVATION STATIONS
-  // --------------------
+  // -----------------------
+  // EXECUTION UNIT CONTROLS
+  // -----------------------
 
   // ALU opcodes
+  // -----------
   typedef enum logic [MAX_EU_CTL_LEN-1:0] {
     ALU_ADD,
     ALU_ADDW,
@@ -137,7 +147,8 @@ package expipe_pkg;
     ALU_SLTU   // set if less than (unsigned)
   } alu_ctl_t  /*verilator public*/;
 
-  // Mult opcodes
+  // Multiplier opcodes
+  // ------------------
   typedef enum logic [MAX_EU_CTL_LEN-1:0] {
     MULT_MUL,
     MULT_MULW,
@@ -146,7 +157,8 @@ package expipe_pkg;
     MULT_MULHSU
   } mult_ctl_t;
 
-  // Div opcodes
+  // Divider opcodes
+  // ---------------
   typedef enum logic [MAX_EU_CTL_LEN-1:0] {
     DIV_DIVU,
     DIV_DIV,
@@ -159,7 +171,7 @@ package expipe_pkg;
   } div_ctl_t;
 
   // FPU opcodes
-
+  // -----------
   //TODO: order in a convenient way to split them into op and mod according to FPU
   // LSB: S-D source
   // LSB+1: modifier
@@ -216,6 +228,7 @@ package expipe_pkg;
   } fpu_ctl_t;
 
   // Branch unit control
+  // -------------------
   typedef enum logic [MAX_EU_CTL_LEN-1:0] {
     BU_BEQ  = 'h0,
     BU_BNE  = 'h1,
@@ -230,6 +243,7 @@ package expipe_pkg;
   } branch_ctl_t;
 
   // Load-store unit control
+  // -----------------------
   typedef enum logic [MAX_EU_CTL_LEN-1:0] {
     L_BYTE,
     L_BYTE_U,
@@ -244,7 +258,8 @@ package expipe_pkg;
     S_DOUBLEWORD
   } ldst_width_t;
 
-  // EU control union
+  // Execution unit control union
+  // ----------------------------
   typedef union packed {
     alu_ctl_t                  alu;
     mult_ctl_t                 mult;
@@ -259,15 +274,17 @@ package expipe_pkg;
   // ISSUE STAGE
   // -----------
 
+  // Fetch entry
+  // -----------
   // Raw frontend instruction retained by the mandatory input spill.
   typedef struct packed {
     instr_t instruction;
-    fetch_pkg::prediction_t prediction;
     logic except_raised;
     except_code_t except_code;
   } fetch_entry_t;
 
   // Issue operation type
+  // --------------------
   typedef enum logic [3:0] {
     ISSUE_TYPE_NONE,      // no special action required
     ISSUE_TYPE_INT,       // update integer register status
@@ -283,6 +300,8 @@ package expipe_pkg;
     ISSUE_TYPE_EXCEPT     // an exception was generated
   } issue_type_t;
 
+  // Dispatch controls
+  // -----------------
   // Dispatch controls carried with each decoded instruction.
   typedef struct packed {
     logic direct_result;
@@ -291,6 +310,7 @@ package expipe_pkg;
   } issue_dispatch_t;
 
   // Assigned execution unit
+  // -----------------------
   typedef enum logic [2:0] {
     EU_LSU,
     EU_BRANCH_UNIT,
@@ -300,6 +320,8 @@ package expipe_pkg;
     EU_FPU
   } issue_eu_t;
 
+  // Completion sources
+  // ------------------
   // Completion sources are independent of dispatch destinations.
   typedef enum logic [2:0] {
     CDB_STORE_BUFFER,
@@ -312,8 +334,8 @@ package expipe_pkg;
   } cdb_source_t;
   localparam int unsigned CDB_SOURCE_COUNT = int'(CDB_FPU) + 1;
 
-
   // Operand source
+  // --------------
   typedef enum logic [1:0] {
     RS1_SEL_NONE,
     RS1_SEL_INT,
@@ -333,6 +355,8 @@ package expipe_pkg;
     RS3_SEL_FP
   } rs3_sel_t;
 
+  // Decoded instruction
+  // -------------------
   // Static decode results; architectural legality is checked at dispatch.
   typedef struct packed {
     logic [XLEN-1:0]                  curr_pc;
@@ -347,7 +371,7 @@ package expipe_pkg;
     logic [REG_IDX_LEN-1:0]           rs2_idx;
     rs3_sel_t                         rs3_sel;
     logic [REG_IDX_LEN-1:0]           rs3_idx;
-    logic [XLEN-1:0]                  imm_value;
+    logic [XLEN-1:0]                  imm_value; // Predicted target for JALR/RET.
     logic [REG_IDX_LEN-1:0]           rd_idx;
     logic                             rd_upd;
     eu_ctl_t                          eu_ctl;
@@ -355,7 +379,6 @@ package expipe_pkg;
     logic                             mem_crit;
     logic                             order_crit;
     logic                             pred_taken;
-    logic [XLEN-1:0]                  pred_target;
     logic                             except_raised;
     except_code_t                     except_code;
     logic                             requires_fp;
@@ -364,6 +387,7 @@ package expipe_pkg;
   } decoded_instr_t;
 
   // Immediate type
+  // --------------
   typedef enum logic [2:0] {
     IMM_TYPE_I,
     IMM_TYPE_S,
@@ -373,30 +397,12 @@ package expipe_pkg;
     IMM_TYPE_RS1
   } imm_format_t;
 
-  // ---------------
-  // REGISTER STATUS
-  // ---------------
-
-  // Operand data
-  // ------------
-
-
-  // ---------------
-  // LOAD-STORE UNIT
-  // ---------------
-
-  // ADDRESS ADDER
-  // -------------
-  // Request
-
-
-  // Answer
-
-
   // ------------
   // COMMIT LOGIC
   // ------------
+
   // Commit destination data type
+  // ----------------------------
   typedef enum logic [3:0] {
     COMM_TYPE_NONE,  // no data to commit (e.g., nops)
     COMM_TYPE_INT_RF,  // commit to integer register file
@@ -416,14 +422,16 @@ package expipe_pkg;
     COMM_TYPE_EXCEPT  // handle exceptions
   } comm_type_t;
 
-  // rd MUX and adder control
+  // Destination register MUX and adder control
+  // ------------------------------------------
   typedef enum logic [1:0] {
     COMM_RD_SEL_RES,    // rd = instruction result
     COMM_RD_SEL_EXCEPT, // rd = irq address (or base if no vectored mode)
     COMM_RD_SEL_CSR     // rd = CSR data
   } comm_rd_sel_t;
 
-  // CSR mux control
+  // CSR MUX control
+  // ---------------
   typedef enum logic [2:0] {
     COMM_CSR_SEL_RES,        // select instruction result
     COMM_CSR_SEL_INSN,       // select instruction
@@ -435,7 +443,8 @@ package expipe_pkg;
     COMM_CSR_SEL_FAULT_ADDR  // fault address from instruction result
   } comm_csr_sel_t;
 
-  // CSR committing instruction type (for performance counters)
+  // CSR instruction type
+  // --------------------
   typedef enum logic [2:0] {
     COMM_CSR_INSTR_TYPE_NONE,  // not committing any instruction
     COMM_CSR_INSTR_TYPE_INT,  // committing generic integer instruction

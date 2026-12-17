@@ -30,6 +30,7 @@ struct Config {
     unsigned iq = 16, rob = 32, branch_capacity = 4, alu_capacity = 8;
     uint64_t boot = 0;
     std::string fingerprint, source;
+    bool drain_on_flush = true;
     unsigned bytes() const { return lanes * 4; }
     void validate() const;
 };
@@ -37,6 +38,21 @@ Config read_configuration(const std::string &executable);
 struct Resolution {
     uint64_t pc = 0, target = 0;
     bool taken = false, mispredict = false;
+};
+enum class Cfi : unsigned { None, Branch, Jal, Jalr };
+Cfi cfi_kind(uint32_t word);
+
+struct Training {
+    uint64_t id = 0, pc = 0, target = 0;
+    Cfi kind = Cfi::None;
+    bool taken = false, dir_valid = false, l1_valid = false;
+    unsigned dir_row = 0, dir_counter = 0, l1_way = 0, l1_counter = 0;
+    uint64_t history_position = 0;
+};
+struct Recovery {
+    bool valid = false;
+    uint64_t cut = UINT64_MAX, history = 0, history_position = 0;
+    early::History ras;
 };
 struct PredictorUpdate {
     unsigned history = 0, index = 0, before = 0, after = 0, row = 0;
@@ -62,6 +78,71 @@ class Predictor {
     unsigned index(uint64_t pc) const { return history_ ^ unsigned((pc / 4) % counters_.size()); }
     unsigned counter(unsigned k) const { return counters_.at(k); }
     uint64_t generation(unsigned k) const { return generations_.at(k); }
+};
+
+// Independent table model for the fixed default hierarchy in fetch_stage_tb.
+class HierarchicalPredictor {
+public:
+    struct Opinion {
+        Prediction prediction;
+        Cfi kind = Cfi::None;
+        unsigned counter = 0;
+    };
+    using BundleOpinions = std::array<Opinion, MaxLanes>;
+    struct Lookup {
+        BundleOpinions l0{}, early{};
+        unsigned l1_way = 0, l1_hits = 0;
+    };
+    struct Direction {
+        bool valid = false;
+        unsigned row = 0;
+        uint64_t history = 0;
+        std::array<unsigned, MaxLanes> counters{};
+        std::array<uint64_t, MaxLanes> generations{};
+    };
+    static constexpr unsigned Rows = 256;
+    explicit HierarchicalPredictor(Config c) : cfg_(c) { reset(); }
+    void reset();
+    Lookup lookup(uint64_t pc) const;
+    Direction direction(uint64_t pc, uint64_t history) const;
+    std::optional<PredictorUpdate> train(const Training&);
+    void tick() { if (initialized_ < Rows) ++initialized_; }
+    unsigned index(uint64_t pc, uint64_t history) const;
+    unsigned counter(unsigned slot_index) const;
+    uint64_t generation(unsigned slot_index) const;
+
+private:
+    struct TargetColumn {
+        Cfi kind = Cfi::None;
+        int64_t offset = 0;
+        unsigned counter = 0;
+        bool extended = false;
+    };
+    struct TargetRow {
+        std::optional<uint64_t> tag;
+        std::array<TargetColumn, MaxLanes> columns{};
+    };
+    struct ExtendedTarget {
+        unsigned set = 0;
+        uint64_t target = 0;
+        unsigned way = 0, slot = 0;
+        bool valid = false;
+    };
+    struct Recent {
+        unsigned row, way, slot, counter;
+        bool valid;
+    };
+    static constexpr unsigned Sets = 128, ExtendedRows = 64;
+    Config cfg_;
+    std::array<TargetRow, 8> l0_{};
+    std::array<std::array<TargetRow, 2>, Sets> l1_{};
+    std::array<ExtendedTarget, ExtendedRows> extended_{};
+    std::array<unsigned, Sets> l1_victim_{};
+    std::array<std::array<unsigned, MaxLanes>, Rows> counters_{};
+    std::array<std::array<uint64_t, MaxLanes>, Rows> generations_{};
+    std::array<Recent, 2> l1_recent_{}, direction_recent_{};
+    unsigned l0_victim_ = 0, initialized_ = 0, l1_next_ = 0, direction_next_ = 0;
+    static Recent* find_recent(std::array<Recent, 2>&, unsigned row, unsigned way, unsigned slot);
 };
 struct LatencyOptions {
     uint64_t minimum = 1, maximum = 64, fixed = 0, mode = 0;
@@ -133,8 +214,12 @@ struct Lane {
     uint64_t request_id = 0, request_cycle = 0, accepted_cycle = 0;
     bool ras_known = false, ras_nonempty = false;
     uint64_t ras_top = 0;
-    unsigned prediction_history = 0, prediction_index = 0, prediction_counter = 0;
+    uint64_t prediction_history = 0, history_position = 0;
+    unsigned prediction_index = 0, prediction_counter = 0;
     uint64_t prediction_generation = 0;
+    uint64_t cfi_sequence = UINT64_MAX;
+    bool direction_valid = false, l1_valid = false;
+    unsigned l1_way = 0, l1_counter = 0;
 };
 struct Bundle {
     uint64_t id = 0, epoch = 0;
@@ -184,6 +269,8 @@ class Backend {
     std::array<std::vector<uint64_t>, 32> versions_;
     std::vector<Instruction> records_;
     std::map<uint64_t, Feedback> events_;
+    Training training_;
+    uint64_t safe_cfi_ = UINT64_MAX;
     std::map<uint64_t, unsigned> iterations_;
     std::set<uint64_t> accepted_bundles_;
     uint64_t epoch_ = 0, freeze_id_ = 0, resume_cycle_ = 0, expected_retire_pc_ = 0;
@@ -202,6 +289,9 @@ class Backend {
     void offered(bool valid, bool capacity_ready, bool random_ready);
     void dispatch(const Bundle &, uint64_t);
     Feedback feedback(uint64_t) const;
+    const Training &training() const { return training_; }
+    uint64_t safe_cfi() const { return safe_cfi_; }
+    Recovery recovery(uint64_t after_instruction) const;
     void validate_feedback(const Feedback &, uint64_t) const;
     void consume_feedback(const Feedback &, uint64_t);
     void advance(uint64_t, bool retirement_ready = true);

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+`include "len5_typedef.svh"
 // Directed public-port checks for the source-selected native-memory protocol.
 module fetch_mem_drain_tb #(
     parameter logic [31:0] BOOT_PC_HI = 32'((0) >> 32),
@@ -148,7 +149,8 @@ module fetch_mem_drain_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     )
 );
@@ -177,23 +179,54 @@ module fetch_mem_drain_tb #(
   int expected_ids[$];
   int accepted_requests, accepted_responses, delivered, early_consumed;
 
+  typedef `LEN5_FETCH_TARGETS_T(Len5Cfg) targets_t;
+  typedef `LEN5_FETCH_STEERING_T(Len5Cfg, targets_t) steering_t;
+  logic unused_head_reply;
+  `LEN5_MEM_IF_ANS_REG_T(Len5Cfg, steering_t) unused_answer;
+  steering_t steering;
+  always_comb begin
+    steering = '0;
+    steering.targets.format = fetch_pkg::FIRST_FULL_NO_ALT;
+    steering.targets.wide_data = fetch_pkg::aligned_pc_t'((predictions[0].pc + 4*N) >> 2);
+    for (int i = 0; i < N; i++) begin
+      steering.branch_taken[i] = predictions[i].hit && predictions[i].taken;
+      if (!steering.first_taken && input_mask[i] && steering.branch_taken[i]) begin
+        steering.first_slot = $bits(steering.first_slot)'(i);
+        steering.first_taken = 1;
+        steering.targets.wide_data = predictions[i].target[63:2];
+      end
+    end
+  end
+  for (genvar lane = 0; lane < N; lane++) begin : gen_prediction
+    assign issued_predictions[lane] = '{pc: unused_answer.bundle_pc + 64'(4*lane),
+        hit: unused_answer.steering.first_taken && int'(unused_answer.steering.first_slot) == lane,
+        taken: unused_answer.steering.branch_taken[lane],
+        target: {unused_answer.steering.targets.wide_data, 2'b00}};
+    assign issued_instructions[lane].raw = unused_answer.instr[lane];
+  end
+  assign issued_mask = unused_answer.valid_instr;
+  assign issued_faults = unused_answer.except_raised;
+  assign issued_causes = unused_answer.except_code;
   fetch_mem_if #(
-      .Len5Cfg(Len5Cfg)
+      .Len5Cfg(Len5Cfg),
+      .RawRequests(1'b1)
   ) dut (
       .clk_i                (clk),
       .rst_ni               (rst_n),
+      .discard_younger_i(1'b0),
+      .delayed_valid_i(1'b0),
+      .steering_i(steering),
+      .hold_prediction_i(1'b0), .head_reply_o(unused_head_reply),
+      .delayed_snapshot_valid_i('0),
+      .delayed_counter_i('0),
+      .delayed_way_i('0),
+      .issue_bundle_o(unused_answer),
       .flush_i              (flush),
       .fetch_valid_i        (fetch_valid),
       .fetch_ready_o        (fetch_ready),
-      .fetch_pred_i         (predictions),
-      .valid_instr_i        (input_mask),
-      .valid_instr_o        (issued_mask),
+      .fetch_request_i      ({input_mask, predictions[0].pc}),
       .issue_valid_o        (issue_valid),
       .issue_ready_i        (issue_ready),
-      .issue_instr_o        (issued_instructions),
-      .issue_pred_o         (issued_predictions),
-      .issue_except_raised_o(issued_faults),
-      .issue_except_code_o  (issued_causes),
       .instr_valid_i        (response_valid),
       .instr_ready_i        (memory_ready),
       .instr_ready_o        (response_ready),
@@ -210,7 +243,7 @@ module fetch_mem_drain_tb #(
     '{
         pc: 64'h10000 + 64'(id * N * 4 + lane * 4),
         hit: 1'((id + lane) % 2),
-        target: 64'h80000 + 64'(id * 64 + lane * 4),
+        target: 64'h10080 + 64'(id * N * 4 + lane * 8),
         taken: 1'((id + lane) % 3 == 0)
     }
     ;
@@ -229,19 +262,22 @@ module fetch_mem_drain_tb #(
   endfunction
 
   task automatic check_issue(int id);
+    int first = -1;
+    logic [63:0] followed = prediction(id, 0).pc + 4*N;
     for (int lane = 0; lane < N; lane++) begin
-      assert (issued_predictions[lane] === prediction(id, lane))
-      else
-        $fatal(
-            1,
-            "Metadata mismatch id=%0d lane=%0d got=%h expected=%h",
-            id,
-            lane,
-            issued_predictions[lane],
-            prediction(
-                id, lane
-            )
-        );
+      if (lane_valid(id, lane) && prediction(id, lane).hit && prediction(id, lane).taken) begin
+        first = lane;
+        followed = prediction(id, lane).target;
+        break;
+      end
+    end
+    for (int lane = 0; lane < N; lane++) begin
+      prediction_t expected = prediction(id, lane);
+      expected.taken &= expected.hit;
+      expected.hit = lane == first;
+      expected.target = followed;
+      assert (issued_predictions[lane] === expected)
+        else $fatal(1, "Steering mismatch id=%0d lane=%0d", id, lane);
       assert (issued_instructions[lane].raw === word_value(id, lane))
       else
         $fatal(
@@ -455,6 +491,9 @@ module fetch_mem_drain_tb #(
     flush          = 0;
     response_valid = 0;
     request_with_response(400);
+    // A response arriving with its launch first joins the newly reserved
+    // owner. It must enter the existing answer spill on the next edge.
+    cycles();
     #1;
     assert (issue_valid)
     else $fatal(1, "Completed stale entries delayed the first post-flush answer");

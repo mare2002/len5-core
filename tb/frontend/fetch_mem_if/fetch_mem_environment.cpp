@@ -7,16 +7,16 @@ Offer make_offer(const Config& c,uint64_t id,uint64_t start,unsigned variant,uns
     Offer o;o.id=id;o.start=start;
     const uint64_t base=(start/c.bytes())*c.bytes();
     for(unsigned k=0;k<c.lanes;++k) {
-        auto& p=o.predictions[k];p.pc=base+4*k;p.target=UINT64_C(0x80000000)+id*256+k*4;
+        auto& p=o.predictions[k];p.pc=base+4*k;p.target=p.pc+4*((id*17+k)%2048)-4096;
         const unsigned kind=(variant+k)%4;p.hit=kind&2;p.taken=kind&1;
         // Distinguishable valid ADDI words. The oracle never decodes these payloads.
         o.memory_data.words[k]=((unsigned(id*17+k*13)&4095)<<20)|((k%31+1)<<7)|0x13;
         o.memory_data.causes[k]=cause;
     }
-    o.mask=request_mask(start,o.predictions,c);o.memory_data.errors=errors&c.mask();return o;
+    o.mask=raw_request_mask(start,c);o.memory_data.errors=errors&c.mask();return o;
 }
 void Environment::input_change(const Inputs& i) {
-    if(!i.rst_n && !in_reset_) {pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();++epoch_;branch_context_=exception_context_=false;}
+    if(!i.rst_n && !in_reset_) {reserved_.clear();pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();++epoch_;branch_context_=exception_context_=false;}
     in_reset_=!i.rst_n;
 }
 bool Environment::early_context() const {
@@ -32,7 +32,7 @@ bool Environment::early_context() const {
 Stimulus Environment::compose(const Offer* offer,uint64_t cycle,bool respond,bool ready,bool grant,const std::string& reason,Campaign c) const {
     Stimulus s;s.campaign=c;s.reason=reason;s.inputs.flush=!reason.empty();s.inputs.consumer_ready=ready;
     s.inputs.grant=grant && pending_.size()<cfg_.depth && !s.inputs.flush;
-    if(offer) {s.request_id=offer->id;s.start=offer->start;s.latency=offer->latency;s.memory_data=offer->memory_data;
+    if(offer && !accepted_ids_.count(offer->id)) {s.request_id=offer->id;s.start=offer->start;s.latency=offer->latency;s.memory_data=offer->memory_data;
         s.inputs.fetch_valid=true;s.inputs.predictions=offer->predictions;s.inputs.mask=offer->mask;}
     if(!pending_.empty() && (held_response_ || (respond && cycle>=pending_.front().accepted+pending_.front().offer.latency))) {
         s.response_id=pending_.front().offer.id;s.inputs.response_valid=true;s.inputs.response=pending_.front().offer.memory_data;
@@ -56,7 +56,7 @@ void Environment::validate(const Stimulus& s,const Transition& t,uint64_t cycle)
         for(const auto& q:pending_)if(q.offer.id==s.request_id)throw EnvironmentError("FM18: duplicate accepted request identity");
         for(const auto& q:answered_)if(q.offer.id==s.request_id)throw EnvironmentError("FM18: duplicate answered request identity");
         if(s.campaign==Campaign::Architectural) {
-            if(i.mask!=request_mask(s.start,i.predictions,cfg_))throw EnvironmentError("FM18: incoherent validity mask");
+            if(i.mask!=raw_request_mask(s.start,cfg_))throw EnvironmentError("FM18: incoherent validity mask");
             const uint64_t base=(s.start/cfg_.bytes())*cfg_.bytes();
             for(unsigned k=0;k<cfg_.lanes;++k)if(i.predictions[k].pc!=base+4*k)throw EnvironmentError("FM18: incoherent lane PCs");
         }
@@ -77,7 +77,7 @@ void Environment::validate(const Stimulus& s,const Transition& t,uint64_t cycle)
 }
 void Environment::consume(const Stimulus& s,const Transition& t,uint64_t cycle) {
     const auto& i=s.inputs;if(!i.rst_n)return;
-    if(s.malformed) {if(i.flush){pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();++epoch_;}return;}
+    if(s.malformed) {if(i.flush){reserved_.clear();pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();++epoch_;}return;}
     if(t.d) {
         if(answered_.empty() || answered_.front().offer.id!=t.delivered_id)throw std::logic_error("model/environment delivery identity disagreement");
         const auto& o=answered_.front().offer;
@@ -87,11 +87,18 @@ void Environment::consume(const Stimulus& s,const Transition& t,uint64_t cycle) 
         }
         answered_.pop_front();
     }
-    if(i.flush){pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();branch_context_=exception_context_=false;++epoch_;return;}
+    if(i.flush){reserved_.clear();pending_.clear();answered_.clear();held_response_.reset();held_address_.reset();branch_context_=exception_context_=false;++epoch_;return;}
+    if(t.reserve) {
+        Offer o; o.id=s.request_id; o.start=s.start; o.latency=s.latency;
+        o.predictions=i.predictions; o.mask=i.mask; o.memory_data=s.memory_data;
+        accepted_ids_.insert(o.id);
+        reserved_.push_back(o);
+        held_address_.reset();
+    } else if(i.fetch_valid) held_address_=i.predictions[0].pc;
     if(t.k) {
-        Offer o;o.id=s.request_id;o.start=s.start;o.latency=s.latency;o.predictions=i.predictions;o.mask=i.mask;o.memory_data=s.memory_data;
-        accepted_ids_.insert(o.id);pending_.push_back({o,cycle,epoch_});held_address_.reset();
-    } else if(i.fetch_valid)held_address_=i.predictions[0].pc;
+        pending_.push_back({reserved_.front(),cycle,epoch_});
+        reserved_.pop_front();
+    }
     if(t.r){if(pending_.empty())throw std::logic_error("model/environment response identity disagreement");answered_.push_back(pending_.front());pending_.pop_front();held_response_.reset();}
     else if(i.response_valid)held_response_=std::make_pair(s.response_id,i.response);
 }

@@ -44,43 +44,35 @@ def main():
                     confirmed=report['confirmed_mismatches'], provisional=report['provisional_mismatches'],
                     stimulus_digest=report['stimulus_digest'], artifacts=str(directory))
     original_before = original_run('original-before-mutations')
-    increment = "pc_increase = -{1'b1, pc_o[ILEN_BIT_SUFF+Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS-1:ILEN_BIT_SUFF]};"
-    one = "pc_increase = {{Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS{1'b0}}, 1'b1};"
     mutations = [
-        ('sequential_step', 'T02', 'C3', 'ordinary PC+4 instead of bundle successor', increment, one),
-        ('bundle_boundary', 'T02', 'C3', 'PC+B instead of interval successor from a partial bundle', increment,
-         "pc_increase = {1'b1, {Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS{1'b0}}};"),
-        ('prediction_priority', 'T09', 'C9', 'current prediction overrides older early correction',
-         'pred_taken_i && !early_jump_valid_i', 'pred_taken_i'),
-        ('stall_hold', 'T03', 'C2', 'ordinary progression even when memory is stalled',
-         '|| mem_ready_i || early_jump_valid_i', '|| mem_ready_i || !mem_ready_i || early_jump_valid_i'),
-        ('not_taken_recovery', 'T06', 'C5', 'recover to branch PC instead of instruction fallthrough',
-         'next_pc = adder_out;', 'next_pc = bu_res_i.pc;'),
-        ('early_base', 'T09', 'C6', 'early target is based on the following instruction instead of supplied older PC',
-         'add_pc_offset     = early_jump_base_i;', "add_pc_offset     = early_jump_base_i + 64'd4;"),
-        ('reset_value', 'T01', 'C1', 'reset to a different instruction address',
+        ('sequential_step', 'T02', 'C3', 'incorrect sequential increment',
+         "add_offset = XLEN'(BundleBytes);", "add_offset = '0;"),
+        ('bundle_boundary', 'T02', 'C3', 'PC+B instead of next bundle boundary',
+         "add_base   = pc_o & ~XLEN'(BundleBytes - 1);", "add_base   = pc_o;"),
+        ('prediction_priority', 'T09', 'C9', 'L0 overrides L1 correction',
+         'else if (l1_redirect_i)', 'else if (l1_redirect_i && !l0_taken_i)'),
+        ('stall_hold', 'T03', 'C2', 'ordinary progression when stalled',
+         'if (mem_ready_i || redirect)', "if (1'b1 || mem_ready_i || redirect)"),
+        ('not_taken_recovery', 'T06', 'C5', 'recover to branch PC',
+         "add_offset = XLEN'(ILEN_BYTE);", "add_offset = '0;"),
+        ('early_base', 'T09', 'C6', 'incorrect correction base',
+         'add_base   = l1_pc_i;', "add_base   = l1_pc_i + 64'd4;"),
+        ('reset_value', 'T01', 'C1', 'incorrect reset address',
          'pc_o <= BOOT_PC;', "pc_o <= BOOT_PC ^ 64'h4;"),
-        ('fetch_suppression', 'T05', 'C4', 'fail to suppress fetch valid during branch recovery',
-         'rst_ni & !(bu_res_valid_i & bu_res_i.mispredict) & !comm_except_raised_i', 'rst_ni & !comm_except_raised_i'),
+        ('fetch_suppression', 'T05', 'C4', 'allow launch during recovery',
+         'rst_ni && !redirect', 'rst_ni && (!redirect || recover)'),
     ]
     exclusions = []
     if config['bundle_instructions'] == 1:
-        # PC+4 == PC+B == the bundle successor at N=1, so that defect is
-        # mathematically equivalent. Use no progression for the first mutation.
-        mutations[0] = ('sequential_step', 'T02', 'C3', 'fail to advance a single instruction',
-                        "assign pc_increase = -1'b1;", "assign pc_increase = 1'b0;")
         mutations.pop(1)
-        exclusions.append(dict(mutation='bundle_boundary', reason='N=1: aligned PC+B equals bundle successor; equivalent mutation excluded'))
+        exclusions.append(dict(mutation='bundle_boundary', reason='Equivalent for aligned scalar PCs'))
 
     def run(mutation):
         label, scenario, requirement, behavior, before, after = mutation
         directory = root/label
         directory.mkdir()
         text = original.decode()
-        # The recovery mutation intentionally changes the first of two next-PC
-        # assignments; all other replacement sites must be unique.
-        expected_sites = 2 if label == 'not_taken_recovery' else 1
-        if text.count(before) != expected_sites:
+        if text.count(before) != 1:
             print('Test failed: mutation '+label+'; replacement site changed', flush=True)
             raise ValueError('mutation site changed: '+label)
         (directory/'pc_gen.sv').write_text(text.replace(before, after, 1))

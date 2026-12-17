@@ -6,7 +6,7 @@ Stimulus bundle(Config cfg,uint64_t pc,uint64_t id) {
     Stimulus s; s.request_pc=pc; s.bundle_id=id; s.inputs.valid=s.inputs.ready=true;
     const uint64_t base=(pc/cfg.bundle_bytes())*cfg.bundle_bytes();
     for(unsigned k=0;k<cfg.lanes;++k) { s.inputs.words[k]=0x13; s.inputs.predictions[k].pc=base+k*4; }
-    s.inputs.mask=request_mask(pc,s.inputs.predictions,cfg); return s;
+    s.inputs.mask=request_mask(pc,cfg); return s;
 }
 void Environment::input_change(const Inputs& i) {
     if(!i.rst_n && !in_reset_) {
@@ -39,7 +39,7 @@ void Environment::validate(const Stimulus& s,uint64_t cycle) const {
             throw EnvironmentError("response is not associated with its saved request metadata");
         if(!s.bundle_id || cycle<s.available_cycle || s.available_cycle<s.requested_cycle+s.response_delay)
             throw EnvironmentError("response lacks identity or precedes independently scheduled request availability");
-        if(i.mask!=request_mask(s.request_pc,i.predictions,config_)) throw EnvironmentError("mask disagrees with start/first hit-and-taken interval");
+        if(i.mask!=request_mask(s.request_pc,config_)) throw EnvironmentError("mask disagrees with active addresses in the returned bundle");
         const uint64_t base=(s.request_pc/config_.bundle_bytes())*config_.bundle_bytes();
         for(unsigned k=0;k<config_.lanes;++k) {
             if(i.predictions[k].pc!=base+k*4) throw EnvironmentError("saved lane PCs incoherent with request bundle");
@@ -53,11 +53,14 @@ void Environment::validate(const Stimulus& s,uint64_t cycle) const {
         }
     }
     if(i.call_confirm || i.ret_confirm) {
-        const auto& r=instruction(s.confirmation_id); const auto d=decode(r.word);
+        const auto& r=instruction(s.confirmation_id); const auto action=ras_hint(decode(r.word));
         if(r.resolved || r.confirmed || r.fault || cycle<r.available_cycle)
             throw EnvironmentError("confirmation is duplicate, faulting or premature");
-        if(i.call_confirm ? d.kind!=Kind::Call || i.link!=r.pc+4 : d.kind!=Kind::Return)
+        const bool pushes=action==Operation::Push || action==Operation::PopPush;
+        if(i.call_confirm ? !pushes || i.link!=r.pc+4 : action!=Operation::Pop)
             throw EnvironmentError("confirmation type/link is not a supported accepted operation");
+        if(s.confirmation_action!=Operation::None && s.confirmation_action!=action)
+            throw EnvironmentError("confirmation checkpoint action differs from the accepted instruction");
         for(const auto& p:records_) if(p.first<r.id && p.second.live && !p.second.resolved)
             throw EnvironmentError("younger confirmation passed an unresolved older control instruction");
     }
@@ -92,10 +95,11 @@ void Environment::consume(const Stimulus& s,const Transition& t,uint64_t cycle) 
             r.actual_taken=d.kind!=Kind::Branch || s.executed_taken[k];
             r.actual_target=d.kind==Kind::Call || d.kind==Kind::Jal?r.pc+uint64_t(d.immediate):s.executed_target[k];
             if(!s.execution_known[k] && d.kind==Kind::Return && !t.selection.target.known && !r.actual_target) r.actual_target=r.pc+4;
-            if(int(k)==t.selection.lane && t.selection.correction.known && t.selection.correction.value) {
-                r.prediction.hit=r.prediction.taken=true; r.prediction.target=i.feedback;
-                if(!s.execution_known[k] && d.kind==Kind::Return && !r.actual_target) r.actual_target=i.feedback;
-            }
+            const bool predicted=int(k)==t.selection.lane && t.selection.final_taken;
+            r.prediction.hit=r.prediction.taken=predicted;
+            r.prediction.target=predicted?t.selection.target.value:0;
+            if(predicted && !s.execution_known[k] && d.kind==Kind::Return && !r.actual_target)
+                r.actual_target=t.selection.target.value;
             r.fault=r.actual_taken && r.actual_target%4;
             records_.emplace(r.id,r);
         }

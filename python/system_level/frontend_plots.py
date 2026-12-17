@@ -6,8 +6,12 @@ first sweep point; suite reports use benchmark x architecture heatmaps with anno
 """
 
 from collections import Counter, defaultdict
+from hashlib import sha256
+import json
 from pathlib import Path
 from statistics import fmean
+
+from .profiles import display
 
 STAGES = ("l0", "l1", "final")
 REDIRECTS = ("l0", "l1", "final", "hdp", "ras_repair", "backend")
@@ -67,7 +71,7 @@ def heatmap(path: Path, title: str, rows: list[str], columns: list[str], values:
 
 def bars(path: Path, title: str, categories: list[str], series: dict[str, list], ylabel: str,
          stacked: bool = False) -> None:
-    series = {name: values for name, values in series.items() if any(v for v in values if v is not None)}
+    series = {name: values for name, values in series.items() if any(v is not None for v in values)}
     if not categories or not series:
         return
     plt = _pyplot()
@@ -75,7 +79,7 @@ def bars(path: Path, title: str, categories: list[str], series: dict[str, list],
     width = .8 if stacked else .8 / len(series)
     bottom = [0.0] * len(categories)
     for offset, (name, values) in enumerate(series.items()):
-        values = [v or 0 for v in values]
+        values = [v if v is not None else (0 if stacked else float("nan")) for v in values]
         x = [i + (0 if stacked else width * (offset - (len(series) - 1) / 2)) for i in range(len(categories))]
         ax.bar(x, values, width, bottom=bottom if stacked else None, label=name)
         if stacked:
@@ -95,11 +99,250 @@ def _first_point_rows(rows: list[dict]) -> list[dict]:
             and row.get("isolated_thread") is None]
 
 
+def plot_ebtb(rows: list[dict], output: Path) -> None:
+    """Paired-seed means by workload, plus equal-weight means across workloads."""
+    from .frontend import EBTB_WIDTHS, TARGET_KINDS
+
+    samples = {}
+    for row in rows:
+        if not row["architecture"].partition("@")[2].startswith("ebtb_"):
+            continue
+        benchmark = row.get("benchmark", "workload")
+        samples.setdefault(benchmark, {}).setdefault(row["architecture"], {})[row["metric"]] = row["mean"]
+    if not samples:
+        return
+    if len(samples) > 1:
+        aggregate = defaultdict(lambda: defaultdict(list))
+        for variants in samples.values():
+            for variant, metrics in variants.items():
+                for name, value in metrics.items():
+                    if value is not None:
+                        aggregate[variant][name].append(value)
+        samples["aggregate"] = {variant: {name: fmean(values) for name, values in metrics.items()}
+                                for variant, metrics in aggregate.items()}
+
+    metrics = (
+        ("Branch misprediction rate", "branch_misprediction_rate"),
+        ("Indirect accuracy", "indirect_accuracy"),
+        ("Return accuracy", "return_accuracy"),
+        ("Owner hit rate", "ebtb_owner_hit_rate"),
+        ("Owner miss rate", "ebtb_owner_miss_rate"),
+        ("Utilization", "ebtb_utilization"),
+        ("Range rejection rate", "ebtb_range_rejection_rate"),
+        ("EBTB savings (bits)", "ebtb_storage_savings_bits"),
+        ("BTQ savings (bits)", "btq_storage_savings_bits"),
+    )
+    plt = _pyplot()
+    for benchmark, variants in samples.items():
+        destination = output / benchmark
+        families = {name.partition("@ebtb_")[0] + "@ebtb_" + name.split("@ebtb_", 1)[1].split("_", 1)[0]
+                    for name in variants if "@ebtb_" in name}
+        for family in sorted(families):
+            predictor = family.partition("@ebtb_")[2]
+            file_prefix = predictor if len(families) <= 2 and len({x.partition("@")[0] for x in families}) == 1 else family
+            data = [m for name, m in variants.items() if name.startswith(family + "_")
+                    and "frontend:ebtb_depth" in m]
+            if not data:
+                continue
+            by_config = {(m["frontend:ebtb_depth"], m["frontend:ebtb_displacement_bits"]): m for m in data}
+            depths = sorted({depth for depth, _ in by_config})
+            widths = sorted({width for _, width in by_config if width})
+            fig, axes = plt.subplots(1, 3, figsize=(14, 4))
+
+            def line(ax, points, label):
+                points = sorted(points)
+                if points:
+                    ax.plot(*zip(*points), "o-", label=label)
+
+            for width in widths:
+                line(axes[0], [(d, m["ipc"]) for (d, w), m in by_config.items() if w == width or d == 0],
+                     "full" if width == 64 else str(width))
+            if not widths and (0, 0) in by_config:
+                line(axes[0], [(0, by_config[0, 0]["ipc"])], "off")
+            for depth in depths:
+                if depth:
+                    line(axes[1], [(w, m["ipc"]) for (d, w), m in by_config.items() if d == depth], str(depth))
+                points = [(m["frontend:predictor_storage_bits"] / 1024, m["ipc"])
+                          for (d, _), m in by_config.items() if d == depth and "frontend:predictor_storage_bits" in m]
+                if points:
+                    axes[2].scatter(*zip(*points), label=str(depth))
+            for ax, xlabel in zip(axes, ("EBTB depth", "EBTB payload (64 = full)", "Predictor storage (Kibit)")):
+                ax.set(xlabel=xlabel, ylabel="IPC")
+                ax.grid(alpha=.2)
+                if ax.lines or ax.collections:
+                    ax.legend(fontsize=7)
+            fig.suptitle(f"{benchmark} · {predictor.upper()} EBTB sweep")
+            _save(fig, destination / f"{file_prefix}_ipc.png")
+
+            columns = [f"{d}/{w if w != 64 else 'full'}" if d else "off" for d, w in sorted(by_config)]
+            for group, suffix, fmt in ((metrics[:-2], "rates", "{:.3f}"), (metrics[-2:], "storage", "{:.0f}")):
+                cells = {(title, column): m["frontend:" + key]
+                         for (config, column) in zip(sorted(by_config), columns) for m in (by_config[config],)
+                         for title, key in group if "frontend:" + key in m}
+                heatmap(destination / f"{file_prefix}_{suffix}.png", f"{benchmark} · {predictor.upper()}",
+                        [title for title, _ in group], columns, cells, fmt)
+
+            fig, ax = plt.subplots(figsize=(7, 4))
+            # Use the full-width 64-entry baseline for this workload-level distribution.
+            baseline = by_config.get((64, 64), next(iter(by_config.values())))
+            for kind in TARGET_KINDS:
+                line(ax, [(w, baseline[f"frontend:target_coverage_{kind}_{w}"]) for w in EBTB_WIDTHS
+                          if f"frontend:target_coverage_{kind}_{w}" in baseline], kind)
+            ax.set(xlabel="Signed displacement width (bits)", ylabel="Cumulative aligned target coverage",
+                   xticks=EBTB_WIDTHS, ylim=(0, 1.03))
+            if ax.lines:
+                ax.legend()
+            _save(fig, destination / f"{file_prefix}_coverage.png")
+
+
+def plot_bp_optimization(rows: list[dict], output: Path) -> None:
+    """Keep every architecture variant distinct and use the same workloads in group averages."""
+    groups = defaultdict(lambda: defaultdict(lambda: defaultdict(dict)))
+    for row in rows:
+        variant = row["architecture"].partition("@")[2]
+        if not variant.startswith("bp_"):
+            continue
+        group = variant.split("_", 2)[1]
+        context = (row.get("point", 0), row.get("smt_mode", "disabled"), row.get("isolated_thread"),
+                   json.dumps(row.get("parameters") or {}, sort_keys=True),
+                   json.dumps(row.get("measurement_policy"), sort_keys=True))
+        metrics = groups[group, context][row.get("benchmark", "workload")][row["architecture"]]
+        if row["metric"] in metrics:
+            raise ValueError(f"ambiguous branch predictor plot row for {row['architecture']} in {context}")
+        metrics[row["metric"]] = row["mean"]
+
+    for (group, context), benchmarks in groups.items():
+        point, mode, isolated, parameters, measurement = context
+        directory = output / group
+        if context != (0, "disabled", None, "{}", "null"):
+            digest = sha256(repr(context).encode()).hexdigest()[:12]
+            directory /= f"point-{point}-{mode}-{digest}"
+        archs = sorted({arch for points in benchmarks.values() for arch in points})
+        paired = [points for points in benchmarks.values() if all("ipc" in points.get(a, {}) for a in archs)]
+        if len(benchmarks) > 1 and paired:
+            average = {}
+            for arch in archs:
+                fields = set.intersection(*(set(points[arch]) for points in paired))
+                average[arch] = {field: fmean(points[arch][field] for points in paired)
+                                 for field in fields if all(points[arch][field] is not None for points in paired)}
+            benchmarks["aggregate"] = average
+
+        for benchmark, points in benchmarks.items():
+            destination = directory / benchmark
+            names = sorted(points)
+            backends = {arch.partition("@")[0] for arch in names}
+            labels = [arch.partition("@")[2].split("_", 2)[2] if len(backends) == 1 else arch for arch in names]
+
+            def values(metric):
+                return [points[arch].get(metric) for arch in names]
+
+            title = f"{benchmark} · branch predictor experiment {group}"
+            bars(destination / "ipc.png", title, labels, {"IPC": values("ipc")}, "Instructions / cycle")
+            bars(destination / "accuracy.png", title, labels,
+                 {label: values("frontend:" + field) for label, field in (
+                     ("Indirect", "indirect_accuracy"), ("Return", "return_accuracy"),
+                     ("All branches", "final_accuracy"))}, "Correct prediction fraction")
+            bars(destination / "ownership.png", title, labels,
+                 {label: values("frontend:" + field) for label, field in (
+                     ("Physical conflict", "ebtb_physical_conflict_rate"), ("Owner miss", "ebtb_owner_miss_rate"),
+                     ("Additional alias", "ebtb_source_alias_rate"))}, "Fraction of extended candidates")
+            bars(destination / "storage_breakdown.png", title, labels,
+                 {label: values("frontend:hardware_selected_" + field + "_bits")
+                  for label, field in (("SRAM array", "sram"), ("Read registers", "output"), ("Other registers", "reg"))},
+                 "Declared storage (bits)", stacked=True)
+            bars(destination / "storage_comparison.png", title, labels,
+                 {layout: values(f"frontend:hardware_{layout}_total_bits")
+                  for layout in ("current", "optimized", "selected")}, "Affected storage (bits)")
+            area_field = "predictor_btq_control_um2"
+            bars(destination / "area.png", title, labels,
+                 {name: [area / 1e6 if area is not None else None for area in
+                         values(f"frontend:estimated_selected_{name}_{area_field}")]
+                  for name in ("low", "central", "high")}, "Estimated predictor + BTQ area (mm²)")
+
+            if group == "b" and all("frontend:ebtb_depth" in p and "ipc" in p for p in points.values()):
+                plt = _pyplot()
+                fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+                off = [(0, p["ipc"]) for p in points.values() if p.get("frontend:ebtb_depth") == 0]
+                for absolute, width in sorted({
+                    (p["frontend:ebtb_absolute"], p["frontend:ebtb_displacement_bits"]) for p in points.values()
+                    if p.get("frontend:ebtb_depth")
+                }):
+                    observations = off + [(p["frontend:ebtb_depth"], p["ipc"]) for p in points.values()
+                                          if p.get("frontend:ebtb_depth") and p["frontend:ebtb_absolute"] == absolute
+                                          and p["frontend:ebtb_displacement_bits"] == width]
+                    axes[0].plot(*zip(*sorted(observations)), "o-", label="absolute" if absolute else f"rel {width}")
+                for depth in sorted({p.get("frontend:ebtb_depth") for p in points.values()} - {0, None}):
+                    series = sorted((65 if p["frontend:ebtb_absolute"] else p["frontend:ebtb_displacement_bits"],
+                                     p["ipc"]) for p in points.values() if p["frontend:ebtb_depth"] == depth)
+                    axes[1].plot(*zip(*series), "o-", label=str(depth))
+                axes[1].set_xticks([21, 24, 32, 40, 64, 65], ["21", "24", "32", "40", "rel64", "abs64"])
+                for ax, label in zip(axes, ("EBTB capacity", "EBTB format")):
+                    ax.set(xlabel=label, ylabel="IPC")
+                    if ax.lines:
+                        ax.legend(fontsize=7)
+                _save(fig, destination / "capacity_and_width.png")
+
+            tradeoff = [(area / 1e6, ipc, label) for area, ipc, label in zip(
+                values(f"frontend:estimated_selected_central_{area_field}"), values("ipc"), labels)
+                        if area is not None and ipc is not None]
+            if tradeoff:
+                plt = _pyplot()
+                fig, ax = plt.subplots(figsize=(8, 5))
+                frontier = []
+                best = -1.
+                # The highest IPC at an equal area is the only point that can advance the frontier.
+                for x, y, label in sorted(tradeoff, key=lambda point: (point[0], -point[1])):
+                    ax.scatter(x, y, s=18)
+                    if y > best:
+                        frontier.append((x, y))
+                        best = y
+                        ax.annotate(label, (x, y), fontsize=7)
+                ax.plot(*zip(*frontier), "k--", label="Pareto frontier")
+                ax.set(xlabel="Estimated predictor + BTQ area (mm²)", ylabel="IPC", title=title)
+                ax.legend()
+                _save(fig, destination / "ipc_area_pareto.png")
+
+
+def plot_independent(rows, output):
+    """One series per backend/frontend. Keep every sweep point and measurement view."""
+    panels = defaultdict(lambda: defaultdict(dict))
+    for row in rows:
+        if "@fe_" not in row["architecture"] and "@bp." not in row["architecture"]:
+            continue
+        metric = row["metric"]
+        if metric not in ("storage:total_bits", "ipc", "frontend:mpki"):
+            continue
+        key = (row.get("benchmark", "workload"), row["smt_mode"], row.get("isolated_thread"))
+        values = panels[key][row["architecture"], row["point"]]
+        if metric in values:
+            raise ValueError(f"duplicate observation for {key}, {row['architecture']}")
+        values[metric] = row["mean"]
+    for index, (key, points) in enumerate(panels.items()):
+        plt = _pyplot()
+        fig, axes = plt.subplots(1, 2, figsize=(14, 6))
+        for arch in dict.fromkeys(a for a, _ in points):
+            series = [v for (a, _), v in points.items() if a == arch and "storage:total_bits" in v]
+            for ax, metric, label in zip(axes, ("ipc", "frontend:mpki"), ("IPC", "Branch MPKI")):
+                sample = [(v["storage:total_bits"] / 1024, v[metric]) for v in series if metric in v]
+                if sample:
+                    backend, _, variant = arch.partition("@")
+                    ax.scatter(*zip(*sample), label=backend + "@" + display(variant), s=35, alpha=.8)
+                ax.set(xlabel="Modeled storage (Kibit)", ylabel=label)
+                ax.grid(alpha=.2)
+        fig.suptitle("  ·  ".join(str(x) for x in key if x is not None))
+        axes[-1].legend(loc="center left", bbox_to_anchor=(1, .5), fontsize=8)
+        _save(fig, output / "independent" / f"storage_{index}.png")
+
+
 def plot_frontend_workload(report: dict, output: Path, labels: dict) -> None:
     from .results import metric_rows
-    rows = _first_point_rows(metric_rows(report))
+    all_rows = metric_rows(report)
+    plot_independent(all_rows, output)
+    plot_bp_optimization(all_rows, output / "bp_optimization")
+    rows = _first_point_rows(all_rows)
     if not any(row["metric"].startswith("frontend:") for row in rows):
         return
+    plot_ebtb(rows, output / "ebtb")
     value = {(row["architecture"], row["metric"]): row["mean"] for row in rows}
     archs = [a for a in dict.fromkeys(row["architecture"] for row in rows)
              if (a, "frontend:fetch_ipc") in value]
@@ -265,12 +508,56 @@ def occupancy_figures(rows: list[dict], output: Path, labels: dict, *, group: st
         heatmap(output / "queue_occupancy" / name, title, rows_present, columns, values, fmt)
 
 
+def plot_training_comparison(rows: list[dict], benchmarks: list[str], output: Path) -> None:
+    names = {"tage_buffer": "TAGE Buffer", "btq_broadcast": "BTQ Broadcast", "btq_hybrid": "BTQ Hybrid"}
+    by_backend = defaultdict(dict)
+    for row in rows:
+        backend, _, policy = row["architecture"].partition("@")
+        if policy in names:
+            by_backend[backend][row["benchmark"], policy, row["metric"]] = row["mean"]
+    performance = {
+        "ipc": "IPC", "cycles": "Execution cycles",
+        "frontend:final_accuracy": "Branch prediction accuracy",
+        "frontend:final_direction_accuracy": "Conditional branch prediction accuracy",
+        "frontend:mpki": "Branch MPKI", "count:mispredictions": "Branch mispredictions",
+        "frontend:frontend_starvation": "Frontend starvation (fraction of cycles)",
+    }
+    training = {f"count:tage_training_{key}": key.replace("_", " ").capitalize() for key in (
+        "stale_direction_operands", "stale_usefulness_operands", "provider_replacement_hazards",
+        "allocation_conflicts", "allocations", "suppressed_allocations", "resolved_by_buffer",
+        "resolved_by_broadcast", "unresolved_hazards", "broadcasts", "broadcast_entries_updated",
+        "broadcast_max_entries", "stale_corrected_after_insertion",
+    )}
+    extra = {
+        "frontend:tage_bypass_hit_rate": "Recent-write buffer hit rate",
+        "frontend:tage_broadcast_mean_entries": "Mean BTQ entries updated per broadcast",
+        "occupancy:btq:mean": "Average BTQ occupancy",
+        "occupancy:btq:peak": "Maximum BTQ occupancy",
+        "count:btq_dropped": "Dropped BTQ records",
+    }
+    for backend, values in by_backend.items():
+        directory = output / backend if len(by_backend) > 1 else output
+        for metric, title in (performance | training | extra).items():
+            filename = metric.removeprefix("count:tage_training_").replace(":", "_") + ".png"
+            series = {label: [values.get((benchmark, policy, metric)) for benchmark in benchmarks]
+                      for policy, label in names.items()}
+            bars(directory / "absolute" / filename, title, benchmarks, series, title)
+            baseline = series["TAGE Buffer"]
+            ratios = {label: [value / base if value is not None and base else None
+                              for value, base in zip(samples, baseline)] for label, samples in series.items()}
+            bars(directory / "normalized" / filename, title, benchmarks, ratios, "Ratio to TAGE Buffer")
+
+
 def plot_frontend_suite(report: dict, output: Path, labels: dict) -> None:
+    plot_independent(report.get("metrics", ()), output)
+    plot_bp_optimization(report.get("metrics", ()), output / "bp_optimization")
     rows = [row for row in report.get("metrics", ()) if row.get("smt_mode", "disabled") == "disabled"
             and row.get("isolated_thread") is None and row.get("point", 0) == 0]
     if not any(row["metric"].startswith("frontend:") for row in rows):
         return
     benchmarks = list(dict.fromkeys(row["benchmark"] for row in rows))
+    plot_training_comparison(rows, benchmarks, output / "training" / "policies")
+    plot_ebtb(rows, output / "ebtb")
     archs = list(dict.fromkeys(row["architecture"] for row in rows))
     columns = [labels.get(a, a) for a in archs]
     value = {(row["benchmark"], labels.get(row["architecture"], row["architecture"]), row["metric"]): row["mean"]

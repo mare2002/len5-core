@@ -167,7 +167,7 @@ def read_spike(path: str | Path, hart: int = 0, skip: int = 0, limit: int | None
     ``stop_after_call`` is a function entry PC: the region ends after the return that leaves the first
     call of that function (RAS hint table: a pop or pop-push with no unmatched call inside it).
     """
-    from .image import static  # image imports this module
+    from .image import pc_add, static  # image imports this module
     started = start_pc is None
     depth, returned = None, False
     saw_commits = False
@@ -185,7 +185,16 @@ def read_spike(path: str | Path, hart: int = 0, skip: int = 0, limit: int | None
             started = True
         if previous is not None:
             length = 2 if previous.encoding & 3 != 3 else 4
-            taken = pc != previous.pc + length if previous.kind == "branch" else previous.taken
+            taken = previous.taken
+            if previous.kind == "branch":
+                fallthrough = pc_add(previous.pc, length)
+                if pc != fallthrough:
+                    taken = True
+                elif static(previous).target != fallthrough:
+                    taken = False
+                elif previous.encoding & 3 == 3 and (previous.encoding >> 15 & 31) == (previous.encoding >> 20 & 31):
+                    taken = (previous.encoding >> 12 & 7) in (0, 5, 7)
+
             program[-1] = replace(previous, next_pc=pc, taken=taken)
         if (stop_at_self_jump and word == 0x0000006f) or len(program) == limit or returned:
             break

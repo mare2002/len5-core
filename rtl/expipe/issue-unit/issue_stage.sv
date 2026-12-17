@@ -15,8 +15,13 @@
 
 module issue_stage #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type fetch_pred_t = `LEN5_FETCH_PRED_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
-  localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg)
+  localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
+  localparam type history_ptr_t = `LEN5_BP_PTR_T(Len5Cfg),
+  localparam type bp_meta_t = `LEN5_BP_META_T(Len5Cfg),
+  localparam type ras_checkpoint_t = `LEN5_RAS_CHECKPOINT_T(Len5Cfg),
+  localparam type cfi_id_t = `LEN5_CFI_ID_T(Len5Cfg)
 ) (
   // Clock, reset, and flush
   input logic clk_i,
@@ -28,7 +33,15 @@ module issue_stage #(
   output logic fetch_ready_o,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_valid_instr_i,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0][len5_pkg::ILEN-1:0] fetch_instr_i,
-  input fetch_pkg::prediction_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_pred_i,
+  input fetch_pred_t fetch_pred_i,
+  input cfi_id_t fetch_cfi_base_i,
+  input ras_checkpoint_t fetch_ras_checkpoint_i,
+  output ras_checkpoint_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_ras_checkpoint_o,
+  input bp_meta_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_bp_meta_i,
+  input history_ptr_t fetch_history_ptr_i,
+  output bp_meta_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_bp_meta_o,
+  output history_ptr_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_history_ptr_o,
+  output cfi_id_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_cfi_id_o,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_except_raised_i,
   input len5_pkg::except_code_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_except_code_i,
   output logic fetch_mis_flush_o,
@@ -86,7 +99,6 @@ module issue_stage #(
   output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] ex_imm_value_o,
   output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] ex_rob_idx_o,
   output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] ex_curr_pc_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] ex_pred_target_o,
   output logic [Len5Cfg.ISSUE_WIDTH-1:0] ex_pred_taken_o,
 
   // Commit stage
@@ -117,7 +129,17 @@ module issue_stage #(
 
   localparam type iq_idx_t = `LEN5_IQ_IDX_T(Len5Cfg);
   localparam type iq_dep_t = `LEN5_IQ_DEP_T(Len5Cfg);
-  localparam type iq_entry_t = `LEN5_IQ_ENTRY_T(Len5Cfg);
+
+  typedef struct packed {
+    decoded_instr_t  data;
+    bp_meta_t        bp_meta;
+    history_ptr_t    history_ptr;
+    ras_checkpoint_t ras_checkpoint;
+    cfi_id_t         cfi_id;
+    iq_dep_t         rs1_dep;
+    iq_dep_t         rs2_dep;
+    iq_dep_t         rs3_dep;
+  } iq_entry_t;
 
   decoded_instr_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] decoded_instr;
   logic           [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] decoded_valid_instr;
@@ -143,28 +165,51 @@ module issue_stage #(
   logic            rs1_ready;
   logic [XLEN-1:0] rs1_value;
 
+  // ----------------------
+  // DECODE AND ISSUE QUEUE
+  // ----------------------
   // FRONTEND -> INPUT SPILL -> DECODE -> OPTIONAL SPILL -> DECODED ISSUE QUEUE
   assign iq_flush = flush_i | cu_mis_flush;
+
+  ras_checkpoint_t                                    decoded_ras_checkpoint;
+  bp_meta_t        [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] decoded_bp_meta;
+  cfi_id_t         [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] decoded_cfi_id;
+  history_ptr_t                                       decoded_history_ptr;
+
+  // Instruction decode
+  // ------------------
   issue_decode #(
     .Len5Cfg(Len5Cfg)
   ) u_issue_decode (
-    .clk_i                (clk_i),
-    .rst_ni               (rst_ni),
-    .flush_i              (iq_flush),
-    .fetch_valid_i        (fetch_valid_i),
-    .fetch_ready_o        (fetch_ready_o),
-    .fetch_valid_instr_i  (fetch_valid_instr_i),
-    .fetch_instr_i        (fetch_instr_i),
-    .fetch_pred_i         (fetch_pred_i),
-    .fetch_except_raised_i(fetch_except_raised_i),
-    .fetch_except_code_i  (fetch_except_code_i),
-    .decoded_valid_o      (decoded_valid),
-    .decoded_ready_i      (decoded_ready),
-    .decoded_valid_instr_o(decoded_valid_instr),
-    .decoded_instr_o      (decoded_instr)
+    .clk_i                   (clk_i),
+    .rst_ni                  (rst_ni),
+    .flush_i                 (iq_flush),
+    .fetch_valid_i           (fetch_valid_i),
+    .fetch_ready_o           (fetch_ready_o),
+    .fetch_valid_instr_i     (fetch_valid_instr_i),
+    .fetch_instr_i           (fetch_instr_i),
+    .fetch_pred_i            (fetch_pred_i),
+    .fetch_cfi_base_i        (fetch_cfi_base_i),
+    .fetch_ras_checkpoint_i  (fetch_ras_checkpoint_i),
+    .decoded_ras_checkpoint_o(decoded_ras_checkpoint),
+    .fetch_bp_meta_i         (fetch_bp_meta_i),
+    .fetch_history_ptr_i     (fetch_history_ptr_i),
+    .decoded_history_ptr_o   (decoded_history_ptr),
+    .decoded_bp_meta_o       (decoded_bp_meta),
+    .decoded_cfi_id_o        (decoded_cfi_id),
+    .fetch_except_raised_i   (fetch_except_raised_i),
+    .fetch_except_code_i     (fetch_except_code_i),
+    .decoded_valid_o         (decoded_valid),
+    .decoded_ready_i         (decoded_ready),
+    .decoded_valid_instr_o   (decoded_valid_instr),
+    .decoded_instr_o         (decoded_instr)
   );
+
+  // Issue queue
+  // -----------
   issue_queue #(
-    .Len5Cfg(Len5Cfg)
+    .Len5Cfg   (Len5Cfg),
+    .IQ_ENTRY_T(iq_entry_t)
   ) u_issue_queue (
     .clk_i              (clk_i),
     .rst_ni             (rst_ni),
@@ -173,14 +218,25 @@ module issue_stage #(
     .fetch_ready_o      (decoded_ready),
     .fetch_valid_instr_i(decoded_valid_instr),
     .push_instr_i       (decoded_instr),
+    .push_cfi_id_i(decoded_cfi_id),
+    .push_bp_meta_i(decoded_bp_meta),
+    .push_history_ptr_i(decoded_history_ptr),
+    .push_ras_checkpoint_i(decoded_ras_checkpoint),
     .issue_accepted_i   (iq_accepted),
     .issue_valid_o      (iq_valid),
     .pop_instr_o        (iq_data_out),
     .head_idx_o         (iq_head_idx)
   );
 
+  // -------------
+  // ISSUE CONTROL
+  // -------------
+
+  // Instruction legality
+  // --------------------
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_issue_checks
     logic privilege_illegal, fp_illegal;
+
     assign rs1_dep[i] = iq_data_out[i].rs1_dep;
     assign rs2_dep[i] = iq_data_out[i].rs2_dep;
     assign rs3_dep[i] = iq_data_out[i].rs3_dep;
@@ -223,6 +279,8 @@ module issue_stage #(
     end
   end
 
+  // Issue control unit
+  // ------------------
   // The CU observes the registered queue head, never a next-head preview.
   issue_cu u_issue_cu (
     .clk_i              (clk_i),
@@ -243,7 +301,8 @@ module issue_stage #(
 
   // A non-allocating stall token is consumed only by its own resume event.
   assign iq_accepted = issue_grant | {{(Len5Cfg.ISSUE_WIDTH-1){1'b0}}, cu_stall_pop && iq_valid[0]};
-  // ISSUE GRANTS
+
+  // Issue grants
   // ------------
   // Only the head can use the CU's serialized dispatch path.
   assign special_grant = cu_issue_special && iq_valid[0] && comm_ready_i[0];
@@ -264,14 +323,16 @@ module issue_stage #(
       assign older_accepted = gen_grants[i-1].granted;
       assign granted        = gen_grants[i-1].granted && lane_ready;
     end
+
     assign issue_grant[i] = granted;
     // Offer only after older acceptance; own readiness determines the grant.
     assign ex_valid_o[i] = eligible && older_accepted &&
         !operand_dispatch[i].direct_result && !operand_skip_eu[i];
   end
 
-  // OPERANDS FETCH
-  // --------------
+  // -------------
+  // OPERAND FETCH
+  // -------------
   // Operand selection order:
   // 1) Special sources: PC or immediate (unused operands are ready/zero).
   // 2) Youngest older granted writer in the bundle (issue_dependencies).
@@ -287,16 +348,26 @@ module issue_stage #(
 
   assign comm_valid_o = issue_grant;
 
+  logic [Len5Cfg.ISSUE_WIDTH-1:0]           indirect_jump;
+  logic [Len5Cfg.ISSUE_WIDTH-1:0][XLEN-1:0] issue_imm;
+
+  // Operand lookup
+  // --------------
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_operand_lookup
     logic rs1_busy, rs2_busy, rs3_busy;
     op_data_t rs1_selected, rs2_selected, rs3_selected;
+
+    assign indirect_jump[i] = issue_data[i].assigned_eu == EU_BRANCH_UNIT &&
+        issue_data[i].eu_ctl.bu inside {BU_JALR, BU_RET};
+    assign issue_imm[i] = indirect_jump[i] ? XLEN'(signed'(issue_data[i].instr.i.imm11)) :
+        issue_data[i].imm_value;
 
     assign operand_serializing[i] = issue_data[i].except_raised ||
         (issue_data[i].issue_type inside {ISSUE_TYPE_CSR, ISSUE_TYPE_STALL, ISSUE_TYPE_WFI, ISSUE_TYPE_EXCEPT});
     assign operand_skip_eu[i] = issue_data[i].skip_eu;
     assign ex_req_o[i] = iq_valid[i] && !operand_serializing[i] &&
         !operand_dispatch[i].direct_result && !operand_skip_eu[i];
-    assign direct_result[i] = issue_data[i].imm_value;
+    assign direct_result[i] = issue_imm[i];
     assign operand_dispatch[i].direct_result = issue_data[i].dispatch.direct_result;
     assign operand_dispatch[i].int_rd_write = iq_valid[i] && !issue_data[i].except_raised &&
         issue_data[i].dispatch.int_rd_write;
@@ -325,6 +396,7 @@ module issue_stage #(
       rs1_selected.ready = 1'b1;
       rs1_selected.rob_idx = (issue_data[i].rs1_sel == RS1_SEL_FP) ?
           fp_regstat_rs1_rob_idx_i[i] : int_regstat_rs1_rob_idx_i[i];
+
       case (issue_data[i].rs1_sel)
         RS1_SEL_INT: begin
           rs1_busy           = int_regstat_rs1_busy_i[i];
@@ -341,6 +413,7 @@ module issue_stage #(
 
     always_comb begin : prepare_rs1
       rs1_base[i] = rs1_selected;
+
       if (rs1_busy) begin
         rs1_base[i].ready = 1'b0;
         rs1_base[i].value = '0;
@@ -353,6 +426,7 @@ module issue_stage #(
       rs2_selected.ready = 1'b1;
       rs2_selected.rob_idx = (issue_data[i].rs2_sel == RS2_SEL_FP) ?
           fp_regstat_rs2_rob_idx_i[i] : int_regstat_rs2_rob_idx_i[i];
+
       case (issue_data[i].rs2_sel)
         RS2_SEL_INT: begin
           rs2_busy           = int_regstat_rs2_busy_i[i];
@@ -362,13 +436,14 @@ module issue_stage #(
           rs2_busy           = fp_regstat_rs2_busy_i[i];
           rs2_selected.value = fprf_rs2_value_i[i];
         end
-        RS2_SEL_IMM: rs2_selected.value = issue_data[i].imm_value;
+        RS2_SEL_IMM: rs2_selected.value = issue_imm[i];
         default:     ;
       endcase
     end
 
     always_comb begin : prepare_rs2
       rs2_base[i] = rs2_selected;
+
       if (rs2_busy) begin
         rs2_base[i].ready = 1'b0;
         rs2_base[i].value = '0;
@@ -380,6 +455,7 @@ module issue_stage #(
       rs3_selected         = '0;
       rs3_selected.ready   = 1'b1;
       rs3_selected.rob_idx = fp_regstat_rs3_rob_idx_i[i];
+
       case (issue_data[i].rs3_sel)
         RS3_SEL_FP: begin
           rs3_busy           = fp_regstat_rs3_busy_i[i];
@@ -391,6 +467,7 @@ module issue_stage #(
 
     always_comb begin : prepare_rs3
       rs3_base[i] = rs3_selected;
+
       if (rs3_busy) begin
         rs3_base[i].ready = 1'b0;
         rs3_base[i].value = '0;
@@ -398,6 +475,8 @@ module issue_stage #(
     end
   end
 
+  // Operand dependencies and forwarding
+  // -----------------------------------
   issue_dependencies #(
     .Len5Cfg(Len5Cfg)
   ) u_issue_dependencies (
@@ -420,6 +499,7 @@ module issue_stage #(
     .rs2_bundle_o    (rs2_bundle),
     .rs3_bundle_o    (rs3_bundle)
   );
+
   // %TODO check with Michele we don't need the value mux
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_forwarding
     // Same-bundle operands must not consume old ROB/CDB/buffer contents.
@@ -428,6 +508,7 @@ module issue_stage #(
 
     always_comb begin : forward_rs1
       rs1_forwarded[i] = rs1_resolved[i];
+
       if (rs1_fwd_en[i]) begin
         rs1_forwarded[i].ready = comm_rs1_ready_i[i];
         rs1_forwarded[i].value = comm_rs1_ready_i[i] ? comm_rs1_value_i[i] : '0;
@@ -439,6 +520,7 @@ module issue_stage #(
 
     always_comb begin : forward_rs2
       rs2_forwarded[i] = rs2_resolved[i];
+
       if (rs2_fwd_en[i]) begin
         rs2_forwarded[i].ready = comm_rs2_ready_i[i];
         rs2_forwarded[i].value = comm_rs2_ready_i[i] ? comm_rs2_value_i[i] : '0;
@@ -450,20 +532,23 @@ module issue_stage #(
 
     always_comb begin : forward_rs3
       rs3_forwarded[i] = rs3_resolved[i];
+
       if (rs3_fwd_en[i]) begin
         rs3_forwarded[i].ready = comm_rs3_ready_i[i];
         rs3_forwarded[i].value = comm_rs3_ready_i[i] ? comm_rs3_value_i[i] : '0;
       end
     end
-
   end
 
   assign rs1_ready         = rs1_forwarded[0].ready;
   assign rs1_value         = rs1_forwarded[0].value;
+
   // -----------------
   // OUTPUT EVALUATION
   // -----------------
 
+  // Dispatch data
+  // -------------
   // Fetch stage
   assign fetch_mis_flush_o = cu_mis_flush;
 
@@ -472,21 +557,28 @@ module issue_stage #(
     assign ex_eu_ctl_o[i]      = issue_data[i].eu_ctl;
     assign ex_frm_o[i]         = issue_data[i].frm;
     assign ex_rs1_o[i]         = rs1_forwarded[i];
-    assign ex_rs2_o[i]         = rs2_forwarded[i];
+    // Indirect branches use only rs1 and the decoded immediate to compute the actual target.
+    assign ex_rs2_o[i]         = indirect_jump[i] ?
+        '{ready: 1'b1, rob_idx: '0, value: issue_data[i].imm_value} : rs2_forwarded[i];
     assign ex_rs3_o[i]         = rs3_forwarded[i];
-    assign ex_imm_value_o[i]   = issue_data[i].imm_value;
+    assign ex_imm_value_o[i]   = issue_imm[i];
     assign ex_rob_idx_o[i]     = comm_tail_idx_i[i];
     assign ex_curr_pc_o[i]     = issue_data[i].curr_pc;
-    assign ex_pred_target_o[i] = issue_data[i].pred_target;
     assign ex_pred_taken_o[i]  = issue_data[i].pred_taken;
   end
 
+  // ROB allocation
+  // --------------
   // Each accepted lane initializes its own ROB entry. Only the head can be a CSR.
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_commit_data
     assign comm_data_o[i].instruction = issue_data[i].instr;
+    assign comm_ras_checkpoint_o[i] = iq_data_out[i].ras_checkpoint;
+    assign comm_bp_meta_o[i] = iq_data_out[i].bp_meta;
+    assign comm_history_ptr_o[i] = iq_data_out[i].history_ptr;
+    assign comm_cfi_id_o[i] = iq_data_out[i].cfi_id;
     assign comm_data_o[i].instr_pc = issue_data[i].curr_pc;
     assign comm_data_o[i].res_ready     = operand_dispatch[i].direct_result || ((i == 0) && special_grant);
-    assign comm_data_o[i].res_value     = ((i == 0) && cu_il_res_sel_rs1) ? rs1_value : issue_data[i].imm_value;
+    assign comm_data_o[i].res_value     = ((i == 0) && cu_il_res_sel_rs1) ? rs1_value : issue_imm[i];
     assign comm_data_o[i].rd_idx = issue_data[i].rd_idx;
     assign comm_data_o[i].rd_upd = issue_data[i].rd_upd;
     assign comm_data_o[i].mem_crit = issue_data[i].mem_crit;
@@ -498,9 +590,9 @@ module issue_stage #(
     assign comm_data_o[i].flags.raw = '0;
   end
 
-  // ----------
-  // DEBUG CODE
-  // ----------
+  // ------------
+  // DEBUG CHECKS
+  // ------------
 `ifndef SYNTHESIS
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_check_dispatch
     always @(posedge clk_i) begin
@@ -517,6 +609,7 @@ module issue_stage #(
         else $error("execution acceptance and ROB allocation disagree");
       end
     end
+
     if (i > 0) begin : gen_check_prefix
       always @(posedge clk_i) begin
         if (rst_ni)

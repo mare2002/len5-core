@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
-// Test-only flat port adapter. No behavioral logic or internal DUT exposure.
+// Flat stimulus adapter for the PC priority and handshake scoreboard.
 module pc_gen_tb #(
     parameter logic [31:0] BOOT_PC_HI = 0,
     parameter logic [31:0] BOOT_PC_LO = 0,
@@ -148,7 +148,8 @@ module pc_gen_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     )
 ) (
@@ -195,6 +196,10 @@ module pc_gen_tb #(
   assign config_issue_bits_o          = Len5Cfg.LEN5_MULTIPLE_ISSUES_BITS;
   assign config_instruction_bits_o    = len5_pkg::ILEN_BIT_SUFF;
   assign config_lwidth_o              = Len5Cfg.LWIDTH;
+  // Observe the selected successor before the edge for the existing scoreboard.
+  assign early_jump_target_o = dut.next_pc;
+
+  fetch_pkg::aligned_pc_t unused_fetch_target;
   pc_gen #(
       .Len5Cfg(Len5Cfg)
   ) dut (
@@ -204,13 +209,16 @@ module pc_gen_tb #(
       .comm_except_pc_i    (comm_except_pc_i),
       .bu_res_valid_i      (bu_res_valid_i),
       .bu_res_i            (resolution),
-      .pred_target_i       (pred_target_i),
-      .pred_taken_i        (pred_taken_i),
+      .l0_pc_i             (pred_target_i),
+      .l0_offset_i         ('0),
+      .l0_taken_i        (pred_taken_i),
       .mem_ready_i         (mem_ready_i),
-      .early_jump_valid_i  (early_jump_valid_i),
-      .early_jump_base_i   (early_jump_base_i),
-      .early_jump_offs_i   (early_jump_offs_i),
-      .early_jump_target_o (early_jump_target_o),
+      .l1_redirect_i       (early_jump_valid_i),
+      .l1_pc_i   (early_jump_base_i),
+      .l1_offset_i   (early_jump_offs_i),
+      .fetch_target_o(unused_fetch_target),
+      .predecode_redirect_i(1'b0),
+      .predecode_pc_i      ('0),
       .valid_o             (valid_o),
       .bu_ready_o          (bu_ready_o),
       .pc_o                (pc_o)

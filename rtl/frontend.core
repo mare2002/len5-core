@@ -12,14 +12,20 @@ filesets:
     - polito:len5:packages
    files:
     - frontend/pc_gen.sv
+    - frontend/fetch_request_queue.sv
     - frontend/fetch_mem_if.sv
     - frontend/fetch_stage.sv
-    - frontend/bpu.sv
-    - frontend/btb.sv
-    - frontend/gshare.sv
-    - frontend/ras.sv
-    - frontend/early_jump_unit.sv
-    - frontend/gen_valid_instr.sv
+    - frontend/branch-pred/bp_l0.sv
+    - frontend/branch-pred/bp_ras.sv
+    - frontend/branch-pred/bp_l1.sv
+    - frontend/branch-pred/bp_direction_table.sv
+    - frontend/branch-pred/bp_history_fold.sv
+    - frontend/branch-pred/bp_history_ring.sv
+    - frontend/branch-pred/bp_gshare.sv
+    - frontend/branch-pred/bp_tage_table.sv
+    - frontend/branch-pred/bp_tage.sv
+    - frontend/branch-pred/fetch_target_encoder.sv
+    - frontend/branch-pred/fetch_prediction_unit.sv
     - frontend/instr_mixer.sv
    file_type: systemVerilogSource
 
@@ -32,14 +38,17 @@ filesets:
  early-jump-rtl:
    depend:
    - polito:len5:packages
+   - polito:len5:common
    files:
-   - frontend/ras.sv
-   - frontend/early_jump_unit.sv
+   - frontend/branch-pred/bp_ras.sv
+   - frontend/branch-pred/fetch_target_encoder.sv
+   - frontend/branch-pred/fetch_prediction_unit.sv
    file_type: systemVerilogSource
  fetch-mem-rtl:
    depend:
    - polito:len5:packages
    files:
+   - frontend/fetch_request_queue.sv
    - frontend/fetch_mem_if.sv
    file_type: systemVerilogSource
  verilator-waivers:

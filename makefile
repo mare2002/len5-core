@@ -37,6 +37,9 @@ LEN5_CONFIG_VARS := BOOT_VM_MODE BOOT_PC LEN5_MULTIPLE_ISSUES ISSUE_WIDTH ISSUE_
 	ALU_NUM_UNITS ALU_RS_DEPTH ALU_SPILL_SKIP ALU_RR_ARBITER MULT_NUM_UNITS MULT_RS_DEPTH LEN5_MULT_SERIAL MULT_PIPE_DEPTH \
 	MULT_RR_ARBITER DIV_NUM_UNITS DIV_RS_DEPTH DIV_RR_ARBITER FPU_NUM_UNITS FPU_RS_DEPTH FPU_RR_ARBITER FPU_PIPE_DEPTH \
 	FPU_SPILL_SKIP BU_RS_DEPTH BU_SPILL_SKIP ROB_DEPTH COMMIT_SPILL_SKIP BPU_INIT_C2B
+LEN5_CONFIG_VARS += BP_L0_EN BP_L0_ENTRIES BP_L0_TAG_BITS BP_L0_OFFSET_BITS BP_L1_EN BP_L1_SETS BP_L1_WAYS BP_L1_TAG_BITS BP_L1_OFFSET_BITS \
+    BP_EBTB_ENTRIES BP_DIR_PRED BP_HISTORY_BITS BP_HISTORY_CAPACITY BP_DIR_ROWS BP_DIR_CTR_BITS BP_TAGE_N \
+    BP_TAGE_WEAK_TAGGED_ALT_EN BP_TAGE_WEAK_POLICY BP_RAS_EN BP_BTQ_DEPTH BP_BTQ_ALLOC_WIDTH
 TB_CONFIG_VARS := MEMORY_BACKEND AXI_CLOCK_HALF_PERIOD_PS IMEM_BASE_ADDR IMEM_SIZE_BYTES \
 	IMEM_LATENCY DMEM_BASE_ADDR DMEM_SIZE_BYTES DMEM_LATENCY SERIAL_ADDR EXIT_ADDR SRAM_SIM_INIT
 CONFIG_EXPORTS := $(foreach var,$(LEN5_CONFIG_VARS) $(TB_CONFIG_VARS) MEM_DEPTH,$(if $(filter undefined,$(origin $(var))),,$(var)))
@@ -384,6 +387,15 @@ check-alu: | .check-fusesoc
 # Serialize output print even with make -j; each suite retains its own JOBS/TEST_JOBS.
 check-frontend check-fetch-mem-if: MAKEFLAGS += --output-sync=target
 check-frontend: check-pc-gen check-early-jump check-fetch-mem-if check-fetch-stage
+
+.PHONY: check-branch-predictor-foundation
+check-branch-predictor-foundation: JOBS = 1
+check-branch-predictor-foundation:
+	@BUILD_DIR="$(BUILD_DIR)" VERILATOR="$(VERILATOR)" JOBS="$(JOBS)" bash scripts/sim/check-branch-predictor-foundation.sh
+
+.PHONY: check-branch-predictor-profiles
+check-branch-predictor-profiles:
+	@BUILD_DIR="$(BUILD_DIR)" FUSESOC="$(FUSESOC)" VERILATOR="$(VERILATOR)" bash scripts/sim/check-branch-predictor-profiles.sh
 
 .PHONY: check-pc-gen check-pc-gen-run pc-gen-build check-pc-gen-framework
 check-pc-gen: REQUIRE_MATRIX ?= true

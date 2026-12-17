@@ -1,5 +1,6 @@
 `include "tb_typedef.svh"
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+`include "len5_typedef.svh"
 module axi_sim_adapter_tb #(
     parameter int unsigned BOOT_VM_MODE = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BOOT_VM_MODE),
     parameter logic [31:0] BOOT_PC_HI = 32'((len5_config_pkg::DEFAULT_LEN5_CFG.BOOT_PC) >> 32),
@@ -148,7 +149,8 @@ module axi_sim_adapter_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     parameter int unsigned MEMORY_BACKEND = int'(tb_config_pkg::DefaultTbCfg.MEMORY_BACKEND),
@@ -272,36 +274,34 @@ module axi_sim_adapter_tb #(
   int unsigned random_state;
   logic        instr_request;
   initial clk = 0;
-  fetch_pkg::prediction_t [N-1:0] fetch_prediction, returned_prediction;
-  instr_t [N-1:0] returned_instruction;
-  logic   [ 63:0] instr_address;
-  for (genvar lane = 0; lane < N; lane++) begin : gen_fetch_lanes
-    assign fetch_prediction[lane] = '{
-            pc: addr[0] + 64'(4 * lane),
-            hit: 1'b0,
-            target: '0,
-            taken: 1'b0
-        };
-    assign buffered_instr.data[lane] = returned_instruction[lane].raw;
-  end
+  logic [63:0] instr_address;
+  typedef `LEN5_FETCH_TARGETS_T(Len5Cfg) targets_t;
+  typedef `LEN5_FETCH_STEERING_T(Len5Cfg, targets_t) steering_t;
+  logic unused_head_reply;
+  `LEN5_MEM_IF_ANS_REG_T(Len5Cfg, steering_t) unused_answer;
+  assign buffered_instr = '{data: unused_answer.instr, except: unused_answer.except_raised,
+      code: unused_answer.except_code};
   assign instr_result = '{data: rsp.instr_data, except: rsp.instr_except, code: rsp.instr_code};
   fetch_mem_if #(
-      .Len5Cfg(Len5Cfg)
+      .Len5Cfg(Len5Cfg),
+      .RawRequests(1'b1)
   ) u_frontend (
       .clk_i                (clk),
       .rst_ni               (rst_n),
+      .discard_younger_i(1'b0),
+      .delayed_valid_i(1'b0),
+      .steering_i('0),
+      .hold_prediction_i(1'b0), .head_reply_o(unused_head_reply),
+      .delayed_snapshot_valid_i('0),
+      .delayed_counter_i('0),
+      .delayed_way_i('0),
+      .issue_bundle_o(unused_answer),
       .flush_i              (instr_flush),
       .fetch_valid_i        (req[0]),
       .fetch_ready_o        (instr_credit),
-      .fetch_pred_i         (fetch_prediction),
-      .valid_instr_i        ('1),
-      .valid_instr_o        (),
+      .fetch_request_i      ({{N{1'b1}}, addr[0]}),
       .issue_valid_o        (buffered_instr_valid),
       .issue_ready_i        (ready[0]),
-      .issue_instr_o        (returned_instruction),
-      .issue_pred_o         (returned_prediction),
-      .issue_except_raised_o(buffered_instr.except),
-      .issue_except_code_o  (buffered_instr.code),
       .instr_valid_i        (rsp.instr_valid && allow_instruction),
       .instr_ready_i        (rsp.instr_gnt),
       .instr_ready_o        (instr_result_ready),
@@ -574,7 +574,7 @@ module axi_sim_adapter_tb #(
       if (buffered_instr_valid && ready[0] && !instr_flush) begin
         assert (expected_buffered.size() != 0);
         expected_i = expected_buffered.pop_front();
-        assert (buffered_instr === expected_i && returned_prediction[0].pc == expected_pcs.pop_front());
+        assert (buffered_instr === expected_i && unused_answer.bundle_pc == expected_pcs.pop_front());
         completed[0]++;
       end
       if (rsp.load_valid && ready[1]) begin

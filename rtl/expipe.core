@@ -36,6 +36,7 @@ filesets:
       - expipe/commit-unit/operand_forwarding.sv
       - expipe/commit-unit/commit_stage.sv
       - expipe/commit-unit/rob.sv
+      - expipe/branch_training_queue.sv
       - expipe/commit-unit/commit_cu.sv
     file_type: systemVerilogSource
 

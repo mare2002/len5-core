@@ -76,7 +76,7 @@ def main():
     _, verbose = run('verbose', ['--scenario=EJ-T03', '--log_level=LOG_HIGH'])
     text = (verbose/'console.log').read_text()
     assert 'REQ > id=EJ-T03' in text and 'RSP > id=EJ-T03' in text
-    assert re.search(r'base: 0x[0-9a-f]{16} offs: 0x[0-9a-f]{16}', text)
+    assert re.search(r'redirect_pc: 0x[0-9a-f]{16}', text)
     for injection, scenario in [('missed-jal','03'),('false-jal','07'),('immediate','03'),('lane','03'),('target','03'),
                                 ('predictive','15'),('confirmed','16'),('restore','19'),('return','15'),('arbitration','11')]:
         r, _ = run('injected-'+injection, ['--scenario=EJ-T'+scenario, '--inject_failure='+injection], 1)

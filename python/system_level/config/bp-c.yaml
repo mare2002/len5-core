@@ -1,0 +1,42 @@
+# LEN5 branch predictor optimization experiment c
+architectures:
+  enabled:
+    - len5_ooo_commit@bp_c_s64_d16
+    - len5_ooo_commit@bp_c_s64_d64
+    - len5_ooo_commit@bp_c_s128_d16
+    - len5_ooo_commit@bp_c_s128_d64
+simulation: {dispatch_width: 4, rob_size: 32, max_cycles: 50000000}
+execution:
+  units:
+    branch: {rs_size: 4, rs_issue_width: 1}
+workload:
+  region: benchmark
+analysis:
+  seeds: [42, 43, 44]
+frontend:
+  fetch_width: 8
+  predictor: tage_len5
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12, offset_bits: 13, replacement: fifo, organization: per_bundle}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, offset_bits: 13, extended_entries: 64,
+           extended_offset_bits: full, extended_owner: physical, rtl_compatible: true,
+           replacement: fifo, latency: 1, organization: per_bundle}
+  ras: {depth: 4, access_stage: predecode}
+  btq: {capacity: 16, training_width: 1, coalesce: false}
+  bim: {entries: 2048, counter_bits: 2}
+  gshare: {organization: per_bundle, entries: 2048, history_length: 64, bypass_entries: 2}
+  tage:
+    rtl_compatible: true
+    training_policy: tage_buffer
+    training_buffer_depth: 2
+    tables:
+      - {"entries": 128, "tag_bits": 7, "history_length": 2}
+      - {"entries": 128, "tag_bits": 7, "history_length": 4}
+      - {"entries": 256, "tag_bits": 8, "history_length": 8}
+      - {"entries": 256, "tag_bits": 8, "history_length": 16}
+      - {"entries": 128, "tag_bits": 9, "history_length": 32}
+      - {"entries": 128, "tag_bits": 9, "history_length": 64}
+  variants:
+    bp_c_s64_d16: {"frontend": {"l1_btb": {"sets": 64, "extended_entries": 16}}}
+    bp_c_s64_d64: {"frontend": {"l1_btb": {"sets": 64, "extended_entries": 64}}}
+    bp_c_s128_d16: {"frontend": {"l1_btb": {"sets": 128, "extended_entries": 16}}}
+    bp_c_s128_d64: {"frontend": {"l1_btb": {"sets": 128, "extended_entries": 64}}}

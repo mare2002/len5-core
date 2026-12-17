@@ -51,9 +51,6 @@ filesets:
     depend:
     - polito:len5:packages
     files:
-    - common/modn_counter.sv
-    - common/modn_counter_updown.sv
-    - common/completion_fifo.sv
     - common/spill_cell_flush_cu.sv
     - common/spill_cell_flush.sv
     file_type: systemVerilogSource

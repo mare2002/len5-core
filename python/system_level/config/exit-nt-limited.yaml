@@ -1,0 +1,74 @@
+architectures: {enabled: [basic_block_ooo_commit]}
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+    predictor: {type: tage_exit, pc_mode: fetch_start, policy: longest, retarget_policy: conservative}
+  profiles:
+    - name: exit_taken_1w
+      predictor: {nt_mode: taken_only, ways: 1}
+      sets: [128, 128, 256, 256, 128, 128]
+    - name: exit_prefix_1w
+      predictor: {nt_mode: prefix_nt, ways: 1}
+      sets: [128, 128, 256, 256, 128, 128]
+    - name: exit_prefix_2w
+      predictor: {nt_mode: prefix_nt, ways: 2}
+      sets: [64, 64, 128, 128, 64, 64]
+
+analysis: {seeds: [42]}
+simulation:
+  parallel: {workers: 1}
+  seed: 42
+  dispatch_width: 4
+  cdb_width: 4
+  commit_width: 4
+  rob_size: 64
+  max_cycles: 200_000
+  record_events: false
+smt: {mode: disabled}
+
+# LEN5 DEFAULT_LEN5_USER_CFG. Zero latency completes in the selection cycle.
+execution:
+  units:
+    alu:    {count: 1, rs_size: 8, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    mul:    {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 1}}
+    # Keep the simulator's DIV timing proxy. RTL serdiv depends on operand values.
+    div:    {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 8, latency: {type: uniform, min: 6, max: 14}}
+    branch: {count: 1, rs_size: 4, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    # Pool the load and store address adders and their 8 + 16 slots. Memory limits stay unchanged.
+    lsu:    {count: 2, rs_size: 24, rs_issue_width: 2, initiation_interval: 1, latency: {type: fixed, value: 0}}
+    # Use FPU_PIPE_DEPTH for all FP operations, including variable-latency divide/sqrt.
+    fp:     {count: 1, rs_size: 8, rs_issue_width: 1, initiation_interval: 1, latency: {type: fixed, value: 4}}
+
+basic_block:
+  registers:
+    integer_physical: 96
+    fp_physical: 96
+  max_active_blocks: 16
+  max_instructions: 32
+  max_stores_per_new_block: 1
+
+frontend:
+  fetch_width: 8
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  # Preserve the comparison's effective BTQ width, otherwise inherited from branch.rs_issue_width.
+  btq: {capacity: 16, allocation_width: 4}
+  bim: {entries: 2048}
+  tage:
+    tables:
+      - {entries: 128, tag_bits: 7, history_length: 2}
+      - {entries: 128, tag_bits: 7, history_length: 4}
+      - {entries: 256, tag_bits: 8, history_length: 8}
+      - {entries: 256, tag_bits: 8, history_length: 16}
+      - {entries: 128, tag_bits: 9, history_length: 32}
+      - {entries: 128, tag_bits: 9, history_length: 64}
+
+workload:
+  # Use limited_records for the cold bounded window.
+  # The Embench runner already excludes minver.
+  region: benchmark
+  exclude_benchmarks: [huffbench, nbody, wikisort, picojpeg, qrduino]

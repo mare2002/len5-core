@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+`include "len5_typedef.svh"
 // Public dynamic ports and static elaboration constants only.
 module fetch_stage_tb #(
     parameter logic [31:0] BOOT_PC_HI = 32'((0) >> 32),
@@ -118,7 +119,7 @@ module fetch_stage_tb #(
             BPU_BTB_BITS: BPU_BTB_BITS,
             RAS_DEPTH: RAS_DEPTH,
             FETCH_MEMIF_FIFO_DEPTH: MEM_DEPTH,
-            FETCH_MEM_DRAIN_ON_FLUSH: 1'b0,
+            FETCH_MEM_DRAIN_ON_FLUSH: FETCH_MEM_DRAIN_ON_FLUSH,
             LOAD_BUFFER_DRAIN_ON_FLUSH: LOAD_BUFFER_DRAIN_ON_FLUSH,
             FETCH_REQ_SPILL_SKIP: FETCH_REQ_SPILL_SKIP,
             FETCH_ANS_SPILL_SKIP: FETCH_ANS_SPILL_SKIP,
@@ -148,7 +149,8 @@ module fetch_stage_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     parameter int unsigned MEM_DEPTH = 2
@@ -171,6 +173,29 @@ module fetch_stage_tb #(
     res_target_i,
     bu_link_addr_i,
     comm_except_pc_i,
+    input logic train_valid_i,
+    input logic [1:0] train_kind_i,
+    input logic [63:0] train_pc_i,
+    input logic [63:0] train_target_i,
+    input logic train_taken_i,
+    input logic train_dir_valid_i,
+    input `LEN5_BP_PTR_T(Len5Cfg) train_history_ptr_i,
+    output logic [$clog2(Len5Cfg.BP.DIR_ROWS)-1:0] train_row_o,
+    input logic [1:0] train_counter_i,
+    input logic train_l1_valid_i,
+    input `LEN5_L1_WAY_T(Len5Cfg) train_way_i,
+    input logic [1:0] train_l1_counter_i,
+    input logic recovery_i,
+    input logic [Len5Cfg.CFI_ID_BITS-1:0] recovery_cut_i,
+    input `LEN5_BP_PTR_T(Len5Cfg) recovery_ptr_i,
+    input logic recovery_resolve_i,
+    input logic recovery_taken_i,
+    input logic [Len5Cfg.CFI_ID_BITS-1:0] safe_cfi_i,
+    input `LEN5_RAS_SP_T(Len5Cfg) recovery_sp_i,
+    input `LEN5_RAS_COUNT_T(Len5Cfg) recovery_count_i,
+    input logic recovery_top_valid_i,
+    input logic [63:0] recovery_top_i,
+    input logic [Len5Cfg.CFI_ID_BITS-1:0] recovery_writer_i,
     input logic [31:0] instr_words_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
     input logic [4:0] instr_causes_i[Len5Cfg.LEN5_MULTIPLE_ISSUES],
     input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] instr_except_raised_i,
@@ -178,7 +203,7 @@ module fetch_stage_tb #(
     instr_ready_o,
     instr_we_o,
     issue_valid_o,
-    output logic early_jump_mem_flush_o,
+    output logic predecode_discard_younger_o,
     bu_pcgen_ready_o,
     output logic [63:0] instr_addr_o,
     output logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] issue_valid_instr_o,
@@ -200,7 +225,9 @@ module fetch_stage_tb #(
     output logic [31:0] config_req_skip_o,
     config_ans_skip_o,
     config_cause_bits_o,
-    output logic [63:0] config_boot_o
+    output logic config_drain_on_flush_o,
+    output logic [63:0] config_boot_o,
+    output logic [31:0] config_cfi_bits_o
 );
   initial begin : check_configuration
     if (MEM_DEPTH == 0 || (MEM_DEPTH & (MEM_DEPTH - 1)) != 0)
@@ -209,17 +236,19 @@ module fetch_stage_tb #(
   localparam int N = Len5Cfg.LEN5_MULTIPLE_ISSUES;
   logic                   [N-1:0][31:0] words;
   len5_pkg::instr_t       [N-1:0]       instructions;
-  fetch_pkg::prediction_t [N-1:0]       predictions;
+  `LEN5_FETCH_PRED_T(Len5Cfg) predictions;
   len5_pkg::except_code_t [N-1:0] causes, output_causes;
   fetch_pkg::resolution_t resolution;
   assign resolution = {res_pc_i, res_mispredict_i, res_taken_i, res_target_i};
   for (genvar k = 0; k < N; k++) begin : gen_lanes
     assign words[k]          = instr_words_i[k];
     assign causes[k]         = len5_pkg::except_code_t'(instr_causes_i[k]);
-    assign issue_pc_o[k]     = predictions[k].pc;
-    assign issue_target_o[k] = predictions[k].target;
-    assign issue_hit_o[k]    = predictions[k].hit;
-    assign issue_taken_o[k]  = predictions[k].taken;
+    assign issue_pc_o[k]     = (predictions.first_pc + 64'(4*k));
+    assign issue_target_o[k] = !predictions.taken[k] ? '0 :
+        tb_fetch_pkg::cfi_kind(instructions[k]) == fetch_pkg::CF_JALR ? {predictions.indirect_target, 2'b0} :
+        issue_pc_o[k] + tb_fetch_pkg::cfi_displacement(instructions[k], tb_fetch_pkg::cfi_kind(instructions[k]));
+    assign issue_hit_o[k]    = predictions.taken[k];
+    assign issue_taken_o[k]  = predictions.taken[k];
     assign issue_words_o[k]  = instructions[k].raw;
     assign issue_causes_o[k] = output_causes[k];
   end
@@ -234,14 +263,45 @@ module fetch_stage_tb #(
   assign config_req_skip_o   = 32'(Len5Cfg.FETCH_REQ_SPILL_SKIP);
   assign config_ans_skip_o   = 32'(Len5Cfg.FETCH_ANS_SPILL_SKIP);
   assign config_cause_bits_o = len5_pkg::EXCEPT_TYPE_LEN;
+  assign config_drain_on_flush_o = Len5Cfg.FETCH_MEM_DRAIN_ON_FLUSH;
   assign config_boot_o       = BOOT_PC;
+  assign config_cfi_bits_o   = Len5Cfg.CFI_ID_BITS;
+  typedef logic [Len5Cfg.CFI_ID_BITS-1:0] cfi_id_t;
+  cfi_id_t unused_cfi_base;
+  typedef `LEN5_RAS_CHECKPOINT_T(Len5Cfg) ras_checkpoint_t;
+  ras_checkpoint_t recovery_checkpoint;
+  assign recovery_checkpoint = '{sp: recovery_sp_i, count: recovery_count_i,
+      top: recovery_top_i, top_valid: recovery_top_valid_i,
+      writer: cfi_id_t'(recovery_writer_i), default: '0};
+  typedef `LEN5_BP_META_T(Len5Cfg) bp_meta_t;
+  bp_meta_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] unused_bp_meta;
+  bp_meta_t train_meta;
+  fetch_pkg::target_training_t training;
+  assign training = '{valid: train_valid_i, kind: fetch_pkg::cfi_kind_t'(train_kind_i),
+                      pc: train_pc_i, taken: train_taken_i, target: train_target_i};
+  assign train_meta = '{dir_valid: train_dir_valid_i,
+      dir_counter: train_counter_i, l1_valid: train_l1_valid_i, l1_way: train_way_i,
+      l1_counter: train_l1_counter_i, default: '0};
+  `LEN5_RAS_CHECKPOINT_T(Len5Cfg) unused_ras_checkpoint;
+  logic unused_direction_train_ready;
+  typedef `LEN5_BP_PTR_T(Len5Cfg) history_ptr_t;
+  history_ptr_t unused_issue_history_ptr;
+  `LEN5_BP_RESOLVE_T(Len5Cfg) history_resolve;
+  assign history_resolve = '{recovery_i && recovery_resolve_i,
+                             recovery_ptr_i - history_ptr_t'(1), recovery_taken_i};
+  assign predecode_discard_younger_o = dut.predecode_discard_younger;
+  assign train_row_o = dut.gen_late_direction.gen_gshare.u_direction.train_row;
+
+  logic unused_legacy_feedback;
+  assign unused_legacy_feedback = ^{flush_bpu_i, bu_bpu_valid_i, bu_call_confirm_i,
+      bu_ret_confirm_i, bu_link_addr_i};
+
   fetch_stage #(
       .Len5Cfg(Len5Cfg)
   ) dut (
       .clk_i,
       .rst_ni,
       .flush_i,
-      .flush_bpu_i,
       .instr_valid_i,
       .instr_ready_i,
       .instr_ready_o,
@@ -249,7 +309,6 @@ module fetch_stage_tb #(
       .instr_we_o,
       .instr_rdata_i      (words),
       .instr_addr_o,
-      .early_jump_mem_flush_o,
       .instr_except_raised_i,
       .instr_except_code_i(causes),
       .issue_ready_i,
@@ -257,15 +316,26 @@ module fetch_stage_tb #(
       .issue_valid_instr_o,
       .issue_instr_o      (instructions),
       .issue_pred_o       (predictions),
+      .cfi_restart_i(recovery_i),
+      .cfi_cut_i(cfi_id_t'(recovery_cut_i)),
+      .target_train_i(tb_fetch_pkg::compact_training(training)),
+      .l1_train_valid_i(train_valid_i),
+      .issue_cfi_base_o(unused_cfi_base),
+      .issue_ras_checkpoint_o(unused_ras_checkpoint),
+      .restore_ras_checkpoint_i(recovery_checkpoint),
+      .safe_frontier_i(cfi_id_t'(safe_cfi_i)),
+      .issue_bp_meta_o(unused_bp_meta),
+      .bp_dir_train_ready_o(unused_direction_train_ready),
+      .bp_train_meta_i(train_meta),
+      .bp_dir_train_valid_i(train_valid_i && train_dir_valid_i &&
+                           training.kind == fetch_pkg::CF_BRANCH),
+      .restore_history_ptr_i(recovery_ptr_i), .history_resolve_i(history_resolve),
+      .issue_history_ptr_o(unused_issue_history_ptr), .bp_train_history_ptr_i(train_history_ptr_i),
       .issue_except_raised_o,
       .issue_except_code_o(output_causes),
       .bu_pcgen_ready_o,
-      .bu_bpu_valid_i,
       .bu_pcgen_valid_i,
       .bu_res_i           (resolution),
-      .bu_call_confirm_i,
-      .bu_ret_confirm_i,
-      .bu_link_addr_i,
       .comm_except_raised_i,
       .comm_except_pc_i
   );

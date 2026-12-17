@@ -1,0 +1,9 @@
+architectures: {enabled: [basic_block_ooo_commit]}
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    predictor: {type: tage_exit, pc_mode: fetch_start, ways: 2, policy: longest}
+    sets: [64, 64, 128, 128, 64, 64]
+  sweep:
+    l0.storage: [single_exit, per_slot]
+    l1.storage: [single_exit, per_slot]

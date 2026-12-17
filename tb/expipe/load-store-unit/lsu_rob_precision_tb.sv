@@ -24,7 +24,7 @@ module lsu_rob_precision_tb #(
   tag_t       [ISSUE_WIDTH-1:0] issue_tag;
   tag_t store_tag = '0, commit_tag;
   logic store_clear, commit_valid, commit_ready = 1, cdb_valid = 0, cdb_ready;
-  rob_entry_t commit_data;
+  commit_entry_t commit_data;
   cdb_t       cdb = '0;
   instr_t     instruction = '0;
   issue_eu_t  decoded_eu;
@@ -34,6 +34,8 @@ module lsu_rob_precision_tb #(
   except_code_t expected_code  [ROB_DEPTH];
   int           sequence_number[ROB_DEPTH];
   int next_sequence = 0, next_tag = 0, retired[$], cycles = 0;
+
+  logic unused_commit_selected_head;
 
   rob #(
     .Len5Cfg(Cfg)
@@ -63,6 +65,10 @@ module lsu_rob_precision_tb #(
     .comm_ready_i       (commit_ready),
     .comm_data_o        (commit_data),
     .comm_idx_o         (commit_tag),
+    .branch_slot_i      ('0),
+    .issue_ras_checkpoint_i('0), .branch_ras_checkpoint_o(), .commit_ras_action_o(), .commit_ras_sp_o(),
+    .commit_ras_count_o(), .commit_ras_top_o(), .commit_ras_top_valid_o(),
+    .comm_selected_head_o(unused_commit_selected_head),
     .cdb_valid_i        (cdb_valid),
     .cdb_data_i         (cdb),
     .cdb_ready_o        (cdb_ready)
@@ -108,8 +114,8 @@ module lsu_rob_precision_tb #(
       if (commit_valid && commit_ready) begin
         assert (live[commit_tag] && ready[commit_tag])
         else $fatal(1, "Unready or duplicate retirement");
-        assert (commit_data.except_raised == faulted[commit_tag] &&
-                (!faulted[commit_tag] || commit_data.except_code == expected_code[commit_tag]))
+        assert (commit_data.result.except_raised == faulted[commit_tag] &&
+                (!faulted[commit_tag] || commit_data.result.except_code == expected_code[commit_tag]))
         else $fatal(1, "Retirement changed exception identity");
         for (int i = 0; i < ROB_DEPTH; i++)
         if (live[i] && sequence_number[i] < sequence_number[commit_tag] && memory_critical[i])
@@ -271,7 +277,7 @@ module lsu_rob_precision_tb #(
         if (fault != 0) begin
           repeat (ROB_DEPTH + 3) begin
             tick();
-            assert (retired.size() == 0 && commit_valid && commit_tag == memory_tag && commit_data.except_raised)
+            assert (retired.size() == 0 && commit_valid && commit_tag == memory_tag && commit_data.result.except_raised)
             else $fatal(1, "Memory fault lost precision under result backpressure");
           end
         end else begin

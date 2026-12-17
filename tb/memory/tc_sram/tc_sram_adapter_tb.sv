@@ -1,5 +1,6 @@
 `include "tb_typedef.svh"
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+`include "len5_typedef.svh"
 module tc_sram_adapter_tb #(
     parameter int unsigned MEMORY_BACKEND = int'(tb_config_pkg::DefaultTbCfg.MEMORY_BACKEND),
     parameter int unsigned AXI_CLOCK_HALF_PERIOD_PS = tb_config_pkg::DefaultTbCfg.AXI_CLOCK_HALF_PERIOD_PS,
@@ -182,7 +183,8 @@ module tc_sram_adapter_tb #(
             BU_SPILL_SKIP: BU_SPILL_SKIP,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
-            BPU_INIT_C2B: 2'(BPU_INIT_C2B)
+            BPU_INIT_C2B: 2'(BPU_INIT_C2B),
+            BP: len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG
         }
     ),
     localparam type memory_response_t = `LEN5_MEMORY_RESPONSE_T(Len5Cfg)
@@ -230,36 +232,35 @@ module tc_sram_adapter_tb #(
   logic [63:0] instr_response_addr;
   assign initialized = imem_initialized && dmem_initialized;
 
-  fetch_pkg::prediction_t [N-1:0] fetch_prediction, returned_prediction;
-  instr_t [N-1:0] returned_instruction;
-  logic   [ 63:0] instr_address;
-  for (genvar lane = 0; lane < N; lane++) begin : gen_fetch_lanes
-    assign fetch_prediction[lane] = '{
-            pc: addr[0] + 64'(4 * lane),
-            hit: 1'b0,
-            target: '0,
-            taken: 1'b0
-        };
-    assign instr_response.data[lane] = returned_instruction[lane].raw;
-  end
-  assign instr_response_addr = returned_prediction[0].pc;
+  logic [63:0] instr_address;
+  assign instr_response.data = unused_answer.instr;
+  assign instr_response.except = unused_answer.except_raised;
+  assign instr_response.code = unused_answer.except_code;
+  assign instr_response_addr = unused_answer.bundle_pc;
+  typedef `LEN5_FETCH_TARGETS_T(Len5Cfg) targets_t;
+  typedef `LEN5_FETCH_STEERING_T(Len5Cfg, targets_t) steering_t;
+  logic unused_head_reply;
+  `LEN5_MEM_IF_ANS_REG_T(Len5Cfg, steering_t) unused_answer;
   fetch_mem_if #(
-      .Len5Cfg(Len5Cfg)
+      .Len5Cfg(Len5Cfg),
+      .RawRequests(1'b1)
   ) u_frontend_responses (
       .clk_i                (clk),
       .rst_ni               (rst),
+      .discard_younger_i(1'b0),
+      .delayed_valid_i(1'b0),
+      .steering_i('0),
+      .hold_prediction_i(1'b0), .head_reply_o(unused_head_reply),
+      .delayed_snapshot_valid_i('0),
+      .delayed_counter_i('0),
+      .delayed_way_i('0),
+      .issue_bundle_o(unused_answer),
       .flush_i              (flush),
       .fetch_valid_i        (req[0]),
       .fetch_ready_o        (instr_credit),
-      .fetch_pred_i         (fetch_prediction),
-      .valid_instr_i        ('1),
-      .valid_instr_o        (),
+      .fetch_request_i      ({{N{1'b1}}, addr[0]}),
       .issue_valid_o        (instr_response_valid),
       .issue_ready_i        (ready[0]),
-      .issue_instr_o        (returned_instruction),
-      .issue_pred_o         (returned_prediction),
-      .issue_except_raised_o(instr_response.except),
-      .issue_except_code_o  (instr_response.code),
       .instr_valid_i        (rsp.instr_valid),
       .instr_ready_i        (rsp.instr_gnt),
       .instr_ready_o        (instr_result_ready),

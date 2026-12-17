@@ -10,8 +10,8 @@ static void map_json(std::ostream& s,const std::map<std::string,uint64_t>& m) {
     s<<'{'; bool first=true; for(const auto& p:m) { if(!first) s<<','; first=false; s<<json_quote(p.first)<<':'<<p.second; } s<<'}';
 }
 static std::string actual_json(const Outputs& o,unsigned lanes) {
-    std::ostringstream s; s<<"{\"early\":"<<o.early<<",\"mem_flush\":"<<o.mem_flush<<",\"base\":"<<json_quote(hex64(o.base))
-        <<",\"offset\":"<<json_quote(hex64(o.offset))<<",\"mask\":"<<o.mask<<",\"lanes\":[";
+    std::ostringstream s; s<<"{\"early\":"<<o.early<<",\"mem_flush\":"<<o.mem_flush<<",\"redirect_pc\":"<<json_quote(hex64(o.redirect_pc))
+        <<",\"mask\":"<<o.mask<<",\"lanes\":[";
     for(unsigned k=0;k<lanes;++k) { if(k) s<<','; const auto& p=o.predictions[k]; s<<"{\"pc\":"<<json_quote(hex64(p.pc))
         <<",\"hit\":"<<p.hit<<",\"taken\":"<<p.taken<<",\"target\":"<<json_quote(hex64(p.target))<<'}'; }
     s<<"]}"; return s.str();
@@ -41,7 +41,7 @@ uint64_t Coverage::count(const std::string& k) const { const auto p=counters_.fi
 uint64_t Coverage::combination(Campaign c,unsigned op,unsigned confirm,bool f) const { return matrix_[unsigned(c)][op][confirm][f]; }
 unsigned Coverage::holes(Campaign c) const {
     unsigned n=0;
-    for(unsigned op=0;op<3;++op) for(unsigned confirm=0;confirm<3;++confirm) for(unsigned f=0;f<2;++f) {
+    for(unsigned op=0;op<Operations;++op) for(unsigned confirm=0;confirm<3;++confirm) for(unsigned f=0;f<2;++f) {
         if(c==Campaign::Architectural && f && confirm) continue;
         n+=!combination(c,op,confirm,f);
     }
@@ -133,7 +133,7 @@ void Coverage::sample(const Sample& s,bool match) {
     if(s.expected.selection.lane>=0 && match && s.expected.early.known) {
         const auto lane=unsigned(s.expected.selection.lane); const auto& d=s.expected.selection.instruction;
         ++counters_[p+"EV06/matched/"+name(d.kind)+"/lane="+std::to_string(lane)+"/pred="+std::to_string(i.predictions[lane].hit*2+i.predictions[lane].taken)];
-        if(d.kind==Kind::Return && s.expected.offset.known && s.actual.offset==s.expected.offset.value) {
+        if(d.kind==Kind::Return && s.expected.redirect_pc.known && s.actual.redirect_pc==s.expected.redirect_pc.value) {
             ++counters_[p+"EV13/return-witness"];
             if(restored_[c]) ++counters_[p+"EV13/return-after-restoration"];
             ++counters_[p+"EV13/witness-P-depth/"+depth_class(s.before.predictive,config_.depth)];
@@ -156,7 +156,7 @@ std::string Coverage::json() const {
     s<<",\"campaigns\":{";
     for(unsigned c=0;c<3;++c) { if(c) s<<','; const auto campaign=Campaign(c); const std::string p=std::string(name(campaign))+"/";
         s<<json_quote(name(campaign))<<":{\"matrix\":["; bool first=true;
-        for(unsigned op=0;op<3;++op) for(unsigned confirm=0;confirm<3;++confirm) for(unsigned f=0;f<2;++f) {
+        for(unsigned op=0;op<Operations;++op) for(unsigned confirm=0;confirm<3;++confirm) for(unsigned f=0;f<2;++f) {
             if(!first) s<<',';
             first=false;
             s<<"{\"operation\":"<<op<<",\"confirmation\":"<<confirm<<",\"flush\":"<<f<<",\"required\":"
@@ -239,12 +239,13 @@ void Scoreboard::sample(const Sample& s) {
     if(s.stimulus.guard_probe && s.phase=="probe" && e.early.known) {
         if(guard_ && confidence_ && guard_noops_) {
             Field invariant=known(guard_top_.value,"EJ08","D",guard_independent_?"":"EQ01:masked/younger-jump-exclusion (I)");
-            compare(s,"approved_no_RAS_effect_after_ordinary_or_excluded_instructions",invariant,guard_empty_?uint64_t(a.early):a.offset,failed);
-            if((guard_empty_?uint64_t(a.early):a.offset)==invariant.value) coverage.increment(std::string(name(s.stimulus.campaign))+"/EV13/noop-invariance");
+            const auto observed=guard_empty_?uint64_t(a.early):a.redirect_pc;
+            compare(s,"approved_no_RAS_effect_after_ordinary_or_excluded_instructions",invariant,observed,failed);
+            if(observed==invariant.value) coverage.increment(std::string(name(s.stimulus.campaign))+"/EV13/noop-invariance");
         } else if(guard_noops_) ++unknowns_["EJ08:prior-RAS-observation-unverified"];
     }
-    compare(s,"early_jump_valid_o",e.early,a.early,failed); compare(s,"mem_flush_o",e.mem_flush,a.mem_flush,failed);
-    compare(s,"early_jump_base_o",e.base,a.base,failed); compare(s,"early_jump_offs_o",e.offset,a.offset,failed);
+    compare(s,"redirect_valid_o",e.early,a.early,failed); compare(s,"discard_younger_o",e.mem_flush,a.mem_flush,failed);
+    compare(s,"redirect_pc_o",e.redirect_pc,a.redirect_pc,failed);
     compare(s,"valid_instr_o",e.mask,a.mask,failed);
     for(unsigned k=0;k<config_.lanes;++k) {
         const auto p="issue_pred_o["+std::to_string(k)+"].";
@@ -253,10 +254,10 @@ void Scoreboard::sample(const Sample& s) {
         compare(s,p+"taken",e.predictions[k].taken,a.predictions[k].taken,failed);
         compare(s,p+"target",e.predictions[k].target,a.predictions[k].target,failed);
     }
-    if(e.base.known && e.offset.known && e.selection.instruction.kind!=Kind::Return && e.selection.target.known) {
+    if(e.redirect_pc.known && e.selection.instruction.kind!=Kind::Return && e.selection.target.known) {
         auto arithmetic=e.selection.target;
-        if(a.base!=e.base.value || !a.early) arithmetic.assumptions="EQ01/EQ05:unverified-selected-instruction-context (I)";
-        compare(s,"JAL_architectural_target_sum",arithmetic,a.base+a.offset,failed); // Exact check always retained.
+        if(!a.early || a.mask!=e.mask.value) arithmetic.assumptions="EQ01/EQ05:unverified-selected-instruction-context (I)";
+        compare(s,"JAL_architectural_target_sum",arithmetic,a.redirect_pc,failed); // Exact check always retained.
     }
     if(s.phase=="pre") {
         ++pre_records_;
@@ -278,8 +279,8 @@ void Scoreboard::sample(const Sample& s) {
     }
     if(failed) { ++errors_; confidence_=false; }
     if(checks_>previous_checks) ++transactions_;
-    if(s.stimulus.guard_probe && s.phase=="probe" && !failed && (e.offset.known || (e.early.known && !e.early.value && s.before.predictive.known))) {
-        guard_=true; guard_empty_=!e.offset.known; guard_top_=guard_empty_?e.early:e.offset;
+    if(s.stimulus.guard_probe && s.phase=="probe" && !failed && (e.redirect_pc.known || (e.early.known && !e.early.value && s.before.predictive.known))) {
+        guard_=true; guard_empty_=!e.redirect_pc.known; guard_top_=guard_empty_?e.early:e.selection.target;
         guard_cycle_=s.cycle; guard_noops_=0; guard_independent_=true; confidence_=true;
     }
     if(s.phase=="async" && !i.rst_n) { guard_=false; guard_noops_=0; confidence_=true; }
@@ -291,15 +292,15 @@ void Scoreboard::sample(const Sample& s) {
     if(!journal_) throw std::runtime_error("sample journal write failed");
     ++scenarios_[s.stimulus.scenario];
     if(s.stimulus.campaign==Campaign::Characterization) {
-        const auto key=s.stimulus.scenario+"/"+s.phase+"/"+(e.offset.known?"known":"unknown");
+        const auto key=s.stimulus.scenario+"/"+s.phase+"/"+(e.redirect_pc.known?"known":"unknown");
         ++observations_[key];
         if(!characterization_.count(key)) characterization_.emplace(key,s);
     }
     coverage.sample(s,!failed);
     history_.push_back(s); if(history_.size()>8) history_.pop_front();
     if(s.phase=="post" && !failed && logger.getLogLvl()>=(metadata_=="null"?LOG_MEDIUM:LOG_HIGH))
-        TB_SUCCESS(metadata_=="null"?LOG_MEDIUM:LOG_HIGH,"RSP > id=%s cycle=%" PRIu64 " phase=post selected_lane=%d --> base: %s offs: %s",
-            s.stimulus.scenario.c_str(),s.cycle,e.selection.lane,hex64(a.base).c_str(),hex64(a.offset).c_str());
+        TB_SUCCESS(metadata_=="null"?LOG_MEDIUM:LOG_HIGH,"RSP > id=%s cycle=%" PRIu64 " phase=post selected_lane=%d --> redirect_pc: %s",
+            s.stimulus.scenario.c_str(),s.cycle,e.selection.lane,hex64(a.redirect_pc).c_str());
 }
 void Scoreboard::problem(const std::string& kind,const std::string& reason) {
     if(kind=="environment_error") ++environment_errors_; else ++framework_errors_;

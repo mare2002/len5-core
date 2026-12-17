@@ -107,12 +107,14 @@ class DecoupledFrontendTests(unittest.TestCase):
                         self.assert_confirmed(sim, program)
                         self.assertGreater(report["counts"]["mispredictions"], 0)
 
-    def test_branches_missing_from_l0_and_l1_still_contribute_history(self):
-        # A never-taken branch is never allocated in either BTB; predecode still finds it.
+    def test_predecode_tracks_branch_history_before_btb_training(self):
+        # The first pass misses in the BTB. RTL allocates its potential target even when not taken.
         code = {0x1000: addi(5, 5), 0x1004: bne(5, 6, 8), 0x1008: addi(7, 7), 0x100c: bne(5, 6, -12)}
         program = execute(code, 0x1000, chain.from_iterable((False, i < 59) for i in range(60)), 4 * 60)
         sim, _ = simulate(program, "normal_ooo", predictor="tage_len5", l0_btb={"enabled": False})
-        self.assertIsNone(sim.frontend.predictors.l1.predict(0x1004))
+        hit = sim.frontend.predictors.l1.predict(0x1004)
+        self.assertEqual((hit.target, hit.taken), (0x100c, False))
+        self.assertGreater(sim.stats.counts["bp_l1_misses"], 0)
         self.assertIsNotNone(sim.frontend.predictors.l1.predict(0x100c))
         self.assert_confirmed(sim, program)
 
@@ -130,7 +132,7 @@ class DecoupledFrontendTests(unittest.TestCase):
         for architecture in ("normal_ooo", "basic_block_ooo_commit"):
             with self.subTest(architecture=architecture):
                 sim, report = simulate(program, architecture, predictor="gshare_len5", bim={"entries": 1},
-                                       gshare={"latency": 5}, icache={"perfect": True})
+                                       gshare={"latency": 8}, icache={"perfect": True})
                 counts = report["counts"]
                 self.assertGreater(counts["hdp_history_only_corrections"], 0)
                 self.assertGreater(counts["fe_history_regenerations"], 0)

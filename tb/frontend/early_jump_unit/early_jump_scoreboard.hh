@@ -7,7 +7,7 @@
 namespace len5::early {
 struct Outputs {
     bool early=false,mem_flush=false;
-    uint64_t base=0,offset=0;
+    uint64_t redirect_pc=0;
     unsigned mask=0;
     std::array<Prediction,MaxLanes> predictions;
 };
@@ -26,7 +26,8 @@ std::string sample_json(const Sample&,unsigned lanes);
 class Coverage {
     Config config_;
     std::map<std::string,uint64_t> counters_;
-    uint64_t matrix_[3][3][3][2]={};
+    static constexpr unsigned Operations=unsigned(Operation::PopPush)+1;
+    uint64_t matrix_[3][Operations][3][2]={};
     uint64_t previous_cycle_[3]={UINT64_MAX,UINT64_MAX,UINT64_MAX};
     unsigned stalls_[3]={};
     std::string previous_[3];

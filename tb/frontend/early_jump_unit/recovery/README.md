@@ -19,14 +19,11 @@ If Conda activation is unavailable in a noninteractive shell, first source your
 Conda `etc/profile.d/conda.sh`. Required tools are the existing FuseSoC, Verilator,
 C++ compiler and `riscv64-unknown-elf-{gcc,objcopy,objdump,nm}`.
 
-Each command creates an isolated directory under `build/early-jump/recovery/`,
-copies the RTL/testbench dependencies, and changes **only the copied configuration**
-to the requested width. The live configuration remains the source of all other
-settings and is never written. This explicit audit-only width override is not a
-second configuration selector for the ordinary standalone Make targets. New build
-directories avoid stale binaries; captured elaborated widths must match the request.
-`FUSESOC_IGNORE` prevents the parent repository from discovering private libraries.
-Dependencies are exported into each build to avoid relative include-path aliases.
+Each command creates an isolated directory under build/early-jump/recovery/
+and copies the RTL and testbench dependencies. The runner overrides the fetch
+width and the fixture's boot PC and instruction-memory base. It records the
+overrides and verifies that production RTL stayed unchanged during the run.
+Each Verilator build uses one C++ compilation job.
 
 The firmware contains real RV64 instructions, no compressed encodings:
 
@@ -45,21 +42,25 @@ an MRET implementation or an operating-system exception handler.
 `exercise.py --root <capture-directory>` reuses a compiled full-core binary for new
 firmware experiments, creating a new `experiments/cases-*` directory each time.
 It saves exact assembly, ELF, disassembly, memory image, `cycles.csv`, `waves.fst`,
-logs and `result.json`. The latter checks confirmation/exception ordering, actual
-ROB residency and removal, lack of earlier ROB retirement, actual C/P contents,
-and subsequent return behavior. `latest-experiment.txt` points to the latest run.
+logs and `result.json`. The report records execution, retirement, and exception ordering, ROB residency, and the surviving return link. `latest-experiment.txt` points to the latest run.
 The simulator records 300 cycles including ten reset cycles per firmware.
 
 CSV `pre` records sample immediately before the consuming rising edge. A state
 update at cycle c appears in the next pre-edge row c+1. `post_previous` rows are
-falling-edge observations at the start of the next numbered driver cycle. RAS
-array addresses are meaningful **only where the corresponding validity bit is 1**.
+falling-edge observations at the start of the next numbered driver cycle. The RAS fields carry visible speculative and confirmed tops. The p_valid and
+c_valid fields qualify p0 and c0, respectively.
 All numeric CSV fields are hexadecimal. Qualify PC/data fields with their valid
 signals; inactive branch-target/misprediction wires are not execution events.
 
-Exit zero means the requested experiment produced its required evidence. For the
-two exception programs, `status: reproduced` means **the recovery defect was
-observed**, not that the RTL passed a correctness test. Missing evidence returns
-nonzero and `not_reproduced`; the simulator alone only reports capture completion.
-The empty-RAS control uses `status: passed`. See [the audit](../ARCHITECTURE_AUDIT.md#e-full-core-execution-follow-up)
+Exit zero means all three instruction-level witnesses passed. The exception
+witnesses require the younger CFI to execute and remain speculative until the
+older load faults. The checked state is the visible speculative top and the
+ordered confirmed top. The push witness also requires the handler's RET to
+predict and resolve to the older surviving link. The monitor checks for
+unexpected register-write PCs after the older fault in both witnesses.
+`--firmware-root` reuses an existing fixture directory containing the three
+firmware ELF and HEX pairs and their disassemblies.
+
+The original mismatch traces are recorded in the [architecture
+audit](../ARCHITECTURE_AUDIT.md#e-full-core-execution-follow-up)
 for limitations, secondary observations, EQ07 and N=2/N=4 results.

@@ -17,7 +17,7 @@ def read_coverage(path, active):
     """A missing or truncated denominator is invalid evidence, never zero gaps."""
     try:
         coverage = json.loads(path.read_text())
-        expected = {(op, confirmation, flush) for op in range(3) for confirmation in range(3)
+        expected = {(op, confirmation, flush) for op in range(4) for confirmation in range(3)
                     for flush in range(2)}
         fields = ('operation', 'confirmation', 'flush')
         for campaign in active:

@@ -89,7 +89,7 @@ targets:
 
     tools:
       verilator:
-        make_options: [OBJCACHE=, CXX=/usr/bin/g++, -j4, OPT_FAST=-O2, OPT_GLOBAL=-O2]
+        make_options: [OBJCACHE=, CXX=/usr/bin/g++, -j1, OPT_FAST=-O0, OPT_SLOW=-O0, OPT_GLOBAL=-O0]
         mode: cc
         verilator_options: [--assert, --trace-fst, --trace-structs, --trace-max-array, '128', -Wno-fatal]
 

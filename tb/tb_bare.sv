@@ -70,6 +70,51 @@ module tb_bare #(
   parameter logic [31:0] MMAP_MASK_HI = 32'((len5_config_pkg::DEFAULT_LEN5_CFG.MMAP_MASK) >> 32),
   parameter logic [31:0] MMAP_MASK_LO = 32'(len5_config_pkg::DEFAULT_LEN5_CFG.MMAP_MASK),
   parameter logic [63:0] MMAP_MASK = {MMAP_MASK_HI, MMAP_MASK_LO},
+  parameter bit BP_L0_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_EN,
+  parameter int unsigned BP_L0_ENTRIES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_ENTRIES,
+  parameter int unsigned BP_L0_TAG_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_TAG_BITS,
+  parameter int unsigned BP_L0_OFFSET_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_OFFSET_BITS,
+  parameter bit BP_L1_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_EN,
+  parameter int unsigned BP_L1_SETS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_SETS,
+  parameter int unsigned BP_L1_WAYS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_WAYS,
+  parameter int unsigned BP_L1_TAG_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_TAG_BITS,
+  parameter int unsigned BP_L1_OFFSET_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_OFFSET_BITS,
+  parameter int unsigned BP_EBTB_ENTRIES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.EBTB_ENTRIES,
+  parameter int unsigned BP_DIR_PRED =
+      int'(len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_PRED),
+  parameter int unsigned BP_HISTORY_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.HISTORY_BITS,
+  parameter int unsigned BP_HISTORY_CAPACITY =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.HISTORY_CAPACITY,
+  parameter int unsigned BP_DIR_ROWS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_ROWS,
+  parameter int unsigned BP_DIR_CTR_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_CTR_BITS,
+  parameter int unsigned BP_TAGE_N =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_N,
+  // Keep the old enable as an alias for the tagged alternate policy.
+  parameter bit BP_TAGE_WEAK_TAGGED_ALT_EN = 1'b0,
+  parameter int unsigned BP_TAGE_WEAK_POLICY = BP_TAGE_WEAK_TAGGED_ALT_EN ?
+      int'(len5_config_pkg::TAGE_WEAK_ALTERNATE) :
+      int'(len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_WEAK_POLICY),
+  parameter bit BP_RAS_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.RAS_EN,
+  parameter int unsigned BP_BTQ_DEPTH =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.BTQ_DEPTH,
+  parameter int unsigned BP_BTQ_ALLOC_WIDTH =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.BTQ_ALLOC_WIDTH,
+  parameter len5_config_pkg::tage_tables_t BP_TAGE_TABLES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_TABLES,
   parameter int unsigned BPU_HLEN = len5_config_pkg::DEFAULT_LEN5_CFG.BPU_HLEN,
   parameter int unsigned BPU_BTB_BITS = len5_config_pkg::DEFAULT_LEN5_CFG.BPU_BTB_BITS,
   parameter int unsigned RAS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.RAS_DEPTH,
@@ -143,6 +188,29 @@ module tb_bare #(
           ONLY_DOUBLEWORD_MEM_ACCESSES: ONLY_DOUBLEWORD_MEM_ACCESSES,
           LEN5_CSR_HPMCOUNTERS_EN: LEN5_CSR_HPMCOUNTERS_EN,
           MMAP_MASK: MMAP_MASK,
+          BP: '{
+              L0_EN: BP_L0_EN,
+              L0_ENTRIES: BP_L0_ENTRIES,
+              L0_TAG_BITS: BP_L0_TAG_BITS,
+              L0_OFFSET_BITS: BP_L0_OFFSET_BITS,
+              L1_EN: BP_L1_EN,
+              L1_SETS: BP_L1_SETS,
+              L1_WAYS: BP_L1_WAYS,
+              L1_TAG_BITS: BP_L1_TAG_BITS,
+              L1_OFFSET_BITS: BP_L1_OFFSET_BITS,
+              EBTB_ENTRIES: BP_EBTB_ENTRIES,
+              DIR_PRED: len5_config_pkg::bp_dir_e'(BP_DIR_PRED),
+              HISTORY_BITS: BP_HISTORY_BITS,
+              HISTORY_CAPACITY: BP_HISTORY_CAPACITY,
+              DIR_ROWS: BP_DIR_ROWS,
+              DIR_CTR_BITS: BP_DIR_CTR_BITS,
+              TAGE_N: BP_TAGE_N,
+              TAGE_WEAK_POLICY: len5_config_pkg::tage_weak_policy_t'(BP_TAGE_WEAK_POLICY),
+              RAS_EN: BP_RAS_EN,
+              BTQ_DEPTH: BP_BTQ_DEPTH,
+              BTQ_ALLOC_WIDTH: BP_BTQ_ALLOC_WIDTH,
+              TAGE_TABLES: BP_TAGE_TABLES
+          },
           BPU_HLEN: BPU_HLEN,
           BPU_BTB_BITS: BPU_BTB_BITS,
           RAS_DEPTH: RAS_DEPTH,
@@ -336,6 +404,13 @@ module tb_bare #(
   // ----
   // BODY
   // ----
+
+  if (BP_TAGE_WEAK_POLICY > int'(len5_config_pkg::TAGE_WEAK_USELESS)) begin : gen_invalid_weak_policy
+    $fatal(1, "BP_TAGE_WEAK_POLICY must be in the range 0 to 3");
+  end else if (BP_TAGE_WEAK_TAGGED_ALT_EN &&
+      BP_TAGE_WEAK_POLICY != int'(len5_config_pkg::TAGE_WEAK_ALTERNATE)) begin : gen_conflicting_weak_policy
+    $fatal(1, "BP_TAGE_WEAK_TAGGED_ALT_EN requires TAGE_WEAK_ALTERNATE");
+  end
 
   if (!tb_config_pkg::check_build(Len5Cfg, TbCfg, SRAM_SIM_INIT)) begin : gen_invalid_configuration
     $fatal(1, "Invalid LEN5/TB configuration");
@@ -850,4 +925,232 @@ module tb_bare #(
       $fatal(1, "Invalid MEMORY_BACKEND selection");
     end
   end
+  // The accuracy population is the safe prefix, independent of BTQ sampling.
+  `define BP_FE i_len5_datapath.u_fetch_stage
+  `define BP_BE i_len5_datapath.u_backend
+  `define BP_BU i_len5_datapath.u_backend.u_exec_stage.u_branch_unit
+  typedef `LEN5_CFI_ID_T(Len5Cfg) bp_id_t;
+  localparam int unsigned BpIds = 2 ** $bits(bp_id_t);
+  localparam int unsigned BpWidth = Len5Cfg.LEN5_MULTIPLE_ISSUES;
+  localparam int unsigned BpColumnBits = BpWidth > 1 ? $clog2(BpWidth) : 1;
+  typedef enum int {BpL0, BpL1, BpDirection, BpRas, BpFinal} bp_source_e;
+  localparam int unsigned BpSources = 5;
+
+  typedef struct packed {
+    logic present;
+    logic resolved;
+    logic tagged_provider;
+    fetch_pkg::cfi_kind_t kind;
+    fetch_pkg::ras_action_t hint;
+    logic [ALEN-1:0] pc;
+    logic [BpSources-1:0] covered;
+    fetch_pkg::prediction_t [BpSources-1:0] prediction;
+    fetch_pkg::resolution_t actual;
+  } bp_sample_t;
+
+  // Per-table accuracy needs the original predictions, including unselected slots.
+  // Track them by accepted request order in the bench only.
+  typedef struct packed {
+    fetch_pkg::short_prediction_t [BpWidth-1:0] l0, l1;
+    logic [BpWidth-1:0] extended;
+    fetch_pkg::aligned_pc_t target;
+  } bp_lookup_t;
+  bp_lookup_t bp_lookups[$], lookup_reply;
+  if (Len5Cfg.BP.L1_EN) begin : gen_bp_reply
+    assign lookup_reply = '{l1: `BP_FE.gen_l1.l1_pred, extended: `BP_FE.gen_l1.extended,
+        target: `BP_FE.gen_l1.extended_target, default: '0};
+  end else begin : gen_no_bp_reply
+    assign lookup_reply = '0;
+  end
+  bit bp_monitor_enable;
+  bp_id_t bp_frontier;
+  bp_sample_t bp_samples[BpIds];
+  longint unsigned bp_covered[BpSources], bp_correct[BpSources];
+  longint unsigned bp_type_count[4], bp_type_correct[4];
+  longint unsigned bp_calls, bp_correct_calls, bp_returns, bp_correct_returns;
+  longint unsigned bp_tagged, bp_tagged_correct, bp_mispredicts, bp_missing;
+  longint unsigned bp_cycle, bp_detected_at, bp_first_issue_delay, bp_windows;
+  bit bp_recovering, bp_restarted;
+
+  initial bp_monitor_enable = $test$plusargs("bp_stats");
+
+  function automatic bit bp_prediction_matches(
+      logic predicted_taken, logic [ALEN-1:0] predicted_target,
+      logic resolved_taken, logic [ALEN-1:0] resolved_target,
+      bit check_target
+  );
+    return predicted_taken == resolved_taken &&
+        (!check_target || !resolved_taken || predicted_target == resolved_target);
+  endfunction
+
+  /* verilator lint_off BLKSEQ */
+  always @(posedge clk_i) begin : sample_bp_accuracy
+    if (bp_monitor_enable && !rst_ni) begin
+      bp_lookups.delete();
+      bp_samples = '{default:bp_sample_t'('0)};
+      bp_frontier = '1;
+      bp_covered = '{default:0};
+      bp_correct = '{default:0};
+      bp_type_count = '{default:0};
+      bp_type_correct = '{default:0};
+      bp_calls = 0;
+      bp_correct_calls = 0;
+      bp_returns = 0;
+      bp_correct_returns = 0;
+      bp_tagged = 0;
+      bp_tagged_correct = 0;
+      bp_mispredicts = 0;
+      bp_missing = 0;
+      bp_cycle = 0;
+      bp_windows = 0;
+      bp_first_issue_delay = 0;
+      bp_recovering = 0;
+      bp_restarted = 0;
+    end else if (bp_monitor_enable) begin
+      bp_cycle++;
+      if (`BP_FE.l1_reply && bp_lookups.size() != 0) begin
+        bp_lookup_t reply;
+        reply = lookup_reply;
+        reply.l0 = bp_lookups[$].l0;
+        bp_lookups[$] = reply;
+      end
+      if (`BP_FE.issue_valid && `BP_FE.spill_ready && !`BP_FE.flush_i) begin
+        bp_id_t owner;
+        owner = `BP_FE.mixer_spill.cfi_base;
+        for (int lane = 0; lane < BpWidth; lane++) begin
+          if (`BP_FE.delivered_cfi[lane]) begin
+            bp_sample_t sample;
+            int column;
+            fetch_pkg::short_prediction_t l0, primary;
+            sample = '0;
+            sample.present = 1'b1;
+            sample.pc = `BP_FE.mixer_spill.pred.first_pc + 64'(lane * ILEN_BYTE);
+            sample.kind = tb_fetch_pkg::cfi_kind(`BP_FE.mixer_instr_spill[lane]);
+            sample.hint = tb_fetch_pkg::ras_action(`BP_FE.mixer_instr_spill[lane], sample.kind);
+            column = BpWidth == 1 ? 0 : int'(sample.pc[ILEN_BIT_SUFF+:BpColumnBits]);
+            primary = bp_lookups[0].l1[column];
+            l0 = bp_lookups[0].l0[column];
+            sample.prediction[BpL0] = '{pc: sample.pc, hit: l0.hit, taken: l0.taken,
+                target: tb_fetch_pkg::short_target(sample.pc, l0.offset)};
+            sample.covered[BpL0] = Len5Cfg.BP.L0_EN && l0.hit && l0.kind == sample.kind;
+            sample.prediction[BpL1] = '{pc: sample.pc, hit: primary.hit, taken: primary.taken,
+                target: bp_lookups[0].extended[column] ?
+                    (64'(bp_lookups[0].target) << ILEN_BIT_SUFF) :
+                    tb_fetch_pkg::short_target(sample.pc, primary.offset)};
+            sample.covered[BpL1] = Len5Cfg.BP.L1_EN && primary.hit &&
+                primary.kind == sample.kind;
+            sample.prediction[BpDirection].taken = `BP_FE.dir_taken[column];
+            sample.covered[BpDirection] = `BP_FE.dir_valid[column] && sample.kind == fetch_pkg::CF_BRANCH;
+            sample.tagged_provider = `BP_FE.direction_meta[column].tage_provider_valid;
+            sample.prediction[BpFinal] = '{pc: sample.pc, hit: `BP_FE.mixer_spill.pred.taken[lane],
+                taken: `BP_FE.mixer_spill.pred.taken[lane],
+                target: `BP_FE.mixer_spill.pred.taken[lane] ? `BP_FE.predecode_redirect_pc : '0};
+            sample.covered[BpFinal] = 1'b1;
+            sample.prediction[BpRas] = sample.prediction[BpFinal];
+            sample.covered[BpRas] = `BP_FE.u_fetch_prediction_unit.use_ras &&
+                column == int'(`BP_FE.u_fetch_prediction_unit.selected_slot);
+            bp_samples[owner] = sample;
+            owner++;
+          end
+        end
+      end
+
+      if (`BP_FE.flush_i || `BP_FE.predecode_discard_younger) bp_lookups.delete();
+      else begin
+        if (`BP_FE.issue_valid && `BP_FE.spill_ready) void'(bp_lookups.pop_front());
+        if (`BP_FE.pcgen_memif_valid && `BP_FE.memif_pcgen_ready)
+          bp_lookups.push_back('{l0: `BP_FE.l0_pred, default: '0});
+      end
+
+      if (`BP_BE.branch_exec.valid && !`BP_BE.branch_exec.fault) begin
+        bp_id_t owner;
+        fetch_pkg::resolution_t actual;
+        owner = `BP_BU.rs_bu_cfi_id;
+        actual = '{pc: `BP_BU.rs_bu_curr_pc, taken: `BP_BE.branch_exec.taken,
+            target: `BP_BU.res_target, mispredict: `BP_BU.res_mispredicted};
+        if (bp_samples[owner].present && bp_samples[owner].pc == actual.pc) begin
+          assert (actual.mispredict == !bp_prediction_matches(
+              bp_samples[owner].prediction[BpFinal].taken,
+              bp_samples[owner].prediction[BpFinal].target,
+              actual.taken, actual.target, 1'b1))
+            else $fatal(1, "Branch resolution disagrees with the full fetched prediction for %h", actual.pc);
+          bp_samples[owner].resolved = 1'b1;
+          bp_samples[owner].actual = actual;
+        end
+        if (actual.mispredict) begin
+          bp_detected_at = bp_cycle;
+          bp_recovering = 1;
+          bp_restarted = 0;
+        end
+      end
+
+      if (`BP_BE.fetch_safe_frontier_o != bp_frontier) begin
+        int unsigned distance;
+        distance = int'(bp_id_t'(`BP_BE.fetch_safe_frontier_o - bp_frontier));
+        assert (distance < BpIds / 2);
+        for (int unsigned next_id = 1; next_id <= distance; next_id++) begin
+          bp_id_t owner;
+          bp_sample_t sample;
+          bit correct_final;
+          owner = bp_frontier + bp_id_t'(next_id);
+          sample = bp_samples[owner];
+          if (sample.present && sample.resolved && sample.pc == sample.actual.pc) begin
+            for (int source = 0; source < BpSources; source++) begin
+              if (sample.covered[source]) begin
+                bp_covered[source]++;
+                bp_correct[source] += 64'(bp_prediction_matches(sample.prediction[source].taken,
+                    sample.prediction[source].target, sample.actual.taken,
+                    sample.actual.target, source != BpDirection));
+              end
+            end
+            correct_final = bp_prediction_matches(sample.prediction[BpFinal].taken,
+                    sample.prediction[BpFinal].target, sample.actual.taken,
+                    sample.actual.target, 1'b1);
+            bp_mispredicts += 64'(sample.actual.mispredict);
+            bp_type_count[sample.kind]++;
+            bp_type_correct[sample.kind] += 64'(correct_final);
+            bp_calls += 64'(sample.hint[0]);
+            bp_correct_calls += 64'(sample.hint[0] && correct_final);
+            bp_returns += 64'(sample.hint[1]);
+            bp_correct_returns += 64'(sample.hint[1] && correct_final);
+            bp_tagged += 64'(sample.covered[BpDirection] && sample.tagged_provider);
+            bp_tagged_correct += 64'(sample.covered[BpDirection] && sample.tagged_provider &&
+                bp_prediction_matches(sample.prediction[BpDirection].taken,
+                    sample.prediction[BpDirection].target, sample.actual.taken,
+                    sample.actual.target, 1'b0));
+          end else bp_missing++;
+          bp_samples[owner].present = 1'b0;
+        end
+        bp_frontier = `BP_BE.fetch_safe_frontier_o;
+      end
+
+      if (i_len5_datapath.be_fe_cfi_restart) begin
+        for (int entry = 0; entry < BpIds; entry++) begin
+          if ($signed(bp_id_t'(entry) - i_len5_datapath.be_fe_cfi_cut) > 0)
+            bp_samples[entry].present = 1'b0;
+        end
+        if (i_len5_datapath.be_fe_except_flush) bp_recovering = 0;
+        else if (bp_recovering) bp_restarted = 1;
+      end else if (bp_recovering && bp_restarted &&
+          |(`BP_BE.issue_comm_valid & `BP_BE.comm_issue_ready)) begin
+        bp_windows++;
+        bp_first_issue_delay += bp_cycle - bp_detected_at;
+        bp_recovering = 0;
+      end
+    end
+  end
+  /* verilator lint_on BLKSEQ */
+
+  final if (bp_monitor_enable) begin
+    $display("BP_ACCURACY %m source_order=l0,l1,direction,ras,final covered=%p correct=%p", bp_covered, bp_correct);
+    $display("BP_ACCURACY %m cfi_order=none,branch,jal,jalr covered=%p correct=%p", bp_type_count, bp_type_correct);
+    $display("BP_ACCURACY %m calls=%0d correct_calls=%0d returns=%0d correct_returns=%0d tagged_provider=%0d tagged_correct=%0d",
+        bp_calls, bp_correct_calls, bp_returns, bp_correct_returns, bp_tagged, bp_tagged_correct);
+    $display("BP_RECOVERY %m mispredicts=%0d restart_windows=%0d first_correct_issue_cycles=%0d missing_samples=%0d",
+        bp_mispredicts, bp_windows, bp_first_issue_delay, bp_missing);
+  end
+  `undef BP_FE
+  `undef BP_BE
+  `undef BP_BU
+
 endmodule

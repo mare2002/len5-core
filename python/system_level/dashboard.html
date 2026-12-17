@@ -35,6 +35,15 @@ button{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,
 [hidden]{display:none!important}#detailNote,#scaleNote,#failure{font-size:.85rem;line-height:1.45;margin-top:8px}
 #failure{color:#8a3f20}.pairname{overflow-wrap:anywhere}.links{margin-top:12px;display:flex;gap:12px;font-size:.85rem}
 .controls label,.controls select,.controls input{max-width:100%;min-width:0}
+.summary{display:flex;gap:12px;flex-wrap:wrap;margin-top:14px}
+.summary article{flex:1;min-width:180px;background:#e8f3f2;border-left:3px solid #14786f;padding:12px}
+.single .detail th:first-child{min-width:240px;z-index:2}
+.single .detail thead th:first-child{z-index:3}
+.summary strong{display:block;font-size:1.4rem;font-variant-numeric:tabular-nums}
+.detail thead th{position:sticky;top:0;background:#eef4f6;z-index:1}
+.detail th:first-child{position:sticky;left:0;background:white;min-width:180px}
+.detail th:not(:first-child){min-width:130px;overflow-wrap:anywhere}
+.detail tr:hover td{background:#eff6fb}
 .single .layout{grid-template-columns:minmax(0,1fr)}.single .detail{width:auto;min-width:60%}
 @media(max-width:920px){.layout{grid-template-columns:minmax(0,1fr)}.scroller{max-height:58vh}}
 </style>
@@ -54,7 +63,8 @@ button{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,
 <div class="legend" id="legend"></div><p id="scaleNote" class="muted"></p>
 <div class="actions"><button id="lowest">Inspect lowest</button><button id="highest">Inspect highest</button></div></section>
 <section class="card" aria-live="polite"><h2 class="pairname" id="pairTitle">Pair detail</h2><p class="muted" id="detailNote"></p>
-<table class="detail" id="detail"></table><p id="failure"></p><div class="links"><a href="raw/individual_benchmarks/">Individual runs</a><a href="raw/summary.csv">All metrics CSV</a></div></section>
+<div class="summary" id="summary"></div>
+<div class="scroller"><table class="detail" id="detail"></table></div><p id="failure"></p><div class="links"><a href="raw/individual_benchmarks/">Individual runs</a><a href="raw/summary.csv">All metrics CSV</a></div></section>
 </div><div class="tip" id="tip" role="tooltip" hidden></div>
 </main>
 <script id="payload" type="application/json">/* MATRIX_DATA */</script>
@@ -70,9 +80,16 @@ for(const arch of Object.keys(names)){
  names[arch+"_unified_rs_branch_forwarding"]=names[arch]+" (unified RS + branch forwarding)";
  short[arch+"_unified_rs_branch_forwarding"]=short[arch]+" Unified+Branch";
 }
+names.basic_block_unified_prf="Basic block · unified PRF";
+short.basic_block_unified_prf="Block PRF";
+if(data.workload){
+    document.querySelectorAll('a[href$="summary.md"],a[href$="individual_benchmarks/"]').forEach(a=>a.remove());
+    for(const a of document.links)a.href=a.href.replace(/summary.json$/, "statistics.json").replace(/summary.csv$/, "comparison.csv");
+}
 // `backend@variant` names (frontend variants) reuse the backend's name.
-const archName = a => {const [base,variant]=a.split("@");return (names[base]||base)+(variant?" @ "+variant:"")};
-const archShort = a => {const [base,variant]=a.split("@");return (short[base]||base)+(variant?"@"+variant:"")};
+const profile = v => v.startsWith("bp.") ? v.slice(3,v.lastIndexOf(".")) : v;
+const archName = a => {const [base,variant]=a.split("@");return (names[base]||base)+(variant?" @ "+profile(variant):"")};
+const archShort = a => {const [base,variant]=a.split("@");return (short[base]||base)+(variant?"@"+profile(variant):"")};
 const views = {smt:"SMT",isolated:"Isolated baseline",relative:"SMT relative to isolated"};
 const pairKey = (a,b) => JSON.stringify([a,b]);
 const pairs = new Map(data.pairs.map(cell => [pairKey(...cell.names),cell]));
@@ -161,16 +178,28 @@ function setTip(btn,x,y){
 }
 function detail(){
     const table=$("detail");table.replaceChildren();
+    const summary=$("summary");summary.replaceChildren();
     if(!selected){$("pairTitle").textContent="Pair detail";$("detailNote").textContent="No matching benchmarks."; $("failure").textContent="";return}
     const [a,b]=selected, cell=pairs.get(pairKey(a,b)), view=$("view").value;
     $("pairTitle").textContent=single?a:a+" + "+b;
     $("detailNote").textContent=single?"All metrics measured for this benchmark. Hover a value for its confidence interval.":"T0 runs "+a+". T1 runs "+b+"."+
         (cell?.reference_thread!=null?" Reference T"+cell.reference_thread+" runs "+cell.reference_benchmark+" once.":"");
+    if(single && view!=="relative"){
+        for(const [metric,title,order] of [["ipc","Highest IPC",-1],["mpki","Lowest branch MPKI",1],["storage_bits","Smallest storage · bits",1]]){
+            const options=data.architectures.map(arch=>[arch,value(cell,arch,view,metric)]).filter(([,v])=>v);
+            if(!options.length)continue;
+            const [arch,best]=options.sort((a,b)=>order*(a[1].mean-b[1].mean))[0];
+            const ties=options.filter(([,v])=>v.mean===best.mean).length-1;
+            const card=element("article");
+            card.append(element("small",title),element("strong",best.label),element("small",archShort(arch)+(ties?" + "+ties+" tied":"")));
+            summary.append(card);
+        }
+    }
     const failed=failures(cell,null,null);
     $("failure").textContent=failed.length?"Failed work items: "+failed.map(f=>archName(f.architecture)+", seed "+f.seed+" ("+f.phase+")").join("; "):"";
     const fields=[...new Set([$("metric").value,...Object.keys(labels)])];
     const head=table.createTHead().insertRow();head.append(element("th",views[view]||"Metric"));
-    for(const arch of data.architectures){const th=element("th",archShort(arch));th.title=archName(arch);head.append(th)}
+    for(const arch of data.architectures){const th=element("th",archShort(arch).replace("@"," @ "));th.title=archName(arch);head.append(th)}
     let count=0;
     for(const m of fields){
         if(!data.architectures.some(arch=>value(cell,arch,view,m)))continue;  // Only metrics this run measured.
@@ -234,8 +263,13 @@ function render(){
 document.body.classList.toggle("single",single);
 document.title=data.suite+(single?" · Benchmark results":" · Workload-pair matrix");
 $("suite").textContent=document.title;
-$("scope").textContent=data.names.length+" benchmarks · "+data.architectures.length+" architectures · "+
-    (single?"":data.pairs.length+" workload entries · ")+expectedSeeds+" configured seeds";
+$("scope").textContent=(data.workload?data.names[0]:data.names.length+" benchmarks")+" · "+
+    data.architectures.length+" architectures · "+(single?"":data.pairs.length+" workload entries · ")+
+    expectedSeeds+(expectedSeeds===1?" seed":" seeds");
+if(data.workload){
+    $("filter").parentElement.hidden=true;
+    $("sort").parentElement.hidden=true;
+}
 $("arch").parentElement.hidden=single;
 $("matrix").setAttribute("aria-label",single?"Rows are benchmarks, columns are architectures":"Rows are thread 0, columns are thread 1");
 options($("arch"),data.architectures.map(a=>[a,archName(a)]));

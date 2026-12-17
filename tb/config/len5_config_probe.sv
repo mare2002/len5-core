@@ -55,7 +55,52 @@ module len5_config_probe #(
     parameter logic [31:0] MMAP_MASK_HI = 32'((len5_config_pkg::DEFAULT_LEN5_CFG.MMAP_MASK) >> 32),
     parameter logic [31:0] MMAP_MASK_LO = 32'(len5_config_pkg::DEFAULT_LEN5_CFG.MMAP_MASK),
     parameter logic [63:0] MMAP_MASK = {MMAP_MASK_HI, MMAP_MASK_LO},
-    parameter int unsigned BPU_HLEN = len5_config_pkg::DEFAULT_LEN5_CFG.BPU_HLEN,
+    parameter bit BP_L0_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_EN,
+  parameter int unsigned BP_L0_ENTRIES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_ENTRIES,
+  parameter int unsigned BP_L0_TAG_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_TAG_BITS,
+  parameter int unsigned BP_L0_OFFSET_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L0_OFFSET_BITS,
+  parameter bit BP_L1_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_EN,
+  parameter int unsigned BP_L1_SETS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_SETS,
+  parameter int unsigned BP_L1_WAYS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_WAYS,
+  parameter int unsigned BP_L1_TAG_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_TAG_BITS,
+  parameter int unsigned BP_L1_OFFSET_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.L1_OFFSET_BITS,
+  parameter int unsigned BP_EBTB_ENTRIES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.EBTB_ENTRIES,
+  parameter int unsigned BP_DIR_PRED =
+      int'(len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_PRED),
+  parameter int unsigned BP_HISTORY_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.HISTORY_BITS,
+  parameter int unsigned BP_HISTORY_CAPACITY =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.HISTORY_CAPACITY,
+  parameter int unsigned BP_DIR_ROWS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_ROWS,
+  parameter int unsigned BP_DIR_CTR_BITS =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.DIR_CTR_BITS,
+  parameter int unsigned BP_TAGE_N =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_N,
+  // Keep the old enable as an alias for the tagged alternate policy.
+  parameter bit BP_TAGE_WEAK_TAGGED_ALT_EN = 1'b0,
+  parameter int unsigned BP_TAGE_WEAK_POLICY = BP_TAGE_WEAK_TAGGED_ALT_EN ?
+      int'(len5_config_pkg::TAGE_WEAK_ALTERNATE) :
+      int'(len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_WEAK_POLICY),
+  parameter bit BP_RAS_EN =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.RAS_EN,
+  parameter int unsigned BP_BTQ_DEPTH =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.BTQ_DEPTH,
+  parameter int unsigned BP_BTQ_ALLOC_WIDTH =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.BTQ_ALLOC_WIDTH,
+  parameter len5_config_pkg::tage_tables_t BP_TAGE_TABLES =
+      len5_config_pkg::DEFAULT_BRANCH_PREDICTOR_CFG.TAGE_TABLES,
+  parameter int unsigned BPU_HLEN = len5_config_pkg::DEFAULT_LEN5_CFG.BPU_HLEN,
     parameter int unsigned BPU_BTB_BITS = len5_config_pkg::DEFAULT_LEN5_CFG.BPU_BTB_BITS,
     parameter int unsigned RAS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.RAS_DEPTH,
     parameter int unsigned FETCH_MEMIF_FIFO_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.FETCH_MEMIF_FIFO_DEPTH,
@@ -128,7 +173,30 @@ module len5_config_probe #(
             ONLY_DOUBLEWORD_MEM_ACCESSES: ONLY_DOUBLEWORD_MEM_ACCESSES,
             LEN5_CSR_HPMCOUNTERS_EN: LEN5_CSR_HPMCOUNTERS_EN,
             MMAP_MASK: MMAP_MASK,
-            BPU_HLEN: BPU_HLEN,
+            BP: '{
+              L0_EN: BP_L0_EN,
+              L0_ENTRIES: BP_L0_ENTRIES,
+              L0_TAG_BITS: BP_L0_TAG_BITS,
+              L0_OFFSET_BITS: BP_L0_OFFSET_BITS,
+              L1_EN: BP_L1_EN,
+              L1_SETS: BP_L1_SETS,
+              L1_WAYS: BP_L1_WAYS,
+              L1_TAG_BITS: BP_L1_TAG_BITS,
+              L1_OFFSET_BITS: BP_L1_OFFSET_BITS,
+              EBTB_ENTRIES: BP_EBTB_ENTRIES,
+              DIR_PRED: len5_config_pkg::bp_dir_e'(BP_DIR_PRED),
+              HISTORY_BITS: BP_HISTORY_BITS,
+              HISTORY_CAPACITY: BP_HISTORY_CAPACITY,
+              DIR_ROWS: BP_DIR_ROWS,
+              DIR_CTR_BITS: BP_DIR_CTR_BITS,
+              TAGE_N: BP_TAGE_N,
+              TAGE_WEAK_POLICY: len5_config_pkg::tage_weak_policy_t'(BP_TAGE_WEAK_POLICY),
+              RAS_EN: BP_RAS_EN,
+              BTQ_DEPTH: BP_BTQ_DEPTH,
+              BTQ_ALLOC_WIDTH: BP_BTQ_ALLOC_WIDTH,
+              TAGE_TABLES: BP_TAGE_TABLES
+          },
+          BPU_HLEN: BPU_HLEN,
             BPU_BTB_BITS: BPU_BTB_BITS,
             RAS_DEPTH: RAS_DEPTH,
             FETCH_MEMIF_FIFO_DEPTH: FETCH_MEMIF_FIFO_DEPTH,
@@ -188,6 +256,13 @@ module len5_config_probe #(
     parameter bit Dump = 1,
     parameter bit CheckBuild = 0
 );
+  if (BP_TAGE_WEAK_POLICY > int'(len5_config_pkg::TAGE_WEAK_USELESS)) begin : gen_invalid_weak_policy
+    $fatal(1, "BP_TAGE_WEAK_POLICY must be in the range 0 to 3");
+  end else if (BP_TAGE_WEAK_TAGGED_ALT_EN &&
+      BP_TAGE_WEAK_POLICY != int'(len5_config_pkg::TAGE_WEAK_ALTERNATE)) begin : gen_conflicting_weak_policy
+    $fatal(1, "BP_TAGE_WEAK_TAGGED_ALT_EN requires TAGE_WEAK_ALTERNATE");
+  end
+
   if (CheckBuild) begin : gen_check_build
     if (!tb_config_pkg::check_build(Len5Cfg, TbCfg, SRAM_SIM_INIT)) begin : gen_invalid_configuration
       $fatal(1, "Invalid LEN5/TB configuration");
@@ -212,7 +287,36 @@ module len5_config_probe #(
       $write(",\"ONLY_DOUBLEWORD_MEM_ACCESSES\":%0d", Len5Cfg.ONLY_DOUBLEWORD_MEM_ACCESSES);
       $write(",\"LEN5_CSR_HPMCOUNTERS_EN\":%0d", Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN);
       $write(",\"MMAP_MASK\":%0d", Len5Cfg.MMAP_MASK);
-      $write(",\"BPU_HLEN\":%0d", Len5Cfg.BPU_HLEN);
+      $write(",\"BP_L0_EN\":%0d", Len5Cfg.BP.L0_EN);
+    $write(",\"BP_L0_ENTRIES\":%0d", Len5Cfg.BP.L0_ENTRIES);
+    $write(",\"BP_L0_TAG_BITS\":%0d", Len5Cfg.BP.L0_TAG_BITS);
+    $write(",\"BP_L0_OFFSET_BITS\":%0d", Len5Cfg.BP.L0_OFFSET_BITS);
+    $write(",\"BP_L1_EN\":%0d", Len5Cfg.BP.L1_EN);
+    $write(",\"BP_L1_SETS\":%0d", Len5Cfg.BP.L1_SETS);
+    $write(",\"BP_L1_WAYS\":%0d", Len5Cfg.BP.L1_WAYS);
+    $write(",\"BP_L1_TAG_BITS\":%0d", Len5Cfg.BP.L1_TAG_BITS);
+    $write(",\"BP_L1_OFFSET_BITS\":%0d", Len5Cfg.BP.L1_OFFSET_BITS);
+    $write(",\"BP_EBTB_ENTRIES\":%0d", Len5Cfg.BP.EBTB_ENTRIES);
+    $write(",\"BP_DIR_PRED\":%0d", Len5Cfg.BP.DIR_PRED);
+    $write(",\"BP_HISTORY_BITS\":%0d", Len5Cfg.BP.HISTORY_BITS);
+    $write(",\"BP_HISTORY_CAPACITY\":%0d", Len5Cfg.BP.HISTORY_CAPACITY);
+    $write(",\"BP_DIR_ROWS\":%0d", Len5Cfg.BP.DIR_ROWS);
+    $write(",\"BP_DIR_CTR_BITS\":%0d", Len5Cfg.BP.DIR_CTR_BITS);
+    $write(",\"BP_TAGE_N\":%0d", Len5Cfg.BP.TAGE_N);
+    $write(",\"BP_TAGE_WEAK_POLICY\":%0d", Len5Cfg.BP.TAGE_WEAK_POLICY);
+    $write(",\"BP_TAGE_WEAK_TAGGED_ALT_EN\":%0d", Len5Cfg.BP.TAGE_WEAK_POLICY == len5_config_pkg::TAGE_WEAK_ALTERNATE);
+    $write(",\"BP_RAS_EN\":%0d", Len5Cfg.BP.RAS_EN);
+    $write(",\"BP_BTQ_DEPTH\":%0d", Len5Cfg.BP.BTQ_DEPTH);
+    $write(",\"BP_BTQ_ALLOC_WIDTH\":%0d", Len5Cfg.BP.BTQ_ALLOC_WIDTH);
+    $write(",\"BP_TAGE_TABLES\":[");
+    for (int i = 0; i < len5_config_pkg::MAX_TAGE_TABLES; i++) begin
+      if (i != 0) $write(",");
+      $write("[%0d,%0d,%0d,%0d,%0d]", Len5Cfg.BP.TAGE_TABLES[i].rows,
+             Len5Cfg.BP.TAGE_TABLES[i].history_bits, Len5Cfg.BP.TAGE_TABLES[i].tag_bits,
+             Len5Cfg.BP.TAGE_TABLES[i].counter_bits, Len5Cfg.BP.TAGE_TABLES[i].useful_bits);
+    end
+    $write("]");
+    $write(",\"BPU_HLEN\":%0d", Len5Cfg.BPU_HLEN);
       $write(",\"BPU_BTB_BITS\":%0d", Len5Cfg.BPU_BTB_BITS);
       $write(",\"RAS_DEPTH\":%0d", Len5Cfg.RAS_DEPTH);
       $write(",\"FETCH_MEMIF_FIFO_DEPTH\":%0d", Len5Cfg.FETCH_MEMIF_FIFO_DEPTH);

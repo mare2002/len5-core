@@ -12,9 +12,16 @@
 
 module backend #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type fetch_pred_t = `LEN5_FETCH_PRED_T(Len5Cfg),
+  localparam type branch_exec_t = `LEN5_BRANCH_EXEC_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
-  localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg)
+  localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
+  localparam type ras_checkpoint_t = `LEN5_RAS_CHECKPOINT_T(Len5Cfg),
+  localparam type cfi_id_t = `LEN5_CFI_ID_T(Len5Cfg),
+  localparam type bp_meta_t = `LEN5_BP_META_T(Len5Cfg),
+  localparam type history_ptr_t = `LEN5_BP_PTR_T(Len5Cfg),
+  localparam type history_resolve_t = `LEN5_BP_RESOLVE_T(Len5Cfg)
 ) (
   // Clock, reset, and flush
   input logic clk_i,
@@ -25,20 +32,40 @@ module backend #(
   output logic fetch_ready_o,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_valid_instr_i,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0][len5_pkg::ILEN-1:0] fetch_instr_i,
-  input fetch_pkg::prediction_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_pred_i,
+  input fetch_pred_t fetch_pred_i,
+  input cfi_id_t fetch_cfi_base_i,
+  input bp_meta_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_bp_meta_i,
+  input history_ptr_t fetch_history_ptr_i,
+  input ras_checkpoint_t fetch_ras_checkpoint_i,
   input logic [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_except_raised_i,
   input len5_pkg::except_code_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_except_code_i,
-  input logic fetch_pcgen_ready_i,
-  output logic fetch_bpu_valid_o,
-  output logic fetch_pcgen_valid_o,
-  output logic fetch_mis_flush_o,
-  output logic fetch_except_flush_o,
-  output fetch_pkg::resolution_t fetch_res_o,
-  output logic fetch_call_confirm_o,
-  output logic fetch_ret_confirm_o,
-  output logic [len5_pkg::ALEN-1:0] fetch_link_addr_o,
-  output logic fetch_except_raised_o,
-  output logic [len5_pkg::XLEN-1:0] fetch_except_pc_o,
+
+  // Predictor training
+  output fetch_pkg::compact_training_t target_train_o,
+  output logic                         l1_train_valid_o,
+  output bp_meta_t                     bp_train_meta_o,
+  output history_ptr_t                 bp_train_history_ptr_o,
+  output logic                         bp_dir_train_valid_o,
+  input  logic                         bp_dir_train_ready_i,
+
+  // Frontend recovery
+  output history_ptr_t                                fetch_restore_history_ptr_o,
+  output history_resolve_t                            fetch_history_resolve_o,
+  output ras_checkpoint_t                             fetch_restore_ras_checkpoint_o,
+  output cfi_id_t                                     fetch_safe_frontier_o,
+  output logic                                        fetch_cfi_restart_o,
+  output cfi_id_t                                     fetch_cfi_cut_o,
+  input  logic                                        fetch_pcgen_ready_i,
+  output logic                                        fetch_bpu_valid_o,
+  output logic                                        fetch_pcgen_valid_o,
+  output logic                                        fetch_mis_flush_o,
+  output logic                                        fetch_except_flush_o,
+  output fetch_pkg::resolution_t                      fetch_res_o,
+  output logic                                        fetch_call_confirm_o,
+  output logic                                        fetch_ret_confirm_o,
+  output logic                   [len5_pkg::ALEN-1:0] fetch_link_addr_o,
+  output logic                                        fetch_except_raised_o,
+  output logic                   [len5_pkg::XLEN-1:0] fetch_except_pc_o,
 
   /* Memory system */
   output logic                                              mem_load_flush_o,
@@ -72,7 +99,6 @@ module backend #(
   import len5_config_pkg::*;
   import len5_pkg::*;
   import expipe_pkg::*;
-  import fetch_pkg::prediction_t;
   import fetch_pkg::resolution_t;
   import csr_pkg::*;
   import memory_pkg::*;
@@ -138,17 +164,18 @@ module backend #(
   logic       [Len5Cfg.ISSUE_WIDTH-1:0][REG_IDX_LEN-1:0] il_fprf_rs2_idx;
   logic       [Len5Cfg.ISSUE_WIDTH-1:0][REG_IDX_LEN-1:0] il_fprf_rs3_idx;
 
-  // // Floating-point register file <--> commit logic
-  // // ----------------------------------------------
+  // Floating-point register file <--> commit logic
+  // ----------------------------------------------
   logic                                                  comm_fprf_valid;
 
-  // Issue Stage <--> Commit Stage
+  // Issue stage <--> commit stage
   // -----------------------------
   logic       [Len5Cfg.ISSUE_WIDTH-1:0]                  comm_issue_ready;
   logic       [Len5Cfg.ISSUE_WIDTH-1:0]                  issue_comm_valid;
   logic                                                  comm_issue_resume;
   rob_idx_t   [Len5Cfg.ISSUE_WIDTH-1:0]                  comm_issue_rob_tail_idx;
   rob_entry_t [Len5Cfg.ISSUE_WIDTH-1:0]                  issue_comm_rob_data;
+  cfi_id_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_cfi_id;
   logic       [Len5Cfg.ISSUE_WIDTH-1:0]                  comm_issue_rs1_ready;
   rob_idx_t   [Len5Cfg.ISSUE_WIDTH-1:0]                  issue_comm_rs1_rob_idx;
   logic       [Len5Cfg.ISSUE_WIDTH-1:0][       XLEN-1:0] comm_issue_rs1_value;
@@ -173,7 +200,6 @@ module backend #(
   logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_ex_imm_value;
   rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_ex_rob_idx;
   logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_ex_curr_pc;
-  logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_ex_pred_target;
   logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_ex_pred_taken;
 
   // Issue stage <--> CSRs
@@ -226,7 +252,7 @@ module backend #(
   logic [XLEN-1:0] comm_csr_data;
   logic [REG_IDX_LEN-1:0] comm_csr_rd_idx;
 
-  // Commit Logic <--> others
+  // Commit logic <--> others
   // ------------------------
   logic ex_mis_flush;  // flush on misprediction
   logic except_flush;  // flush on exception
@@ -242,6 +268,10 @@ module backend #(
   // -----------
   // Issue queue and issue logic (includes the instruction decoder)
 
+  bp_meta_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_bp_meta;
+  history_ptr_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_history_ptr;
+  ras_checkpoint_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_ras_checkpoint;
+
   issue_stage #(
     .Len5Cfg(Len5Cfg)
   ) u_issue_stage (
@@ -251,13 +281,21 @@ module backend #(
 
     .fetch_mis_flush_o(fetch_mis_flush_o),
 
-    .fetch_valid_i        (fetch_valid_i),
-    .fetch_ready_o        (fetch_ready_o),
-    .fetch_valid_instr_i  (fetch_valid_instr_i),
-    .fetch_pred_i         (fetch_pred_i),
-    .fetch_instr_i        (fetch_instr_i),
-    .fetch_except_raised_i(fetch_except_raised_i),
-    .fetch_except_code_i  (fetch_except_code_i),
+    .fetch_valid_i         (fetch_valid_i),
+    .fetch_ready_o         (fetch_ready_o),
+    .fetch_valid_instr_i   (fetch_valid_instr_i),
+    .fetch_pred_i          (fetch_pred_i),
+    .fetch_cfi_base_i      (fetch_cfi_base_i),
+    .fetch_bp_meta_i       (fetch_bp_meta_i),
+    .fetch_history_ptr_i   (fetch_history_ptr_i),
+    .comm_history_ptr_o    (issue_history_ptr),
+    .comm_bp_meta_o        (issue_bp_meta),
+    .fetch_ras_checkpoint_i(fetch_ras_checkpoint_i),
+    .comm_ras_checkpoint_o (issue_ras_checkpoint),
+    .comm_cfi_id_o         (issue_cfi_id),
+    .fetch_instr_i         (fetch_instr_i),
+    .fetch_except_raised_i (fetch_except_raised_i),
+    .fetch_except_code_i   (fetch_except_code_i),
 
     .int_regstat_valid_o      (il_int_regstat_valid),
     .int_regstat_rs1_busy_i   (int_regstat_il_rs1_busy),
@@ -307,7 +345,6 @@ module backend #(
     .ex_imm_value_o  (issue_ex_imm_value),
     .ex_rob_idx_o    (issue_ex_rob_idx),
     .ex_curr_pc_o    (issue_ex_curr_pc),
-    .ex_pred_target_o(issue_ex_pred_target),
     .ex_pred_taken_o (issue_ex_pred_taken),
 
     .comm_ready_i      (comm_issue_ready),
@@ -371,12 +408,12 @@ module backend #(
     .issue_rs2_value_o(intrf_il_rs2_value)
   );
 
-  // Floating-point register status register
-  // ---------------------------------------
   generate
     if (Len5Cfg.LEN5_D_EN | Len5Cfg.LEN5_F_EN) begin : gen_fp_rf
       logic [Len5Cfg.ISSUE_WIDTH-1:0][Len5Cfg.FLEN-1:0] fp_rs1_value, fp_rs2_value, fp_rs3_value;
-      // FP register status register
+
+      // Floating-point register status register
+      // ---------------------------------------
       fp_regstat #(
         .Len5Cfg(Len5Cfg)
       ) u_fp_regstat (
@@ -417,6 +454,7 @@ module backend #(
         .issue_rs2_value_o(fp_rs2_value),
         .issue_rs3_value_o(fp_rs3_value)
       );
+
       for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_fp_read_values
         assign fprf_il_rs1_value[i] = XLEN'(fp_rs1_value[i]);
         assign fprf_il_rs2_value[i] = XLEN'(fp_rs2_value[i]);
@@ -441,6 +479,23 @@ module backend #(
 
   // Execution units
   // ---------------
+  typedef `LEN5_BRANCH_WRITEBACK_T(rob_idx_t) branch_writeback_t;
+
+  branch_exec_t      branch_exec;
+  branch_writeback_t branch_writeback;
+  cfi_id_t           branch_restart_cfi;
+  logic              retire_valid;
+
+  localparam int unsigned BuWidth = Len5Cfg.BU_ISSUE_WIDTH;
+  localparam int unsigned PcKeyBits = bp_pc_key_bits(Len5Cfg.BP, Len5Cfg.LEN5_MULTIPLE_ISSUES);
+
+  logic                 [BuWidth-1:0]                btq_valid;
+  rob_idx_t             [BuWidth-1:0]                btq_rob;
+  logic                 [BuWidth-1:0][PcKeyBits-1:0] btq_key;
+  fetch_pkg::cfi_kind_t [BuWidth-1:0]                btq_kind;
+  bp_meta_t             [BuWidth-1:0]                btq_meta;
+  history_ptr_t         [BuWidth-1:0]                btq_history_ptr;
+
   exec_stage #(
     .Len5Cfg(Len5Cfg)
   ) u_exec_stage (
@@ -449,13 +504,16 @@ module backend #(
     .mis_flush_i   (ex_mis_flush),
     .except_flush_i(except_flush),
 
-    .fe_pcgen_ready_i (fetch_pcgen_ready_i),
-    .fe_bpu_valid_o   (fetch_bpu_valid_o),
-    .fe_pcgen_valid_o (fetch_pcgen_valid_o),
-    .fe_res_o         (fetch_res_o),
-    .fe_call_confirm_o(fetch_call_confirm_o),
-    .fe_ret_confirm_o (fetch_ret_confirm_o),
-    .fe_link_addr_o   (fetch_link_addr_o),
+    .fe_pcgen_ready_i  (fetch_pcgen_ready_i),
+    .fe_bpu_valid_o    (fetch_bpu_valid_o),
+    .fe_pcgen_valid_o  (fetch_pcgen_valid_o),
+    .fe_restart_cfi_o  (branch_restart_cfi),
+    .branch_exec_o     (branch_exec),
+    .branch_writeback_o(branch_writeback),
+    .fe_res_o          (fetch_res_o),
+    .fe_call_confirm_o (fetch_call_confirm_o),
+    .fe_ret_confirm_o  (fetch_ret_confirm_o),
+    .fe_link_addr_o    (fetch_link_addr_o),
 
     .issue_req_i        (il_ex_req),
     .issue_valid_i      (il_ex_valid),
@@ -468,10 +526,19 @@ module backend #(
     .issue_rs3_i        (issue_ex_rs3),
     .issue_imm_value_i  (issue_ex_imm_value),
     .issue_rob_idx_i    (issue_ex_rob_idx),
+    .issue_cfi_id_i     (issue_cfi_id),
     .issue_curr_pc_i    (issue_ex_curr_pc),
-    .issue_pred_target_i(issue_ex_pred_target),
     .issue_pred_taken_i (issue_ex_pred_taken),
     .issue_mis_o        (ex_issue_mis),
+
+    .issue_bp_meta_i    (issue_bp_meta),
+    .issue_history_ptr_i(issue_history_ptr),
+    .btq_valid_o        (btq_valid),
+    .btq_rob_o          (btq_rob),
+    .btq_key_o          (btq_key),
+    .btq_kind_o         (btq_kind),
+    .btq_meta_o         (btq_meta),
+    .btq_history_ptr_o  (btq_history_ptr),
 
     .cdb_ready_i(cdb_ex_ready),
     .cdb_valid_i(cdb_others_valid),
@@ -510,7 +577,7 @@ module backend #(
     .mem_store_except_code_i  (mem_store_except_code_i)
   );
 
-  // Common Data Bus (CDB)
+  // Common data bus (CDB)
   // ---------------------
   cdb #(
     .Len5Cfg(Len5Cfg)
@@ -529,11 +596,165 @@ module backend #(
     .data_o          (cdb_others_data)
   );
 
+  // ----------------------------
+  // BRANCH RECOVERY AND TRAINING
+  // ----------------------------
+
+  // Frontend recovery
+  // -----------------
+  cfi_id_t except_cfi_cut;
+
+  assign fetch_cfi_restart_o = except_flush || fetch_pcgen_valid_o;
+  assign fetch_cfi_cut_o     = except_flush ? except_cfi_cut : branch_restart_cfi;
+
+`ifndef SYNTHESIS
+  // A squashed branch must never resolve for a reused ROB slot, even at the same PC.
+  cfi_id_t issued_cfi_id[Len5Cfg.ROB_DEPTH];
+
+  always_ff @(posedge clk_i) begin : branch_owner
+    for (int lane = 0; lane < Len5Cfg.ISSUE_WIDTH; lane++) begin
+      if (issue_comm_valid[lane] && comm_issue_ready[lane])
+        issued_cfi_id[comm_issue_rob_tail_idx[lane]] <= issue_cfi_id[lane];
+    end
+  end
+
+  assert property (@(posedge clk_i) disable iff (!rst_ni)
+      branch_exec.valid |-> !ex_mis_flush && u_commit_stage.u_rob.data_valid[branch_exec.rob_idx] &&
+      !u_commit_stage.u_rob.data[branch_exec.rob_idx].res_ready &&
+      u_commit_stage.u_rob.data[branch_exec.rob_idx].instr_pc == u_exec_stage.u_branch_unit.rs_bu_curr_pc &&
+      issued_cfi_id[branch_exec.rob_idx] == u_exec_stage.u_branch_unit.rs_bu_cfi_id);
+`endif
+
+  // Branch training queue
+  // ---------------------
+  if (Len5Cfg.BP.L0_EN || Len5Cfg.BP.L1_EN) begin : gen_btq
+    localparam int unsigned Depth = Len5Cfg.BP.BTQ_DEPTH;
+    localparam logic [1:0] TargetClients = {Len5Cfg.BP.L1_EN, Len5Cfg.BP.L0_EN};
+    localparam bit HasDirection = Len5Cfg.BP.DIR_PRED != len5_config_pkg::BP_OFF;
+    localparam bp_meta_t MetaLayout = '0;
+    localparam int unsigned MetaBits = Len5Cfg.BP.DIR_PRED == len5_config_pkg::BP_TAGE ? $bits(bp_meta_t) :
+        $bits({MetaLayout.l1_valid, MetaLayout.l1_way, MetaLayout.l1_counter, MetaLayout.dir_valid, MetaLayout.dir_counter});
+
+    logic [2:0] train_valid, train_ready;
+
+    assign train_ready          = {bp_dir_train_ready_i, TargetClients[1:0]};
+    assign bp_dir_train_valid_o = train_valid[2];
+
+    // Commit carries the ROB tag through the spill cell. Writeback makes the
+    // BTQ record ready before the ROB can select it for retirement.
+    branch_training_queue #(
+      .Depth        (Depth),
+      .IssueWidth   (BuWidth),
+      .AllocWidth   (Len5Cfg.BP.BTQ_ALLOC_WIDTH),
+      .FetchWidth   (Len5Cfg.LEN5_MULTIPLE_ISSUES),
+      .PcKeyBits    (PcKeyBits),
+      .MetaBits     (MetaBits),
+      .HasExtended  (Len5Cfg.BP.L1_EN && Len5Cfg.BP.EBTB_ENTRIES != 0),
+      .HasDirection (HasDirection),
+      .TargetClients(TargetClients),
+      .ROB_T        (rob_idx_t),
+      .META_T       (bp_meta_t),
+      .PTR_T        (history_ptr_t)
+    ) u_btq (
+      .clk_i              (clk_i),
+      .rst_ni             (rst_ni),
+      .issue_valid_i      (btq_valid),
+      .issue_rob_i        (btq_rob),
+      .issue_key_i        (btq_key),
+      .issue_kind_i       (btq_kind),
+      .issue_meta_i       (btq_meta),
+      .issue_history_ptr_i(btq_history_ptr),
+      .branch_writeback_i (branch_writeback),
+      .observe_valid_i    (retire_valid),
+      .observe_rob_i      (comm_regstat_rob_idx),
+      .flush_i            (ex_mis_flush),
+      .train_valid_o      (train_valid),
+      .train_ready_i      (train_ready),
+      .train_done_i       (train_valid & train_ready),
+      .train_o            (target_train_o),
+      .train_meta_o       (bp_train_meta_o),
+      .train_history_ptr_o(bp_train_history_ptr_o)
+    );
+
+    assign l1_train_valid_o = train_valid[1];
+
+`ifndef SYNTHESIS
+    // The ROB can reuse an index before its previous occupant leaves the commit spill.
+    // Check the originating CFI independently of the queue's state and ROB comparisons.
+    cfi_id_t cfi_id_q[Depth];
+    cfi_id_t retired_cfi_id;
+
+    assert property (@(posedge clk_i) disable iff (!rst_ni)
+        branch_writeback.valid |-> cdb_others_valid && comm_cdb_ready &&
+        cdb_others_data.rob_idx == branch_writeback.rob_idx);
+
+    assign retired_cfi_id = u_commit_stage.safe_cfi_q + 1'b1 +
+        (u_commit_stage.work_retire ? cfi_id_t'(u_commit_stage.work_cfi_count_q) : '0);
+
+    // Check the packed channels against accepted instructions in original issue order.
+    always @(posedge clk_i) begin : check_btq_issue
+      int unsigned channel;
+
+      channel = 0;
+
+      if (rst_ni) begin
+        for (int i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin
+          if (il_ex_valid[i] && ex_issue_ready[i] && issue_ex_assigned_eu[i] == EU_BRANCH_UNIT) begin
+            fetch_pkg::cfi_kind_t expected_kind;
+
+            casez (issue_comm_rob_data[i].instruction)
+              instr_pkg::BEQ, instr_pkg::BNE, instr_pkg::BLT, instr_pkg::BGE,
+              instr_pkg::BLTU, instr_pkg::BGEU: expected_kind = fetch_pkg::CF_BRANCH;
+              instr_pkg::JAL:  expected_kind = fetch_pkg::CF_JAL;
+              instr_pkg::JALR: expected_kind = fetch_pkg::CF_JALR;
+              default:         expected_kind = fetch_pkg::CF_NONE;
+            endcase
+
+            assert (channel < BuWidth && btq_valid[channel]);
+            assert (btq_rob[channel] == comm_issue_rob_tail_idx[i] &&
+                    btq_key[channel] == issue_comm_rob_data[i].instr_pc[ILEN_BIT_SUFF+:PcKeyBits] &&
+                    btq_kind[channel] == expected_kind &&
+                    btq_meta[channel] == issue_bp_meta[i] && btq_history_ptr[channel] == issue_history_ptr[i]);
+
+            channel++;
+          end
+        end
+
+        assert ($countones(btq_valid) == channel);
+      end
+    end
+
+    always_ff @(posedge clk_i) begin : btq_owner
+      for (int lane = 0; lane < BuWidth; lane++) begin
+        if (u_btq.allocated[lane])
+          cfi_id_q[u_btq.allocation_idx[lane]] <= u_exec_stage.rs_cfi_id[EU_BRANCH_UNIT][lane];
+      end
+    end
+
+    for (genvar slot = 0; slot < Depth; slot++) begin : gen_btq_owner_check
+      assert property (@(posedge clk_i) disable iff (!rst_ni)
+          u_btq.resolve_match[slot] |->
+          cfi_id_q[slot] == u_exec_stage.u_branch_unit.u_branch_rs.writeback_cfi_id);
+      assert property (@(posedge clk_i) disable iff (!rst_ni)
+          u_btq.observe_match[slot] |-> u_commit_stage.retire_cfi && cfi_id_q[slot] == retired_cfi_id);
+    end
+`endif
+  end else begin : gen_no_btq
+    logic unused_direction_training;
+
+    assign unused_direction_training = ^{
+      btq_valid, btq_rob, btq_key, btq_kind, btq_meta, btq_history_ptr,
+      bp_dir_train_ready_i, retire_valid, branch_writeback
+    };
+    assign bp_train_meta_o           = '0;
+    assign bp_train_history_ptr_o    = '0;
+    assign bp_dir_train_valid_o      = 1'b0;
+    assign target_train_o            = '0;
+    assign l1_train_valid_o          = 1'b0;
+  end
+
   // ------------
   // COMMIT STAGE
-  // ------------
-
-  // Commit logic
   // ------------
   commit_stage #(
     .Len5Cfg(Len5Cfg)
@@ -541,8 +762,16 @@ module backend #(
     .clk_i (clk_i),
     .rst_ni(rst_ni),
 
-    .ex_mis_flush_o(ex_mis_flush),
-    .except_flush_o(except_flush),
+    .ex_mis_flush_o         (ex_mis_flush),
+    .branch_exec_i          (branch_exec),
+    .issue_ras_checkpoint_i (issue_ras_checkpoint),
+    .retire_valid_o         (retire_valid),
+    .safe_frontier_o        (fetch_safe_frontier_o),
+    .except_cfi_cut_o       (except_cfi_cut),
+    .history_resolve_o      (fetch_history_resolve_o),
+    .restore_history_ptr_o  (fetch_restore_history_ptr_o),
+    .restore_ras_checkpoint_o(fetch_restore_ras_checkpoint_o),
+    .except_flush_o         (except_flush),
 
     .fe_ready_i        (fetch_pcgen_ready_i),
     .fe_except_raised_o(fetch_except_raised_o),
@@ -594,9 +823,9 @@ module backend #(
     .csr_rd_idx_o     (comm_csr_rd_idx)
   );
 
-  // ----
-  // CSRS
-  // ----
+  // ----------------------------
+  // CONTROL AND STATUS REGISTERS
+  // ----------------------------
   csrs #(
     .Len5Cfg(Len5Cfg)
   ) u_csrs (
@@ -620,12 +849,12 @@ module backend #(
     .priv_mode_o  (csr_il_priv_mode)
   );
 
-
   // -----------------
   // OUTPUT EVALUATION
   // -----------------
 
-  // Fetch stage and memory flush
+  // Fetch and memory flush
+  // ----------------------
   assign fetch_except_flush_o = except_flush;
   assign mem_load_flush_o     = ex_mis_flush;
 

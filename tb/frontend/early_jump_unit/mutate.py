@@ -23,7 +23,7 @@ def main():
     args=p.parse_args()
     if args.jobs<1:p.error('jobs must be positive')
     binary=args.binary.resolve()
-    files={name:ROOT/'rtl/frontend'/name for name in ['early_jump_unit.sv','ras.sv']}
+    files={name:ROOT/'rtl/frontend/branch-pred'/name for name in ['fetch_prediction_unit.sv','bp_ras.sv']}
     originals={name:path.read_bytes() for name,path in files.items()}
     config=configuration(); config['fingerprint']=fingerprint(config)
     args.output.mkdir(parents=True,exist_ok=True)
@@ -37,47 +37,49 @@ def main():
     before=baseline('original-before')
     # All edits are applied to private copies. Count guards prevent accidental edits at changed sites.
     mutations=[
-        ('missed-jal','03','EJ01','early_jump_unit.sv','JAL[OPCODE_LEN-1:0]',"7'b0000000",4),
-        ('false-positive-call','07','EJ08','early_jump_unit.sv',
-         'instr_i[i].j.opcode == JAL[OPCODE_LEN-1:0] && instr_i[i].j.rd == 5\'b00001',
-         "instr_i[i].j.rd == 5'b00001",1),
-        ('wrong-immediate-sign','04','EJ03','early_jump_unit.sv',
-         'instr_i[jump_location].j.imm20,',"1'b0,",1),
-        ('wrong-lane-selection','11','EJ02','early_jump_unit.sv',
-         'int i = Len5Cfg.LEN5_MULTIPLE_ISSUES - 1; i >= 0; i--','int i = 0; i < Len5Cfg.LEN5_MULTIPLE_ISSUES; i++',1),
-        ('wrong-jal-base','03','EJ03','early_jump_unit.sv',
-         'early_jump_base = mem_if_pred_i[jump_location].pc;',"early_jump_base = mem_if_pred_i[jump_location].pc + 64'd4;",1),
-        ('predicted-call-not-pushed','14','RA02','early_jump_unit.sv',
-         'ras_push = instr_valid_i & issue_ready_i;','ras_push = instr_valid_i & issue_ready_i & target_valid;',1),
-        ('suppressed-return-not-popped','14','RA02','early_jump_unit.sv',
-         'ras_pop  = instr_valid_i & issue_ready_i;','ras_pop  = instr_valid_i & issue_ready_i & target_valid;',1),
-        ('redundant-return-correction','14','EJ05','early_jump_unit.sv',
-         'ras_addr_valid && !return_pred_correct',
-         'ras_addr_valid',1),
-        ('push-while-stalled','21','RA04','early_jump_unit.sv',
-         'ras_push = instr_valid_i & issue_ready_i;','ras_push = instr_valid_i;',1),
-        ('wrong-confirmed-link','16','RA01','ras.sv',
-         '= res_link_addr_i;',"= res_link_addr_i + 64'd4;",2),
-        ('missing-restoration','19','RA08','ras.sv',
-         'ras_valid_q <= ras_valid_confirmed_d;','ras_valid_q <= ras_valid_q;',1),
-        ('old-confirmation-restoration','20','RA10','ras.sv',
-         'ras_valid_q <= ras_valid_confirmed_d;\n      ras_addr_q  <= ras_addr_confirmed_d;',
-         'ras_valid_q <= ras_valid_confirmed_q;\n      ras_addr_q  <= ras_addr_confirmed_q;',1),
-        ('wrong-return-target','15','RA03','early_jump_unit.sv',
-         'early_jump_offs = ras_addr;',"early_jump_offs = ras_addr + 64'd4;",1),
-        ('silent-ordinary-push','07','EJ08','early_jump_unit.sv',
-         "default: begin\n        ras_push = 1'b0;\n        ras_pop  = 1'b0;",
-         "default: begin\n        ras_push = instr_valid_i & issue_ready_i & (instr_i[0].raw[11:7] == 5'b00001);\n        ras_pop  = 1'b0;",1),
-        ('forbidden-x5-push','03','EJ08','early_jump_unit.sv',
-         "== 5'b00001", "inside {5'b00001, 5'b00101}",2),
-        ('wrong-metadata-target','13','EJ06','early_jump_unit.sv',
-         '? early_jump_target_i :','? (early_jump_target_i + 64\'d4) :',1),
+        ('missed-jal','03','EJ01','fetch_prediction_unit.sv','instr_pkg::JAL:  decoded_kind = CF_JAL;',
+         'instr_pkg::JAL:  decoded_kind = CF_NONE;',1),
+        ('false-positive-call','06','EJ08','fetch_prediction_unit.sv','default:         decoded_kind = CF_NONE;',
+         "default: decoded_kind = instr_i[i].i.rd == 5'd1 ? CF_JAL : CF_NONE;",1),
+        ('wrong-immediate-sign','04','EJ03','fetch_prediction_unit.sv','selected_instr.j.imm20, selected_instr.j.imm19,',
+         "1'b0, selected_instr.j.imm19,",1),
+        ('wrong-lane-selection','11','EJ02','fetch_prediction_unit.sv',
+         ".lines_i(exit_candidate)", ".lines_i({<<{exit_candidate}})",1),
+        ('wrong-jal-base','03','EJ03','fetch_prediction_unit.sv',
+         "add_base = selected ? selected_pc : bundle_pc_i;", "add_base = selected ? selected_pc + 64'd4 : bundle_pc_i;",1),
+        ('predicted-call-not-pushed','14','RA02','fetch_prediction_unit.sv',
+         'selected && !(direct && bad_target) ?', 'selected && !(direct && bad_target) && !(direct && steering_i.first_taken) ?',1),
+        ('suppressed-return-not-popped','14','RA02','fetch_prediction_unit.sv',
+         'selected && !(direct && bad_target) ?', 'selected && !(direct && bad_target) && !(indirect && use_ras && !changed) ?',1),
+        ('redundant-return-correction','14','EJ05','fetch_prediction_unit.sv',
+         'instr_valid_i && changed;', 'instr_valid_i && (changed || use_ras);',1),
+        ('push-while-stalled','21','RA04','fetch_prediction_unit.sv',
+         'instr_valid_i && issue_ready_i && action != RAS_NONE;', 'instr_valid_i && action != RAS_NONE;',1),
+        ('wrong-confirmed-link','16','RA01','bp_ras.sv', 'address: restore_checkpoint_i.top,',
+         "address: restore_checkpoint_i.top + 64'd4,",1),
+        ('missing-restoration','19','RA08','bp_ras.sv',
+         "valid: restore_checkpoint_i.top_valid && restore_checkpoint_i.count != '0,",
+         "valid: restore_checkpoint_i.top_valid && restore_checkpoint_i.count == '0,",1),
+        ('old-confirmation-restoration','20','RA10','bp_ras.sv',
+         "assign restored_top = '{\n    address: restore_checkpoint_i.top,",
+         "logic unused_saved_top;\n  assign unused_saved_top = ^restore_checkpoint_i.top;\n"
+         "  assign restored_top = '{\n    address: cells_q[sp_q].address,",1),
+        ('wrong-return-target','15','RA03','fetch_prediction_unit.sv',
+         "assign ras_target = ras_top & ~addr_t'(1);",
+         "assign ras_target = (ras_top & ~addr_t'(1)) + addr_t'(ILEN_BYTE);",1),
+        ('silent-ordinary-push','07','EJ08','fetch_prediction_unit.sv',
+         'assign action = selected && !(direct && bad_target) ? selected_action : RAS_NONE;',
+         'assign action = selected && !(direct && bad_target) ? selected_action : RAS_PUSH;',1),
+        ('missed-x5-push','03','EJ08','fetch_prediction_unit.sv', 'selected_instr.i.rd inside {RAS_LINK_REGS};',
+         'selected_instr.i.rd == RAS_LINK_REGS[0];',1),
+        ('wrong-metadata-target','14','EJ07','fetch_prediction_unit.sv',
+         "indirect ? candidate_target[XLEN-1:ILEN_BIT_SUFF] : '0",
+         "indirect ? candidate_target[XLEN-1:ILEN_BIT_SUFF] + 1'b1 : '0",1),
     ]
     exclusions=[]
     if config['bundle_instructions']==1:
         mutations=[m for m in mutations if m[0]!='wrong-lane-selection']
         exclusions.append(dict(mutation='wrong-lane-selection',reason='one lane: reverse priority is equivalent'))
-        mutations=[(name,scenario,req,file,old.replace('instr_i[i]','instr_i[0]'),new.replace('instr_i[i]','instr_i[0]'),count) for name,scenario,req,file,old,new,count in mutations]
     if args.only:
         selected=set(args.only.split(','))
         if not selected <= {m[0] for m in mutations}: p.error('unknown or configuration-excluded mutation name')

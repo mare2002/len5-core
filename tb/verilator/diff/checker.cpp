@@ -542,14 +542,25 @@ void Checker::confirm(const Ptr &p, Stamp t) {
         }
     }
 }
-void Checker::commit(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rd, bool write,
-                     uint64_t value, bool exception, Stamp t, bool fp_write) {
+void Checker::transfer_to_commit(uint32_t rob, Stamp t) {
     auto p = active(rob, t, Stage::commit);
     if (!p)
         return;
+    commit_pending_.push_back(p);
+    active_rob_.erase(rob);
+}
+
+void Checker::commit(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rd, bool write,
+                     uint64_t value, bool exception, Stamp t, bool fp_write) {
+    if (commit_pending_.empty()) {
+        compare({}, Stage::commit, Field::identity, 1, 0, t, true);
+        return;
+    }
+    auto p = commit_pending_.front();
+    commit_pending_.pop_front();
+    compare(p, Stage::commit, Field::identity, p->rob_idx, rob, t, true);
     p->committed = true;
     p->commit_stamp = t;
-    active_rob_.erase(rob); // Exactly the requested active-ROB lifetime; no generations.
     ++committed_count_;
     last_progress_ = t;
     event(p, Stage::commit, Field::completion, 1, 1, t, false, true);
@@ -635,8 +646,9 @@ void Checker::squash(const Ptr &p, Stamp t) {
         compare(p, Stage::recovery, Field::unauthorized_store, 0, 1, t, true);
     p->squashed = true;
     ++squashed_count_;
-    if (p->rob_idx != no_index)
-        active_rob_.erase(p->rob_idx);
+    auto live_owner = active_rob_.find(p->rob_idx);
+    if (live_owner != active_rob_.end() && live_owner->second == p)
+        active_rob_.erase(live_owner);
     if (p->load_idx != no_index)
         loads_.erase(p->load_idx);
     if (p->store_idx != no_index)
@@ -663,7 +675,8 @@ void Checker::flush_frontend(Stamp t) {
     prune();
 }
 void Checker::flush_backend(Stamp t) {
-    std::vector<Ptr> victims;
+    std::vector<Ptr> victims(commit_pending_.begin(), commit_pending_.end());
+    commit_pending_.clear();
     for (auto &[rob, p] : active_rob_)
         victims.push_back(p);
     for (auto &p : victims)
@@ -792,7 +805,7 @@ void Checker::report() {
                                : "incomplete")
       << ",\n  \"reason\": " << quote(stop_reason_) << ",\n  \"committed\": " << committed_count_
       << ",\n  \"checkpoints\": " << checkpoint_count_
-      << ",\n  \"active_at_exit\": " << active_rob_.size()
+      << ",\n  \"active_at_exit\": " << active_count()
       << ",\n  \"deferred_next_pc_pending\": " << pending_next_pc
       << ",\n  \"pending_stores\": " << stores_.size()
       << ",\n  \"out_of_order_commits\": " << out_of_order_commits_

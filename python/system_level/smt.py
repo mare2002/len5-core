@@ -95,6 +95,8 @@ class SMT:
                     thread_0=counts[0], thread_1=counts[1], next_priority=self.dispatch_priority)
 
     def commit(self, flushing: list[bool]) -> list[int]:
+        if self.core.block_prf:
+            return [thread.retire() for thread in self.threads]
         if self.core.rob.unbounded:
             if self.core.ideal_blocks:
                 retired = [thread.retire() for thread in self.threads]
@@ -152,14 +154,16 @@ class SMT:
         blocks = [t.blocks for t in self.threads]
         recovering = [bool(b.reclaim) or cycle < t.redirect_until for t, b in zip(self.threads, blocks)]
         flushed, merged = [0, 0], [0, 0]
+        flush_limit = 1 if self.core.block_prf else limit(config["flushing"]["width"])
+        merge_limit = 1 if self.core.block_prf else limit(config["merging"]["width"])
         for tid in (self.flush_priority, 1 - self.flush_priority):
-            flushed[tid] = blocks[tid].flush(cycle, limit(config["flushing"]["width"]) - sum(flushed))
+            flushed[tid] = blocks[tid].flush(cycle, flush_limit - sum(flushed))
         if flushed[self.flush_priority]:
             self.flush_priority = 1 - self.flush_priority
         before = sum(t.stats.samples["merge_candidates"].total for t in self.threads)
         for tid in (self.merge_priority, 1 - self.merge_priority):
             if not recovering[tid] or config["flushing"]["allow_unaffected_merges"]:
-                width = None if self.core.ideal_blocks else limit(config["merging"]["width"]) - sum(merged)
+                width = None if self.core.ideal_blocks else merge_limit - sum(merged)
                 merged[tid] = blocks[tid].merge(cycle, width)
             else:
                 blocks[tid].stats.samples["merge_candidates"].add(0)
@@ -167,8 +171,13 @@ class SMT:
             self.merge_priority = 1 - self.merge_priority
         self.stats.samples["merge_candidates"].add(sum(t.stats.samples["merge_candidates"].total
                                                       for t in self.threads) - before)
-        for thread in self.threads:
-            thread.publish_blocks()
+        budget = self.core.commit_width if self.core.block_prf else None
+        for tid in (self.commit_priority, 1 - self.commit_priority):
+            thread = self.threads[tid]
+            thread.publish_blocks(budget if isinstance(budget, int) else None)
+            if budget is not None and thread.blocks.published_groups:
+                budget -= thread.blocks.published_groups
+                self.commit_priority = 1 - tid
         for name, histogram, count in (("merge", "merges_per_cycle", sum(merged)),
                                        ("flush", "flushes_per_cycle", sum(flushed))):
             self.stats.samples[name + "_operations_per_cycle"].add(count)
@@ -219,8 +228,8 @@ class SMT:
         if self.pool is not None:
             shared["block_occupancy"].add(sum(group is not None for group in self.pool))
             shared["flush_backlog"].add(sum(len(t.blocks.reclaim) for t in self.threads))
-            for bank, name in (("x", "integer"), ("f", "fp")):
-                shared[name + "_prf_occupancy"].add(sum(t.blocks.prf.occupancy(bank) for t in self.threads))
+            for bank, name in core.blocks.prf.resources:
+                shared[name + "_occupancy"].add(sum(t.blocks.prf.occupancy(bank) for t in self.threads))
 
     def step(self) -> None:
         core = self.core
@@ -257,6 +266,11 @@ class SMT:
                 thread.stats.samples["fetch_throughput"].add(thread.frontend.step(core.cycle))
             for tid in order:
                 self.threads[tid].frontend.train(core.cycle)
+            for thread in self.threads:
+                thread.frontend.admit_training()
+                tage = thread.frontend.predictors.tage
+                if tage and tage.spec.get("defer_aging"):
+                    tage.age(core.cycle, thread.stats.counts)
         self.observe(retired, broadcasts, issued)
         for tid, thread in enumerate(self.threads):
             if self.pool is not None:
@@ -331,7 +345,10 @@ class SMT:
             per_thread.append(row)
             for name, count in thread.stats.counts.items():
                 if name not in shared_counts and name != "smt_priority_cycles":
-                    combined.counts[name] += count
+                    if name == "tage_training_broadcast_max_entries":
+                        combined.counts[name] = max(combined.counts[name], count)
+                    else:
+                        combined.counts[name] += count
             for name, sample in thread.stats.samples.items():
                 if name not in shared_samples:
                     total = combined.samples[name]

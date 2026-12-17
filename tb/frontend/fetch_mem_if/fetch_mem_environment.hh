@@ -11,6 +11,7 @@ class Environment {
     uint64_t next_id_=1,epoch_=0;
     bool in_reset_=false;
     std::unordered_set<uint64_t> accepted_ids_;
+    std::deque<Offer> reserved_;
     std::deque<PhysicalRequest> pending_;
     std::deque<PhysicalRequest> answered_;
     std::optional<std::pair<uint64_t,Payload>> held_response_;
@@ -21,7 +22,7 @@ public:
     uint64_t allocate() { return next_id_++; }
     uint64_t epoch() const { return epoch_; }
     unsigned outstanding() const { return pending_.size(); }
-    bool empty() const { return pending_.empty() && answered_.empty(); }
+    bool empty() const { return reserved_.empty() && pending_.empty() && answered_.empty(); }
     bool branch_context() const { return branch_context_; }
     bool exception_context() const { return exception_context_; }
     bool early_context() const;

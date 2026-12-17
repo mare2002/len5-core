@@ -53,6 +53,7 @@ Config read_configuration(const std::string &executable) {
     c.hlen = number("hlen");
     c.btb_bits = number("btb_bits");
     c.initial = number("initial");
+    c.drain_on_flush = number("drain_on_flush") != 0;
     c.ras_depth = number("ras_depth");
     c.iq = number("iq");
     c.rob = number("rob");

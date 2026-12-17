@@ -1,9 +1,10 @@
 """Count modeled state bits under an explicit register and checkpoint layout."""
 
 
-from .config import (IDEAL_ARCHITECTURES, INTEGER_UNITS, UNLIMITED, WRAPPER_ARCHITECTURES, commit_architecture,
+from .config import (BLOCK_PRF, IDEAL_ARCHITECTURES, INTEGER_UNITS, UNLIMITED, WRAPPER_ARCHITECTURES, commit_architecture,
                      variant_config)
 from .unified import result_slots, station_capacity
+from .predictor_hardware import btq_target_layout_bits, geometry, ledger
 
 
 def index_bits(entries: int) -> int:
@@ -39,7 +40,26 @@ def estimate(config: dict, architecture: str, threads: int | None = None) -> dic
     common = 2 + 2 + 1 + 5 + 5 + 3 + 2 + 2 + 5 + pc
     sizes = {"mapping_bits_per_block": 0, "ownership_bits_per_block": 0, "mapping_bits": 0,
              "ownership_bits": 0, "checkpoint_bits": 0}
-    if architecture != "basic_block_ooo_commit":
+    if architecture == BLOCK_PRF:
+        block = config["basic_block"]
+        count = block["max_active_blocks"]
+        b_index = index_bits(count)
+        physical = block["registers"]["unified_physical"]
+        p_index = index_bits(physical)
+        cdb = config["simulation"]["cdb_width"] or config["simulation"]["dispatch_width"]
+        sb_index = index_bits(config["memory"]["store_buffer_capacity"])
+        sizes.update(
+            rob_bits=threads * rob_entries * (common + p_index + b_index + 1),
+            register_file_bits=threads * physical * value_bits,
+            prf_free_pending_bits=threads * physical * (2 + rob_index),
+            writeback_bits=cdb * (value_bits + p_index + rob_index + tid + 2),
+            mapping_bits_per_block=63 * p_index, ownership_bits_per_block=63,
+            mapping_bits=count * 63 * p_index, ownership_bits=count * 63,
+            confirmed_map_bits=threads * 63 * p_index,
+            checkpoint_bits=count * (pc + 2 * sb_index + 6),
+            additional_control_bits=count * (2 * b_index + index_bits(rob_entries + 1) + tid + 6)
+            + threads * (rob_entries + 2 * rob_index + 3 * b_index + 2))
+    elif architecture != "basic_block_ooo_commit":
         len5 = architecture == "len5_ooo_commit"
         commit_width = config["simulation"]["commit_width"] or config["simulation"]["dispatch_width"]
         sizes.update(rob_bits=threads * rob_entries * (common + value_bits + 3 * len5),
@@ -107,6 +127,18 @@ def estimate(config: dict, architecture: str, threads: int | None = None) -> dic
         sizes["unified_completion_buffer_bits"] = slots * (
             widths["integer_width"] + rob_index + tid + age_bits + 5)
         sizes["additional_control_bits"] += 5 if architecture == "basic_block_ooo_commit" else 3
+    if config["frontend"]["compact_transport"]:
+        g = geometry(config)
+        if g is None:
+            return {"rob_bits": sizes["rob_bits"], "total_bits": None, "total_bytes": None}
+        for item in ledger(config, g, btq_target_layout_bits(config), "selected").values():
+            if item.group == "branch_rs":
+                continue  # Already covered by the generic station model.
+            per_thread = (item.group in ("frontend", "btq", "history", "ras", "recovery")
+                          or config["frontend"]["smt_predictors"] != "shared")
+            key = item.group + "_bits"
+            bits = item.bits + (item.count * item.width if item.sram else 0)
+            sizes[key] = sizes.get(key, 0) + bits * (threads if per_thread else 1)
     sizes["total_bits"] = sum(value for key, value in sizes.items() if not key.endswith("_per_block"))
     sizes["total_bytes"] = (sizes["total_bits"] + 7) // 8
     if architecture == "basic_block_ooo_commit":

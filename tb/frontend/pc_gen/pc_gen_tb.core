@@ -105,7 +105,7 @@ targets:
         make_options:
         - OBJCACHE=
         - CXX=/usr/bin/g++
-        - -j4
+        - -j1
         - OPT_FAST=-O2
         - OPT_GLOBAL=-O2
         - CXXFLAGS+=-std=c++17

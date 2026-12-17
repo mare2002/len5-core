@@ -29,8 +29,10 @@ def sources():
     paths.update((ROOT/'rtl/packages').glob('*.svh'))
     paths.update([ROOT/'rtl/packages.core', ROOT/'rtl/misc/packages-waivers.vlt',
                   ROOT/'scripts/gen-memory-map.py', ROOT/'scripts/sim/config-args.sh', ROOT/'tb/config/len5_config_probe.sv', ROOT/'tb/tb_bare.sv', ROOT/'tb/packages/tb_config_pkg.sv',
-                  ROOT/'rtl/frontend/early_jump_unit.sv', ROOT/'rtl/frontend/ras.sv',
-                  ROOT/'rtl/common/prio_enc.sv', ROOT/'tb/verilator/verilator-common.core', ROOT/'rtl/frontend.core', ROOT/'rtl/common.core',
+                  ROOT/'tb/packages/tb_fetch_pkg.sv', ROOT/'tb/packages/tb_fetch_pkg.core',
+                  ROOT/'rtl/frontend/branch-pred/fetch_target_encoder.sv', ROOT/'rtl/frontend/branch-pred/fetch_prediction_unit.sv', ROOT/'rtl/frontend/branch-pred/bp_ras.sv',
+                  ROOT/'rtl/common/prio_enc.sv', ROOT/'rtl/common/prio_enc_multi.sv',
+                  ROOT/'tb/verilator/verilator-common.core', ROOT/'rtl/frontend.core', ROOT/'rtl/common.core',
                   ROOT/'tb/verilator/tb_macros.cpp', ROOT/'tb/verilator/tb_macros.hh',
                   ROOT/'tb/frontend/pc_gen/pc_gen_model.cpp', ROOT/'tb/frontend/pc_gen/pc_gen_model.hh',
                   ROOT/'tb/frontend/pc_gen/configuration.py', ROOT/'scripts/sim/check-early-jump.sh'])

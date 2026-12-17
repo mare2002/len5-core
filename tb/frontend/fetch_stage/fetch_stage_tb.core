@@ -7,7 +7,9 @@ filesets:
     depend:
     - polito:len5:common
     - polito:len5:frontend
+    - polito:len5:tb-fetch-pkg
     files:
+    - ../../memory/sram_1r1w.sv
     - fetch_stage_tb.sv
     file_type: systemVerilogSource
   harness:
@@ -125,7 +127,7 @@ targets:
         make_options:
         - OBJCACHE=
         - CXX=/usr/bin/g++
-        - -j4
+        - -j1
         - OPT_FAST=-O2
         - OPT_GLOBAL=-O2
         - CXXFLAGS+=-std=c++17

@@ -25,6 +25,7 @@ class Entry:
     ready_since: int
     version: Version | None = None
     physical: tuple[str, int] | None = None
+    write_enabled: bool = False
     checkpoint: dict[Register, Version] | None = None
     valid: bool = True
     done: bool = False

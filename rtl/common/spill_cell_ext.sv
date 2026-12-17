@@ -20,8 +20,9 @@
 // and lower the output ready for the upstream hardware in the next cycle.
 
 module spill_cell_ext #(
-  parameter type DATA_T = logic,
-  parameter bit  SKIP   = 1'b0
+  parameter type DATA_T   = logic,
+  parameter bit  SKIP     = 1'b0,
+  parameter type BUFFER_T = DATA_T  // low payload bits visible while buffered
 ) (
   // Clock, reset, and flush
   input logic clk_i,
@@ -35,12 +36,15 @@ module spill_cell_ext #(
   output logic ready_o,  // to upstream hardware
 
   // Input and output data
-  input  DATA_T data_i,
-  output DATA_T data_o,
-  output logic  buff_full_o,  // also the spill cell buffer is full
-  output DATA_T buff_data_o   // spill cell buffer data
+  input  DATA_T   data_i,
+  output DATA_T   data_o,
+  output logic    buff_full_o,  // also the spill cell buffer is full
+  output BUFFER_T buff_data_o  // spill cell buffer data
 );
-  // Bypass internal logic
+
+  // -----------------
+  // SPILL CELL BYPASS
+  // -----------------
   generate
     if (SKIP) begin : gen_skip_cell_gen
       assign valid_o     = valid_i;
@@ -49,16 +53,19 @@ module spill_cell_ext #(
       assign buff_full_o = 1'b0;
       assign buff_data_o = '0;
     end else begin : gen_spill_cell_gen
+
       // ----------------
       // INTERNAL SIGNALS
       // ----------------
 
       // Control signals
+      // ---------------
       logic  a_en;
       logic  b_en;
       logic  b_sel;
 
       // Register data
+      // -------------
       logic  buff_full;
       DATA_T a_data_q;
       DATA_T b_data_q;
@@ -66,7 +73,6 @@ module spill_cell_ext #(
       // ------------
       // CONTROL UNIT
       // ------------
-
       spill_cell_ext_cu u_spill_cell_cu (
         .clk_i      (clk_i),
         .rst_ni     (rst_ni),
@@ -86,23 +92,26 @@ module spill_cell_ext #(
       // --------
 
       // Register A
+      // ----------
       always_ff @(posedge clk_i or negedge rst_ni) begin : reg_a
         if (!rst_ni) a_data_q <= '0;
         else if (a_en) a_data_q <= data_i;
       end
 
       // Register B
+      // ----------
       always_ff @(posedge clk_i or negedge rst_ni) begin : reg_b
         if (!rst_ni) b_data_q <= '0;
         else if (b_en) b_data_q <= data_i;
       end
 
-      // Output MUX
+      // Output selection
+      // ----------------
       assign data_o      = (b_sel) ? b_data_q : a_data_q;
 
       // Output data
       assign buff_full_o = buff_full;
-      assign buff_data_o = (b_sel) ? a_data_q : b_data_q;
+      assign buff_data_o = (b_sel) ? BUFFER_T'(a_data_q) : BUFFER_T'(b_data_q);
     end
   endgenerate
 endmodule

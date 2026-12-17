@@ -31,7 +31,7 @@ module rs_alloc_fifo #(
   localparam int unsigned FpuPayloadWidth = expipe_pkg::FPU_CTL_LEN + csr_pkg::FCSR_FRM_LEN + Len5Cfg.ROB_IDX_LEN,
   localparam int unsigned BranchPayloadWidth = $bits(
       expipe_pkg::branch_ctl_t
-  ) + 3 * len5_pkg::XLEN + Len5Cfg.ROB_IDX_LEN + 1,
+  ) + 2 * len5_pkg::XLEN + Len5Cfg.ROB_IDX_LEN + Len5Cfg.CFI_ID_BITS + 1,
   localparam int unsigned MemoryPayloadWidth = $bits(
       expipe_pkg::ldst_width_t
   ) + len5_pkg::XLEN + Len5Cfg.ROB_IDX_LEN,
@@ -57,13 +57,23 @@ module rs_alloc_fifo #(
   input  logic                                cdb_valid_i,
   input  cdb_data_t                           cdb_data_i
 );
+
+  // ------------
+  // FIFO CONTROL
+  // ------------
+
+  // Allocation control
+  // ------------------
   // A cached store survives flush, so its allocation data must not be overwritten.
   localparam bit IsLsu = EU == expipe_pkg::EU_LSU;
+
   logic alloc_enable;
+
   assign alloc_enable = IsLsu ? !flush_i : 1'b1;
 
   if (!USE_FIFO) begin : gen_bypass
     logic unused_inputs;
+
     assign unused_inputs = ^{clk_i, rst_ni, cdb_valid_i, cdb_data_i};
 
     assign ready_o       = ready_i;
@@ -72,24 +82,32 @@ module rs_alloc_fifo #(
     assign operands_o    = operands_i;
   end else begin : gen_fifo
     logic unused_cdb_fields;
+
     assign unused_cdb_fields = ^{cdb_data_i.except_raised, cdb_data_i.except_code, cdb_data_i.flags};
 
     localparam int unsigned PtrWidth = FIFO_DEPTH > 1 ? $clog2(FIFO_DEPTH) : 1;
+
     typedef logic [PtrWidth-1:0] ptr_t;
+
     ptr_t head_idx, tail_idx;
     ptr_t read_idx[WIDTH], write_idx[WIDTH];
     logic [FIFO_DEPTH-1:0] data_valid, entry_push, entry_pop;
     logic [WIDTH-1:0] push_en, pop_en;
     payload_t [FIFO_DEPTH-1:0] payload_q;
     op_data_t [FIFO_DEPTH-1:0][OPERANDS-1:0] operands_q, operands_fwd;
+
     typedef logic [$clog2(WIDTH+1)-1:0] count_t;
+
     count_t push_count, pop_count;
     logic unused_push_empty, unused_pop_empty;
 
+    // FIFO slots
+    // ----------
     // Truncated addition wraps at FIFO_DEPTH; a depth-one queue always addresses entry zero.
     for (genvar i = 0; i < WIDTH; i++) begin : gen_slots
       assign read_idx[i]  = FIFO_DEPTH == 1 ? '0 : head_idx + ptr_t'(i);
       assign write_idx[i] = FIFO_DEPTH == 1 ? '0 : tail_idx + ptr_t'(i);
+
       if (i < FIFO_DEPTH) begin : gen_active
         assign ready_o[i]    = !data_valid[write_idx[i]];
         assign valid_o[i]    = data_valid[read_idx[i]] && alloc_enable;
@@ -97,6 +115,7 @@ module rs_alloc_fifo #(
         assign operands_o[i] = operands_fwd[read_idx[i]];
       end else begin : gen_unused
         logic unused_inputs;
+
         assign unused_inputs = ^{valid_i[i], ready_i[i], payload_i[i], operands_i[i]};
         assign ready_o[i]    = 1'b0;
         assign valid_o[i]    = 1'b0;
@@ -104,6 +123,9 @@ module rs_alloc_fifo #(
         assign operands_o[i] = '0;
       end
     end
+
+    // Push and pop
+    // ------------
     assign push_en = valid_i & ready_o;
     assign pop_en  = valid_o & ready_i;
 
@@ -116,6 +138,7 @@ module rs_alloc_fifo #(
       .cnt_o  (push_count),
       .empty_o(unused_push_empty)
     );
+
     lzc #(
       .WIDTH(WIDTH + 1),
       .MODE (1'b0)
@@ -128,15 +151,23 @@ module rs_alloc_fifo #(
     always_comb begin : transfer_demux
       entry_push = '0;
       entry_pop  = '0;
+
       for (int i = 0; i < WIDTH; i++) begin
         if (push_en[i]) entry_push[write_idx[i]] = 1'b1;
         if (pop_en[i]) entry_pop[read_idx[i]] = 1'b1;
       end
     end
 
+    // -------------
+    // FIFO DATAPATH
+    // -------------
+
+    // Operand forwarding
+    // ------------------
     // Forward directly to outgoing allocations as well as retaining wakeups in storage.
     always_comb begin : stored_forwarding
       operands_fwd = operands_q;
+
       for (int i = 0; i < FIFO_DEPTH; i++) begin
         for (int j = 0; j < OPERANDS; j++) begin
           if (data_valid[i] && cdb_valid_i && !operands_q[i][j].ready &&
@@ -148,6 +179,8 @@ module rs_alloc_fifo #(
       end
     end
 
+    // FIFO update
+    // -----------
     always_ff @(posedge clk_i or negedge rst_ni) begin : update
       if (!rst_ni) begin
         head_idx   <= '0;
@@ -165,6 +198,7 @@ module rs_alloc_fifo #(
         tail_idx   <= FIFO_DEPTH == 1 ? '0 : tail_idx + ptr_t'(push_count);
         data_valid <= (data_valid & ~entry_pop) | entry_push;
         operands_q <= operands_fwd;
+
         for (int i = 0; i < WIDTH; i++) begin
           if (push_en[i]) begin
             payload_q[write_idx[i]]  <= payload_i[i];
@@ -174,6 +208,9 @@ module rs_alloc_fifo #(
       end
     end
 
+    // ----------
+    // ASSERTIONS
+    // ----------
 `ifndef SYNTHESIS
     always_ff @(posedge clk_i) begin : queue_checks
       if (rst_ni && !flush_i) begin
