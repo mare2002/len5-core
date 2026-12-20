@@ -12,7 +12,8 @@ from random import Random
 from typing import NamedTuple
 from weakref import WeakSet
 
-from .config import UNLIMITED, limit
+from .config import EXIT_BTB_SCORES, UNLIMITED, limit
+from .predictor_hardware import exit_ways
 from .tage_training import RecentTaggedWrites, TaggedWrite, TrainingMetadata
 
 
@@ -93,7 +94,7 @@ class Bypass:
 
 
 class Assoc:
-    """Set-associative tagged storage with LRU, tree-PLRU, FIFO or random replacement."""
+    """Set-associative tagged storage with LRU, tree-PLRU, FIFO, score, hash or random replacement."""
 
     def __init__(self, sets: int | str, ways: int | str, policy: str, rng: Random):
         self.unbounded = UNLIMITED in (sets, ways)
@@ -126,18 +127,28 @@ class Assoc:
                 node, low, high = (2 * node + right, mid if right else low, high if right else mid)
             self.state[index] = bits
 
-    def _victim(self, index: int, line: list) -> int:
+    def _victim(self, index: int, line: list, tag: int, tag_bits: int) -> int:
         free = next((way for way, item in enumerate(line) if item is None), None)
         if free is not None:
             return free
         if self.policy == "lru":
             return self.state[index][0]
-        if self.policy == "fifo":
+        if self.policy in ("fifo", "score"):
             way = self.state[index]
+            if self.policy == "score":
+                # Single-exit scores live beside the tags. Rotate ties from the FIFO pointer.
+                scores = [next(iter(row.values())).counter for _, row in line]
+                way = min(range(self.ways), key=lambda i: (scores[i], (i - way) % self.ways))
             self.state[index] = (way + 1) % self.ways
             return way
         if self.policy == "random":
             return self.rng.randrange(self.ways)
+        if self.policy == "hash":
+            # Fold the incoming and all resident tags at the live directory.
+            tags = tag
+            for resident, _ in line:
+                tags = tags << tag_bits | resident
+            return fold(tags, tag_bits * (self.ways + 1), index_bits(self.ways))
         bits, node, low, high = self.state[index], 1, 0, self.ways
         while high - low > 1 and node < self.ways:
             mid = (low + high) // 2
@@ -212,6 +223,7 @@ class BTB:
         self.granule = granule
         self.block_bytes = block_bytes
         self.layout = spec.get("layout", "per_slot")
+        self.training = spec.get("training", "counter")
         self.split = spec.get("split_target", False)
         self.per_bundle = spec["organization"] == "per_bundle"
         self.tag_bits = spec["tag_bits"]
@@ -229,6 +241,7 @@ class BTB:
         self.insert = 0
         self.cycle = -1
         self.old_rows: dict = {}
+        self.old_plru: dict = {}
         self.old_extended: dict = {}
         self.reads: Counter = Counter()
         self.writes: Counter = Counter()
@@ -270,6 +283,7 @@ class BTB:
         if cycle != self.cycle:
             self.cycle = cycle
             self.old_rows.clear()
+            self.old_plru.clear()
             self.old_extended.clear()
             self.reads.clear()
             self.writes.clear()
@@ -313,6 +327,8 @@ class BTB:
             if entry is None:
                 continue
             if index not in self.old_rows:
+                if cycle is not None and self.snapshot_counters and self.store.policy == "plru":
+                    self.old_plru.setdefault(index, self.store.state[index])
                 self.store._touch(index, way)
             if entry.diagnostic_key is not None and entry.diagnostic_key != self.address(source):
                 start = "interior" if request % self.block_bytes else "aligned"
@@ -347,7 +363,8 @@ class BTB:
                     target = (resident.payload << 13) | (entry.target << 2)
             else:
                 target = (pc + entry.target) & mask(64)
-            hits[-1] = BTBHit(entry.kind, target, entry.kind != "branch" or entry.counter >= self.counter_mid,
+            taken = self.training != "counter" or entry.kind != "branch" or entry.counter >= self.counter_mid
+            hits[-1] = BTBHit(entry.kind, target, taken,
                               way, entry.counter, entry.extended, entry.cfi or entry.kind, source_alias,
                               entry.always_taken)
         return hits, rejected
@@ -373,7 +390,7 @@ class BTB:
             # Slot and type live with the directory for training admission.
             occupant = line[way][1].get(slot) if existing else None
             matching = occupant is not None and (occupant.cfi or occupant.kind) == (cfi or kind)
-            if not taken and not matching:
+            if not taken and (not matching or (self.training == "taken" and not self.bias_filter)):
                 stats[name + "_ignored_not_taken"] += 1
                 return
         delta = displacement(pc, target)
@@ -398,12 +415,55 @@ class BTB:
 
         if cycle is not None:
             self.old_rows.setdefault(index, list(line))
+            # The synchronous training port wins a same-set PLRU collision in either call order.
+            if index in self.old_plru:
+                self.store.state[index] = self.old_plru.pop(index)
         line = self.store._line(index)
         if not existing:
-            way = self.store._victim(index, line)
+            way = self.store._victim(index, line, tag, self.tag_bits)
         row = line[way][1].copy() if existing else {}
         coord = (index, way, slot)
         prior = row.get(slot)
+        if self.training != "counter":
+            initial, maximum = EXIT_BTB_SCORES[self.training]
+            score = initial
+            if not usable:
+                self.delete(source)
+                stats[name + "_invalidations"] += 1
+                return
+            if row:
+                old_slot, old = next(iter(row.items()))
+                # A later exit need not penalize the earlier branch a second time after its NT.
+                if self.training in ("dominant", "guard", "fast_nt") and slot > old_slot:
+                    stats[name + "_retained"] += 1
+                    return
+                changed = self.level == "l0" and old.target != delta
+                if not taken or not matching or (self.training == "xs" and changed):
+                    penalty = 1
+                    if (self.training == "early" and slot < old_slot) or (self.training == "fast_nt" and not taken):
+                        penalty = 2
+                    if self.training == "jump" and kind != "branch":
+                        penalty = maximum
+                    if self.training == "taken" and not taken:
+                        penalty = 0  # Update the separately enabled bias flag only.
+                    left = old.counter - penalty
+                    if left > 0:
+                        # Directory only. Never read the L1 payload or republish a displaced EBTB word.
+                        row[old_slot] = replace(old, counter=left, always_taken=old.always_taken and taken)
+                        line[way] = tag, row
+                        stats[name + "_retained"] += 1
+                        return
+                    if not taken or self.training == "xs":
+                        self.delete(source)
+                        stats[name + "_invalidations"] += 1
+                        return
+                elif changed:
+                    # L0 offsets are registers. L1 always refreshes the payload without a second read.
+                    score = old.counter - 1 if old.counter > 1 else initial
+                    stats[name + "_changed_targets"] += 1
+                else:
+                    score = min(maximum, old.counter + 1)
+        stats[name + "_payload_writes"] += 1
         if self.snapshot_counters:
             stats[f"l1_way_writes:{way}"] += 1
         if self.snapshot_counters and not single:
@@ -435,7 +495,11 @@ class BTB:
                 payload = (delta >> 2) & mask(11)
             elif far:
                 payload = (target >> 2) & mask(11) if self.split else 0
-            row[slot] = BTBEntry(kind, payload, counter if kind == "branch" or self.layout == "per_slot" else self.counter_mid,
+            if self.training != "counter":
+                counter = score
+            elif kind != "branch" and self.layout != "per_slot":
+                counter = self.counter_mid
+            row[slot] = BTBEntry(kind, payload, counter,
                                  far, cfi, medium,
                                  self.bias_filter and kind == "branch" and taken and
                                  (not matching or prior.always_taken), self.address(source))
@@ -705,6 +769,17 @@ class TAGE:
         self.two = spec.get("record_mode") == "two"
         self.positive = spec.get("positive")
         self.sequence = spec.get("sequence")
+        self.rules = spec.get("training") or {}
+        self.visibility = self.rules.get("visibility", "snapshot")
+        self.live = self.visibility != "snapshot"
+        self.fresh = self.visibility in ("strict", "context")
+        self.live_base = self.fresh or self.visibility in ("all", "reselect") or self.rules.get("base") == "register"
+        self.experiment = spec.get("experiment") or {}
+        self.sc = None
+        if spec.get("corrector"):
+            from .statistical import Corrector
+            self.sc = Corrector(spec["corrector"])
+        self.suffix_preference = 0
         self.fold_pc = (self.positive or self.sequence or {}).get("fold", False)
         self.agree = bool(self.sequence and self.sequence["agree"])
         self.transition = bool(self.sequence and self.sequence["transition"])
@@ -722,9 +797,18 @@ class TAGE:
         self.storage: list[dict] = [{} for _ in self.tables]
         sizes = spec.get("tag_group_size", 1)
         self.groups = sizes if isinstance(sizes, list) else [sizes] * len(self.tables)
-        self.next_age = [t["entries"] + 2048 if isinstance(t["entries"], int) else inf for t in self.tables]
+        self.age_periods = [128 if self.rules.get("age") == "fast" or
+                            (self.rules.get("age") == "tail" and t["history_length"] >= 32)
+                            else 2048 for t in self.tables]
+        self.next_age = [t["entries"] + period if isinstance(t["entries"], int) else inf
+                         for t, period in zip(self.tables, self.age_periods)]
         self.age_steps = [0] * len(self.tables)
+        self.pressure = [0] * len(self.tables) if self.experiment.get("pressure") else None
         self.busy = set()
+        # Simulation-only witness for checking joined SC/TAGE write masks.
+        self.join_rows = {} if self.sc and self.sc.join else None
+        self.victim_rule = self.experiment.get("victim")
+        self.next_way = [dict() for _ in self.tables] if self.victim_rule == "pointer" else None
         self.valid = [0] * len(self.tables)
         self.ports = Ports(spec)
         self.policy = spec.get("training_policy")
@@ -732,16 +816,19 @@ class TAGE:
         self.records = 1 if self.single else self.columns
         if self.packed:
             self.records = spec["exit_tage_ways"]
-            self.empty_row = (None,) * self.records
+            self.bank_records = exit_ways(spec)
+            self.empty_rows = [(None,) * n for n in self.bank_records]
             self.guards = WeakSet()
             self.origins = {}  # Diagnostic alias shadow, never consulted by training.
         if self.two:
             self.records = 2
             self.groups = [2] * len(self.tables)
+        if not self.packed:
+            self.bank_records = [self.records] * len(self.tables)
         self.bypass = Bypass(spec["bypass_entries"]) if self.policy is None else None
         self.recent = None
         self.training_queues = []
-        if self.policy in ("tage_buffer", "btq_hybrid"):
+        if not self.live and self.policy in ("tage_buffer", "btq_hybrid"):
             depth = spec.get("training_buffer_depth") or 2
             self.recent = RecentTaggedWrites(len(self.tables), depth, refresh_on_hit=self.policy == "btq_hybrid")
         self.allocation_rng = Random(0)
@@ -768,6 +855,25 @@ class TAGE:
             bundle = address if start else address // self.columns
             tag_bits = spec["tag_bits"]
             row_key = bundle ^ (bundle >> bits) if self.fold_pc else bundle
+            if (perm := self.experiment.get("index")):
+                if perm == "spread" or (perm == "deep" and table >= 3):
+                    row_key ^= bundle >> (bits+1)
+                elif perm == "stride":
+                    row_key ^= (bundle>>3) ^ (bundle>>(bits+2))
+                elif perm == "swizzle":
+                    row_key = ((bundle << 3) ^ (bundle >> max(0,bits-3)) ^ (bundle >> (bits+1)))
+            if table == 3 and (mode := self.experiment.get("hash", "original")) != "original":
+                lo, hi = history & 255, history >> 8 & 255
+                row = (row_key ^ lo ^ hi) & mask(bits)
+                if mode == "upper":
+                    folded = hi
+                elif mode == "independent":
+                    # Multiply by x modulo x^8+x^4+x^3+x+1. With lo^hi
+                    # as row, no two different 16-bit histories map alike.
+                    folded = lo ^ ((hi<<1)&255) ^ (27 if hi&128 else 0)
+                else:
+                    folded = lo ^ (hi>>1) ^ ((hi&1)<<7)
+                return row, ((bundle>>bits)^folded) & mask(tag_bits)
             return ((row_key ^ fold(history, length, bits)) & mask(bits),
                     ((bundle >> bits) ^ fold(history, length, tag_bits)) & mask(tag_bits))
         index = (address ^ (address >> bits) ^ fold(history, length, bits)) % spec["entries"]
@@ -776,7 +882,7 @@ class TAGE:
         return index, tag
 
     def begin_bundle(self) -> None:
-        if self.rtl_compatible:
+        if self.rtl_compatible and not self.fresh:
             self.allocation_mask = (self.allocation_mask >> 1) ^ (0xfa if self.allocation_mask & 1 else 0)
 
     def midpoint(self, bank: int | None) -> int:
@@ -787,11 +893,35 @@ class TAGE:
     def taken(self, counter: int, bank: int | None = None) -> bool:
         return counter >= self.midpoint(bank)
 
-    @staticmethod
-    def _victim(ways):
+    def _victim(self, ways, bank=None, row=None, tag=None, pc=None):
         empty = next((i for i, entry in enumerate(ways) if entry is None), None)
         if empty is not None:
             return empty
+        if len(ways)>1 and self.victim_rule:
+            # Rotate equal-U candidates. No update on speculative demand.
+            if self.next_way is not None:
+                start = self.next_way[bank].get(row,0)
+            elif self.victim_rule == "pc":
+                start = (pc>>2) ^ (pc>>5) ^ (pc>>9)
+            elif self.victim_rule == "tag":
+                start = tag ^ (tag>>3)
+            else:
+                start = self.allocation_mask >> bank
+            start %= len(ways)
+            available = [(start+k)%len(ways) for k in range(len(ways))
+                         if not ways[(start+k)%len(ways)].useful]
+            if not available:
+                return start
+            if self.victim_rule == "slot":
+                # Partition pressure with existing slot metadata. Prefer
+                # transient entries from overrepresented physical exits.
+                return max(available, key=lambda i: sum(e.tag.slot==ways[i].tag.slot for e in ways))
+            if self.victim_rule == "rank":
+                return min(available,key=lambda i: self._exit_confidence(ways[i].counter))
+            return available[0]
+        if self.spec.get("exit_tage_victim") == "weak":
+            return min((i for i, entry in enumerate(ways) if not entry.useful),
+                       key=lambda i: self._exit_confidence(ways[i].counter), default=0)
         return next((i for i, entry in enumerate(ways) if not entry.useful), 0)
 
     def read_rows(self, fetch_pc, history, cycle):
@@ -809,7 +939,8 @@ class TAGE:
                         rows.distinct |= 1 << bank
                 # One row read. A matching tag, even an ineligible exit, precludes allocation.
                 readable = cycle is None or cycle > spec["entries"]
-                ways = self.storage[bank].get(row, self.empty_row) if readable else self.empty_row
+                empty = self.empty_rows[bank]
+                ways = self.storage[bank].get(row, empty) if readable else empty
                 if self.slot_tagged:
                     rows.append((row, tag, tuple(replace(e) if e else None for e in ways)))
                     rows.conflicts += bool(any(ways) and all(not e or e.tag.tag != tag for e in ways))
@@ -824,7 +955,7 @@ class TAGE:
                     rows.aliases += self.origins.get((bank, row, way), origin) != origin
                 else:
                     rows.conflicts += any(ways)
-                    way = self._victim(ways)
+                    way = self._victim(ways,bank,row,tag,fetch_pc)
                 rows.origins.append(origin)
                 rows.ways.append(way)
                 rows.append((row, tag, replace(ways[way]) if ways[way] else None))
@@ -840,7 +971,8 @@ class TAGE:
             if not self.slot_tagged:
                 rows.guard.watched = tuple((way, bool(e and e.tag.tag == tag))
                                            for way, (_, tag, e) in zip(rows.ways, rows))
-            self.guards.add(rows.guard)
+            if not self.fresh:
+                self.guards.add(rows.guard)
         return rows
 
     def eligible_exit(self, entry, tag, bim):
@@ -905,6 +1037,30 @@ class TAGE:
 
         return sorted(hits, key=priority)
 
+    def _exit_bank(self, eligible, rows, stats, allocation_mask):
+        admit = self.experiment.get("admit")
+        if admit == "fixed":
+            # Deterministic skip mask from already available lookup tags.
+            allocation_mask = sum((tag & 1) << i for i,(_,tag,_) in enumerate(rows))
+        if admit in ("empty","weak","avoid"):
+            preferred = [i for i in eligible if rows[i][2] is None or (
+                admit!="empty" and self._exit_confidence(rows[i][2].counter)==1)]
+            if preferred or admit=="avoid":
+                eligible = preferred
+        if admit == "skip3" and len(eligible)>1:
+            eligible = [i for i in eligible if i!=3]
+        allocation = self._masked_bank(eligible, allocation_mask)
+        if self.rules.get("allocate") == "short" and eligible:
+            allocation = eligible[0]
+        if self.transition and allocation is not None and not rows.distinct & (1 << allocation):
+            # A shorter constant suffix cannot distinguish positions in a run.
+            # Save just one victim, exactly like the ordinary allocation path.
+            better = next((i for i in eligible if i > allocation and rows.distinct & (1 << i)), None)
+            if better is not None:
+                allocation = better
+                stats["sequence_transition_redirects"] += 1
+        return allocation
+
     def predict_exit(self, rows, bim, stats):
         """One prediction per request. BIM maps active conditional slots to saved counter reads."""
         hits, saved, locations = [], [], []
@@ -951,14 +1107,9 @@ class TAGE:
         if self.packed:
             eligible = [i for i in eligible if not saved[i] or saved[i][0].tag != locations[i][1]]
             extra = dict(guard=rows.guard, origins=rows.origins)
-        allocation = self._masked_bank(eligible)
-        if self.transition and allocation is not None and not rows.distinct & (1 << allocation):
-            # A shorter constant suffix cannot distinguish positions in a run.
-            # Save just one victim, exactly like the ordinary allocation path.
-            better = next((i for i in eligible if i > allocation and rows.distinct & (1 << i)), None)
-            if better is not None:
-                allocation = better
-                stats["sequence_transition_redirects"] += 1
+        allocation = self._exit_bank(eligible, rows, stats, self.allocation_mask)
+        if self.live:
+            extra["mask"] = self.allocation_mask
         if self.positive and self.positive["base"] and 0 in eligible:
             allocation = 0
         use_alt = False
@@ -987,6 +1138,15 @@ class TAGE:
             # A row installation invalidates the allocation/clear guard. Only
             # a match bit per bank is needed to exclude existing contexts.
             rows.guard.original_tags = tuple(e[0] if e else None for e in saved)
+            if self.sc:
+                # Combinational, consumed before packing the selected lane.
+                extra["sc_hits"] = tuple((saved[i][0].slot, saved[i][1]) for i in hits)
+                if self.sc.project:
+                    extra["sc_project"] = tuple((e[0].slot,e[1]) for i,e in enumerate(saved)
+                        if e and (self.sc.mode=="untagged" or not ((e[0].tag^locations[i][1])&3)))
+            if self.experiment.get("u") in ("raw", "bounds", "common"):
+                peer = saved[hits[-2]] if len(hits)>1 else None
+                extra["peer"] = (peer[0].slot, peer[1]>=0) if peer else None
             extra["matched"] = sum(1 << i for i, e in enumerate(saved)
                                    if e and e[0].tag == locations[i][1])
             keep = (provider, extra.get("alternate_bank"))
@@ -1095,8 +1255,9 @@ class TAGE:
                 meta["allocation"] = self._choose_candidate(eligible, self.allocation_rng)
         return prediction, meta
 
-    def _masked_bank(self, eligible):
-        masked = [bank for bank in eligible if self.allocation_mask & (1 << bank)]
+    def _masked_bank(self, eligible, allocation_mask=None):
+        bits = self.allocation_mask if allocation_mask is None else allocation_mask
+        masked = [bank for bank in eligible if bits & (1 << bank)]
         return next(iter(masked or eligible), None)
 
     def _candidates(self, provider, saved: list) -> list[int]:
@@ -1149,11 +1310,18 @@ class TAGE:
             counter = min(2 * mid - 1, entry.counter + 1) if taken else max(0, entry.counter - 1)
         return TageEntry(entry.tag, counter, useful), alt_step
 
+    def _partial_credit(self, meta):
+        if self.rules.get("incremental") and meta["provider"] is not None:
+            return meta["slot"] < meta["saved"][meta["provider"]][0].slot
+        return False
+
     def train(self, meta: dict, taken: bool, stats: Counter, histograms: dict,
               training: TrainingMetadata | None = None) -> None:
-        if self.exit and not (taken or meta["prediction"] or meta["slot"] == meta.get("last_slot")):
-            # Earlier NT records have already trained BIM. Only the deciding BTQ head trains the row.
-            return
+        if self.exit and not (taken or meta.get("sc_stop", meta["prediction"]) or meta["slot"] == meta.get("last_slot")):
+            # Optional per-branch ablation. Never reinforce an unobserved exit itself.
+            if not self._partial_credit(meta):
+                return
+            stats["exit_partial_updates"] += 1
         provider = meta["provider"]
         histograms["tage_provider"]["base" if provider is None else f"t{provider}"] += 1
         stats["tage_alt_used"] += meta["used_alt"]
@@ -1200,7 +1368,12 @@ class TAGE:
 
     def _exit_correction(self, meta, taken):
         """Weak initial C for a proven mistake at this BTQ slot, or None if unproven."""
-        if meta["prediction"] == taken:
+        if "reselected" in meta or "sc_stop" in meta:
+            # A later recomputed exit is unknown after a false taken cut.
+            winner = meta["winner"]
+            if (taken and winner == meta["slot"]) or (not taken and (winner is None or winner > meta["slot"])):
+                return None
+        elif meta["prediction"] == taken:
             return None
         if taken:
             if self.positive and meta["provider"] is not None:
@@ -1225,9 +1398,12 @@ class TAGE:
 
     def training_banks(self, meta: dict, taken: bool) -> set[int]:
         provider = meta["provider"]
-        if self.exit and not taken and not meta["prediction"] and (
+        if self.live or self.rules.get("exception") in ("suffix", "free", "adaptive"):
+            # One safe BTQ head, deferred maintenance. Victim may only be known at service.
+            return set(range(len(self.tables)))
+        if self.exit and not taken and not meta.get("sc_stop", meta["prediction"]) and (
                 meta["slot"] != meta.get("last_slot") or (self.nt_mode == "taken_only" and not self.positive)):
-            return set()
+            return {provider} if self._partial_credit(meta) else set()
         banks = {provider} if provider is not None else set()
         if "alternate_bank" in meta:
             banks.add(meta["alternate_bank"])
@@ -1254,15 +1430,19 @@ class TAGE:
                 rows = self.tables[bank]["entries"]
                 step = self.age_steps[bank] if deferred else (cycle - rows) // 2048 - 1
                 plane, row = divmod(step, rows)
-                self.next_age[bank] = cycle + 2048
+                self.next_age[bank] = cycle + self.age_periods[bank]
+                if self.pressure is not None:
+                    self.pressure[bank] = 0
                 self.age_steps[bank] += 1
                 clear = 1 << (plane % self.useful_bits[bank])
-                for column in range(0, self.records, self.groups[bank]):
+                for column in range(0, self.bank_records[bank], self.groups[bank]):
                     self._tagged_write(TaggedWrite(bank, row, column, useful_mask=clear), stats, physical=False)
                 stats["tage_training_aging_writes"] += 1
                 stats["tage_training_writes"] += 1
                 stats["tage_training_usefulness_only_writes"] += 1
         self.busy.clear()
+        if self.join_rows is not None:
+            self.join_rows.clear()
         return aging
 
     def _age_usefulness(self, stats: Counter) -> None:
@@ -1297,7 +1477,7 @@ class TAGE:
             return None
         bank, row, column = location
         if self.packed:
-            return self.storage[bank].get(row, self.empty_row)[column]
+            return self.storage[bank].get(row, self.empty_rows[bank])[column]
         if self.groups[bank] > 1:
             group = self.storage[bank].get((row, column // self.groups[bank]))
             if self.two and group:
@@ -1346,7 +1526,68 @@ class TAGE:
                 state.forward(replace(sibling, column=slot, tag=tag, counter=None))
         stats["tage_training_resolved_by_buffer"] += len(before - self._diagnose(state, allocation))
 
-    def prepare_training(self, meta: dict, stats: Counter) -> TrainingMetadata:
+    def live_training(self, meta, pc, history, bim, stats):
+        """Re-read at authorized service. The saved guard follows identity, never C/U."""
+        provider = meta["provider"]
+        if self.visibility == "split":
+            # V/tag/slot in SRAM. Both identities still come from the original lookup.
+            state = self._snapshot(meta)
+            for loc in (state.provider, state.candidate):
+                if loc is None or meta["guard"].stale & (1 << loc[0]):
+                    continue
+                e = self._resident(loc)
+                stats["live_cu_reads"] += 1
+                if loc == state.provider:
+                    state.counter, state.useful = e.counter, e.useful
+                else:
+                    state.candidate_useful = e.useful if e else 0
+            return meta, state
+        rows = self.read_rows(pc, history, None)
+        stats["live_tag_reads"] += len(rows)
+        if self.visibility == "reselect":
+            # Same predictor priority, current proposals. Eligibility was captured before cutting.
+            fresh = self.predict_exit(rows, bim, Counter())
+            stats["live_changed_provider"] += provider != fresh["provider"]
+            stats["live_changed_choice"] += meta["winner"] != fresh["winner"]
+            stats["live_changed_alternate"] += meta["alternate_exit"] != fresh["alternate_exit"]
+            fresh.update(reselected=True, prediction=meta["prediction"], slot=meta["slot"], bim=meta["bim"])
+            provider = fresh["provider"]
+        else:
+            fresh = dict(meta, guard=rows.guard, origins=rows.origins, matched=0)
+        # Match and U are current. Even an ineligible matching tag forbids a duplicate.
+        eligible, locations, saved = [], [], []
+        for i, (row, tag, e) in enumerate(rows):
+            locations.append(((row, rows.ways[i]), tag))
+            saved.append((e.tag, e.counter, e.useful) if e else None)
+            if e and e.tag.tag == tag:
+                fresh["matched"] |= 1 << i
+            elif (provider is None or i > provider) and (not e or not e.useful):
+                eligible.append(i)
+        rows.guard.original_tags = tuple(e[0] if e else None for e in saved)
+        candidate = self._exit_bank(eligible, rows, stats, meta["mask"])
+        stats["live_changed_victim"] += candidate != meta["allocation"]
+        fresh.update(locations=locations, allocation=candidate, saved=saved, victim_u=0)
+        killed = False
+        if provider is not None and self.visibility != "reselect":
+            killed = bool(meta["guard"].stale & (1 << provider))
+            if killed:
+                # A sticky kill disambiguates even A -> B -> A with identical bits.
+                saved[provider] = meta["saved"][provider]
+                locations[provider] = meta["locations"][provider]
+                rows.guard.stale |= 1 << provider
+                rows.guard.reasons[provider] = "identity"
+            else:
+                old = meta["saved"][provider]
+                now = saved[provider]
+                assert now and old[0] == now[0] and (old[1] < 0) == (now[1] < 0)
+                stats["live_changed_cu"] += now[1:] != old[1:]
+        state = self._snapshot(fresh)
+        state.replaced = killed
+        return fresh, state
+
+    def prepare_training(self, meta: dict, stats: Counter) -> TrainingMetadata | None:
+        if self.live:
+            return None
         state = self._snapshot(meta)
         stale = self._diagnose(state)
         stats["tage_training_stale_at_insertion"] += bool(stale)
@@ -1431,6 +1672,8 @@ class TAGE:
     def _stale_row(self, bank, row, way, cause):
         # The precise guard follows a matched way. Allocation misses still snoop
         # every install in the row, including a duplicate in a different way.
+        if self.live and cause in ("bypass", "maintenance"):
+            return
         precise = self.spec.get("exit_tage_precise_guard")
         for guard in self.guards:
             if guard.indices[bank] != row:
@@ -1452,22 +1695,28 @@ class TAGE:
         key = row, column
         if self.packed:
             assert not physical or bank not in self.busy, "two Exit TAGE writes in one cycle"
-            recent = self.recent.banks[bank]
+            recent = self.recent.banks[bank] if self.recent is not None else None
             if install or write.invalidates_exit or write.tag is None:
                 cause = "install" if install else "invalidate" if write.invalidates_exit else "maintenance"
                 self._stale_row(bank, row, column, cause)
-            if write.tag is not None and key not in recent and len(recent) == self.recent.depth:
+            if recent is not None and write.tag is not None and key not in recent and len(recent) == self.recent.depth:
                 self._stale_row(bank, *next(iter(recent)), "bypass")
-            if self.spec.get("exit_tage_precise_guard"):
+            if not self.live and self.spec.get("exit_tage_precise_guard"):
                 for guard in self.guards:
                     if guard.indices[bank] == row and guard.watched[bank][0] == column:
                         guard.dirty |= 1 << bank
 
         if physical and self.spec.get("defer_aging"):
+            if self.join_rows is not None:
+                assert bank not in self.join_rows or self.join_rows[bank] == row
+                self.join_rows[bank] = row
             self.busy.add(bank)
         if self.packed:
             # Apply a way mask or a U-plane mask. No old payload is returned to the trainer.
-            ways = table.setdefault(row, list(self.empty_row))
+            if install and self.next_way is not None and self.bank_records[bank]>1:
+                self.next_way[bank][row]=(column+1)%self.bank_records[bank]
+                stats["exit_victim_rotations"] += 1
+            ways = table.setdefault(row, list(self.empty_rows[bank]))
             old = ways[column]
             if write.tag is None:
                 if old:
@@ -1567,15 +1816,45 @@ class TAGE:
         return None if self._exit_confidence(c) == 1 else c + (1 if c < 0 else -1)
 
     def _update_exit(self, meta, state, taken, correction, stats):
-        correct, delta = self._exit_feedback(meta, state, taken)
+        partial = not taken and not meta.get("sc_stop", meta["prediction"]) and meta["slot"] != meta.get("last_slot")
+        if partial:
+            assert self._partial_credit(meta)
+            correct, delta = True, 0
+        else:
+            correct, delta = self._exit_feedback(meta, state, taken)
         if correct is None:
             stats["exit_unknown_provider"] += 1
             return False
+        if not partial and (rule := self.experiment.get("u")):
+            from .statistical import usefulness
+            delta = usefulness(rule, meta, (state.provider_tag.slot, state.counter>=0), taken, delta)
+        if self.experiment.get("probation") and delta>0 and self._exit_confidence(state.counter)==1:
+            delta = 0
         useful = min(3, max(0, state.useful + delta))
         confidence = self._exit_confidence(state.counter)
-        exhausted = not correct and confidence == 1
         counter = self._next_confidence(state.counter, correct)
         tag = state.provider_tag
+        utility = None if partial else self.rules.get("utility")
+        if utility == "whole":
+            # Score a composite exit only when the suffix is known.
+            delta = 0
+            if taken or meta["slot"] == meta["last_slot"]:
+                actual = meta["slot"] if taken else None
+                delta = int(meta["winner"] == actual) - int(meta["alternate_exit"] == actual)
+            useful = min(3, max(0, state.useful + delta))
+        elif utility == "retain":
+            useful = min(3, state.useful + 1) if correct else max(0, state.useful - 1)
+        elif utility == "decay" and not correct:
+            useful = max(0, state.useful - 1)
+        if not correct:
+            penalty = self.rules.get("penalty")
+            if penalty == "reserve" and state.useful and state.candidate is not None and correction is not None:
+                # Spend a useful credit on a longer-history exception before moving C.
+                counter, useful = state.counter, state.useful - 1
+                stats["exit_reserved"] += 1
+            elif counter is not None and penalty == ("late" if taken and meta["slot"] <= tag.slot else "early"):
+                counter = self._next_confidence(counter, False)
+        exhausted = counter is None
         # The deciding BTQ record proves its whole preceding prefix. No outcome
         # from a later recovery request is carried across this boundary.
         retarget = (self.spec.get("exit_tage_extend_prefix", False) and correct and
@@ -1590,12 +1869,32 @@ class TAGE:
             retarget = True
             correction = 0 if taken else -1
             stats["sequence_deepened"] += 1
+        expand = self.rules.get("expand", "none")
+        if (correct and state.counter < 0 and meta["slot"] > tag.slot and
+                (meta.get("promote") or expand in ("both", "carry", "fresh") or expand == ("taken" if taken else "nt")
+                 or (expand == "guarded" and confidence < 3 and not useful))):
+            retarget = True
+            correction = 0 if taken else -1
+            if expand == "carry" and confidence >= 3:
+                correction = 1 if taken else -2
+            if expand == "fresh":
+                useful = 0
         if not correct and correction is not None:
             policy = self.spec.get("exit_tage_retarget_policy", "conservative")
             early = self.packed and state.useful == 0 and (
                 policy == "aggressive" or (policy == "balanced" and confidence <= 2))
             retarget = exhausted or early
+        if retarget and not correct and self.rules.get("exception") == "protect" and meta.get("can_install"):
+            # Keep the existing sign weak. Spend the write on a more specific exception.
+            stats["exit_protected"] += 1
+            retarget = False
+            exhausted = False
+            counter = -1 if state.counter < 0 else 0
         if retarget:
+            if correct:
+                stats["compatible_promotion" if taken else "compatible_extension"] += 1
+            elif utility == "reset" or self.experiment.get("retarget_u"):
+                useful = 0
             if self.packed:
                 self._stale_row(*state.provider, "retarget")
                 if not correct:
@@ -1608,6 +1907,10 @@ class TAGE:
             counter = None
             useful = 0
             stats["exit_invalidations"] += 1
+        stats[f"u_change:{state.useful}:{useful}"] += 1
+        if self.rules.get("silent") and not retarget and (counter, useful) == (state.counter, state.useful):
+            stats["exit_silent"] += 1
+            return False
         self._tagged_write(TaggedWrite(*state.provider, tag, counter, useful, 3), stats)
         stats["tage_training_provider_updates"] += 1
         return retarget
@@ -1616,13 +1919,19 @@ class TAGE:
         stats["tage_training_operations"] += 1
         correction = self._exit_correction(meta, taken) if self.exit else None
         wrong = correction is not None if self.exit else meta["prediction"] != taken
-        candidate = wrong and state.candidate is not None
+        exception = self.rules.get("exception")
+        extra = (exception in ("free", "adaptive") and taken and state.provider is not None
+                 and state.counter < 0 and meta["slot"] > state.provider_tag.slot)
+        check_victim = (wrong or extra) and state.candidate is not None
+        candidate = wrong and check_victim
         if self.exit:
-            self._choose_feedback(meta, taken, stats)
+            deciding = taken or meta.get("sc_stop", meta["prediction"]) or meta["slot"] == meta.get("last_slot")
+            if deciding:
+                self._choose_feedback(meta, taken, stats)
             if wrong and state.candidate is None:
                 stats["exit_no_candidate"] += 1
-        if self.policy == "tage_buffer":
-            self._forward_recent(state, stats, candidate)
+        if self.policy == "tage_buffer" and not self.live:
+            self._forward_recent(state, stats, check_victim)
         stale = meta["guard"].stale if self.packed else 0
         if state.provider and stale & (1 << state.provider[0]):
             state.replaced = True
@@ -1630,9 +1939,9 @@ class TAGE:
             # A same-slot sign change is also a new prediction, even on a bypass hit.
             original = meta["saved"][state.provider[0]][1]
             state.replaced |= (state.counter < 0) != (original < 0)
-        hazards = self._diagnose(state, candidate)
+        hazards = self._diagnose(state, check_victim)
         provider_now = self._resident(state.provider)
-        resident = self._resident(state.candidate) if candidate else None
+        resident = self._resident(state.candidate) if check_victim else None
         stats["tage_training_provider_replacement_hazards"] += (
             state.provider is not None and (provider_now is None or provider_now.tag != state.provider_tag))
         stats["tage_training_allocation_conflicts"] += bool(resident and resident.useful)
@@ -1640,6 +1949,8 @@ class TAGE:
         stats["tage_training_stale_usefulness_operands"] += "useful" in hazards
         stats["tage_training_stale_unresolved_at_training"] += bool(state.insertion_hazards & hazards)
         stats["tage_training_unresolved_hazards"] += bool(hazards)
+        can_install = (state.candidate is not None and not state.candidate_useful
+                       and not stale & (1 << state.candidate[0]))
         if state.provider is not None:
             if state.replaced:
                 stats["tage_training_suppressed_provider_updates"] += 1
@@ -1658,19 +1969,54 @@ class TAGE:
                         effect = "unchanged"
                     stats["exit_suppressed_effect:" + effect] += 1
             elif self.exit:
-                if not state.useful and "alternate_bank" in meta:
+                if deciding and not state.useful and "alternate_bank" in meta:
                     self._train_alternate(meta, taken, stats)
                 stats["tage_training_incorrect_provider_writes"] += "tag" in hazards
                 # Slot-local feedback cannot transfer another slot into the
                 # provider. Weaken this proposal and learn the taken slot separately.
                 replacement = None if self.slot_proposals else correction
+                if exception == "protect":
+                    meta = dict(meta, can_install=can_install)
+                if (exception in ("suffix", "free", "adaptive") and taken and state.counter < 0
+                        and meta["slot"] > state.provider_tag.slot):
+                    stats["exit_compatible_seen"] += 1
+                    if exception == "adaptive" and self.suffix_preference > 0:
+                        # Feedback from later positive proposals tracks suffix stability globally.
+                        meta = dict(meta, promote=True)
+                    elif can_install and (wrong or exception != "suffix"):
+                        stats["exit_suffix_correct_path" if not wrong else "exit_suffix_error"] += 1
+                        candidate, correction = True, 0
+                if exception == "adaptive" and state.counter >= 0 and deciding:
+                    outcome, _ = self._exit_feedback(meta, state, taken)
+                    if outcome is not None:
+                        self.suffix_preference = max(-8, min(7, self.suffix_preference + (1 if outcome else -1)))
                 if self._update_exit(meta, state, taken, replacement, stats):
-                    return
+                    if exception != "fork" or not candidate:
+                        return
+                    fork = self.experiment.get("fork")
+                    if fork and state.candidate[0]>=4:
+                        # Only a conclusive alternative can spare a long-history
+                        # install. Ending at an observed NT is not fall-through.
+                        end = meta["slot"] if taken else None
+                        complete = taken or meta["slot"]==meta.get("last_slot")
+                        if (fork=="deep" or (fork=="except" and complete and meta["alternate_exit"]==end)
+                                or (fork=="confirmed" and not complete)
+                                or (fork=="rescue" and complete and meta.get("sc_exit",8)==end)):
+                            stats["exit_fork_spared"] += 1
+                            return
+                    stats["exit_forked"] += 1
             else:
                 bank = state.provider[0]
                 prediction = meta["prediction"] if self.rtl_compatible else None
+                if self.experiment.get("u") == "raw":
+                    prediction = self.taken(meta["saved"][bank][1], bank)
                 entry, step = self._provider_update(TageEntry(state.provider_tag, state.counter, state.useful),
                                                     meta["alt_taken"], taken, prediction, bank)
+                if self.experiment.get("u") == "sustain" and entry.useful > state.useful:
+                    entry.useful = min(3,entry.useful+1)
+                if self.experiment.get("u") == "policy" and "sc_pivot" in meta and not meta["sc_pivot"]:
+                    entry.useful = state.useful
+                stats[f"u_change:{state.useful}:{entry.useful}"] += 1
                 if not self.rtl_compatible:
                     self.use_alt = max(0, min(15, self.use_alt + step))
                 # Saturation can make a stale operand produce the same write as a fresh one.
@@ -1682,6 +2028,35 @@ class TAGE:
                 self._tagged_write(TaggedWrite(*state.provider, entry.tag, entry.counter,
                                                entry.useful, mask(self.useful_bits[bank])), stats)
                 stats["tage_training_provider_updates"] += 1
+        if wrong and meta.get("no_suffix_install"):
+            stats["rf_no_suffix_install"] += 1
+            return
+        if wrong and (limit := self.experiment.get("rescue")):
+            # Grade TAGE independently, suppress only the subsequent allocation.
+            # For a compressed claim the current branch must decide its request.
+            if self.exit:
+                fixed = (taken or meta["slot"]==meta.get("last_slot")) and meta["sc_stop"]==taken
+            else:
+                v = meta["sc_vote"]
+                fixed = (v.proposed if v.accepted else v.raw)==taken
+            if fixed and (limit=="always" or (limit=="new" and state.provider is None) or
+                         (limit=="tail" and state.candidate and state.candidate[0]>=4)):
+                stats["sc_saved_install"] += candidate
+                stats["sc_saved_failure_path"] += not candidate
+                return
+        if wrong and self.rules:
+            mode = self.rules.get("allocate")
+            # Inhibit exception installs and failure clears, never provider learning.
+            inhibit = (mode == "taken" and not taken or
+                       mode == "unique" and state.provider and
+                       (meta["alternate_exit"] == meta["slot"] if taken else
+                        meta["slot"] == meta["last_slot"] and meta["alternate_exit"] is None))
+            if mode in ("hard", "weak") and not state.provider:
+                weak = meta["bim"][1] in (1, 2)
+                inhibit = weak == (mode == "hard")
+            if inhibit:
+                stats["exit_inhibited"] += 1
+                return
         if wrong:
             stats["tage_shared_u_blocked"] += meta.get("blocked", 0)
         if candidate:
@@ -1697,7 +2072,7 @@ class TAGE:
                 if self.exit:
                     tag = SlotTag(tag, self._outcome_slot(meta, correction))
                 previous = meta["saved"][bank]
-                recent = self.recent.banks[bank].get((row, slot))
+                recent = self.recent.banks[bank].get((row, slot)) if self.recent is not None else None
                 # A buffered Exit invalidation has no resident identity.
                 identity = recent.tag if recent and not (self.exit and recent.invalidates_exit) else None
                 if "matched" not in meta and recent and identity != (previous[0] if previous else None):
@@ -1725,6 +2100,8 @@ class TAGE:
                 bank = state.candidate[0]
                 stats["tage_training_incorrect_allocation_writes"] += bool(resident and resident.useful)
                 stats["tage_training_allocations"] += 1
+                if self.pressure is not None:
+                    self.pressure[bank] = max(0,self.pressure[bank]-1)
                 stats[f"tage_allocations:t{bank}"] += 1
                 stats["tage_allocations"] += 1
                 stats["tage_replacements"] += resident is not None
@@ -1740,6 +2117,8 @@ class TAGE:
                 if self.packed and self.exit:
                     self.origins[state.candidate] = meta["origins"][bank]
                 initial = correction if self.exit else self.midpoint(bank) - int(not taken)
+                if self.exit and self.rules.get("initial") in ("firm", "firm_t" if initial >= 0 else "firm_nt"):
+                    initial = 1 if initial >= 0 else -2
                 if self.exit and initial < 0:
                     stats["exit_negative_allocations"] += 1
                 self._tagged_write(TaggedWrite(*state.candidate, tag, initial,
@@ -1748,6 +2127,17 @@ class TAGE:
                                    install=not same_tag)
         elif wrong and (meta["provider"] is not None or self.packed):
             start = 0 if self.slot_proposals or meta["provider"] is None else meta["provider"] + 1
+            if self.pressure is not None:
+                # One bounded pressure measure per eligible bank, no extra
+                # victim snapshot. Advance the ordinary deferred plane sweep.
+                for bank in range(start,len(self.tables)):
+                    self.pressure[bank] = min(15,self.pressure[bank]+1)
+                    if self.pressure[bank]==15:
+                        self.next_age[bank] = 0
+                        stats["pressure_age_requested"] += 1
+            if self.rules.get("footprint") == "pair" or not self.experiment.get("clears",True):
+                stats["exit_skip_failed_clear"] += 1
+                return
             if self.packed:
                 stats["exit_blocked_allocations"] += start < len(self.tables)
                 if meta["provider"] is None:
@@ -1765,7 +2155,7 @@ class TAGE:
                         if stale & (1 << bank):
                             stats["tage_suppressed_stale_clears"] += 1
                             continue
-                    recent = self.recent.banks[bank].get((row, column))
+                    recent = self.recent.banks[bank].get((row, column)) if self.recent is not None else None
                     changed = recent and (recent.invalidates_exit if "matched" in meta
                                           else not expected or recent.tag != expected[0])
                     if self.two:

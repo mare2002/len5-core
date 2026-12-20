@@ -21,7 +21,9 @@ button{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,
 .matrix,.detail{border-collapse:separate;border-spacing:0;font-variant-numeric:tabular-nums}
 .matrix th{position:sticky;background:white;font-size:.78rem;color:#334b58}
 .matrix thead th{top:0;z-index:2;vertical-align:bottom;border-bottom:1px solid #ccd8dd}
-.matrix thead th:not(:first-child){writing-mode:vertical-rl;transform:rotate(180deg);padding:8px 2px;text-align:left;max-width:48px}
+.matrix thead th:not(:first-child){padding:8px 2px;text-align:left}
+.matrix thead th span{display:block;margin:auto;writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;max-height:min(12rem,23vh);overflow:hidden;text-overflow:ellipsis}
+.matrix .pooled th,.matrix .pooled td{background:#e8f3f2;background-clip:padding-box;border-inline:1px solid white;color:#115c58;font-size:.78rem;font-weight:650;padding-block:8px;text-align:center}
 .matrix tbody th{text-align:right;left:0;z-index:1;padding-right:7px;white-space:nowrap}
 .matrix thead th:first-child{left:0;z-index:3;text-align:left;white-space:nowrap;padding-right:10px}
 .matrix td{padding:1px}.cell{display:block;width:56px;height:34px;padding:0 3px;border:0;border-radius:2px;color:#142733;font-size:.78rem;font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -37,6 +39,7 @@ button{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,
 .controls label,.controls select,.controls input{max-width:100%;min-width:0}
 .summary{display:flex;gap:12px;flex-wrap:wrap;margin-top:14px}
 .summary article{flex:1;min-width:180px;background:#e8f3f2;border-left:3px solid #14786f;padding:12px}
+.summary,.tip{overflow-wrap:anywhere}
 .single .detail th:first-child{min-width:240px;z-index:2}
 .single .detail thead th:first-child{z-index:3}
 .summary strong{display:block;font-size:1.4rem;font-variant-numeric:tabular-nums}
@@ -46,6 +49,7 @@ button{cursor:pointer}button:focus-visible,a:focus-visible,select:focus-visible,
 .detail tr:hover td{background:#eff6fb}
 .single .layout{grid-template-columns:minmax(0,1fr)}.single .detail{width:auto;min-width:60%}
 @media(max-width:920px){.layout{grid-template-columns:minmax(0,1fr)}.scroller{max-height:58vh}}
+@media(max-width:600px){.matrix thead th:first-child{white-space:normal;min-width:7rem}.single .detail th:first-child{min-width:8rem;max-width:40vw;overflow-wrap:anywhere}}
 </style>
 <main>
 <header><div><h1 id="suite">Workload-pair matrix</h1><p class="subtitle" id="scope"></p></div>
@@ -89,7 +93,21 @@ if(data.workload){
 // `backend@variant` names (frontend variants) reuse the backend's name.
 const profile = v => v.startsWith("bp.") ? v.slice(3,v.lastIndexOf(".")) : v;
 const archName = a => {const [base,variant]=a.split("@");return (names[base]||base)+(variant?" @ "+profile(variant):"")};
-const archShort = a => {const [base,variant]=a.split("@");return (short[base]||base)+(variant?"@"+profile(variant):"")};
+// A generated branch-predictor ID also contains geometry and training flags.
+// Keep the full description on hover and distinguish repeated short names.
+const backends=[...new Set(data.architectures.map(a=>a.split("@")[0]))];
+const columnNames=data.architectures.map(a=>{
+    const [base,variant]=a.split("@"), backend=short[base]||base;
+    if(!variant)return backend;
+    const text=profile(variant);
+    const name=variant.startsWith("bp.")&&text.length>22?text.split(".")[0]:text;
+    return (backends.length===1?"":backend+"@")+name;
+});
+const shortNames=new Map(data.architectures.map((arch,i)=>{
+    const name=columnNames[i];
+    return [arch,(name.length>22||columnNames.indexOf(name)!==columnNames.lastIndexOf(name)?"#"+(i+1)+" ":"")+name];
+}));
+const archShort = a => shortNames.get(a);
 const views = {smt:"SMT",isolated:"Isolated baseline",relative:"SMT relative to isolated"};
 const pairKey = (a,b) => JSON.stringify([a,b]);
 const pairs = new Map(data.pairs.map(cell => [pairKey(...cell.names),cell]));
@@ -200,10 +218,11 @@ function detail(){
     const fields=[...new Set([$("metric").value,...Object.keys(labels)])];
     const head=table.createTHead().insertRow();head.append(element("th",views[view]||"Metric"));
     for(const arch of data.architectures){const th=element("th",archShort(arch).replace("@"," @ "));th.title=archName(arch);head.append(th)}
+    const body=table.createTBody();
     let count=0;
     for(const m of fields){
         if(!data.architectures.some(arch=>value(cell,arch,view,m)))continue;  // Only metrics this run measured.
-        const row=table.insertRow();row.append(element("th",label(view,m)));
+        const row=body.insertRow();row.append(element("th",label(view,m)));
         for(const arch of data.architectures){const v=value(cell,arch,view,m);const td=row.insertCell();td.textContent=v?.label??"—";td.title=statText(v)}
         count++;
     }
@@ -226,8 +245,20 @@ function render(){
     // Columns: thread-1 benchmarks for SMT pairs, otherwise architectures.
     const columns=single?data.architectures.map(arch=>({arch,title:archShort(arch)})):displayed.map(b=>({b,title:b}));
     const header=table.createTHead().insertRow();header.append(element("th",single?"Benchmark ↓   Architecture →":"T0 ↓   T1 →"));
-    for(const c of columns){const th=element("th",c.title);if(c.arch)th.title=archName(c.arch);header.append(th)}
+    for(const c of columns){
+        const th=element("th");th.append(element("span",c.title));
+        th.title=c.arch?archName(c.arch):c.title;header.append(th);
+    }
     const body=table.createTBody();
+    const showPooled=single&&view==="isolated"&&metric==="ipc"&&displayed.length===data.names.length&&data.pooled_ipc;
+    if(showPooled){
+        const row=body.insertRow();row.className="pooled";row.append(element("th","Pooled IPC"));
+        for(const {arch} of columns){
+            const result=data.pooled_ipc[arch], td=row.insertCell();
+            td.textContent=result?result.ipc.toFixed(5):"—";
+            td.title=result?archShort(arch)+" · "+fmt(result.committed)+" instructions / "+fmt(result.cycles)+" cycles":"Incomplete measurements";
+        }
+    }
     for(const a of displayed){
         const row=body.insertRow();row.append(element("th",a));
         for(const c of columns){
@@ -254,6 +285,7 @@ function render(){
     $("legend").replaceChildren(element("span",lowLabel),gradient,element("span",highLabel),swatch,element("span","Missing"));
     let note=centered?"Center = 1× (parity). Orange is lower, teal is higher. ":"Darker cells have higher values. ";
     if(data.paired&&view==="isolated"&&metric==="ipc")note+="Serial IPC is the instructions in both full iterations divided by their summed isolated cycles. ";
+    if(showPooled)note+="Pooled IPC divides all measured instructions by total cycles across benchmarks and seeds. ";
     if(metric==="weighted_speedup")note+="Weighted speedup sums each thread’s IPC divided by its isolated IPC. ";
     $("scaleNote").textContent=note+"All architectures share this scale."+(single?"":" Outlined diagonal cells run identical workloads.");
     $("lowest").disabled=$("highest").disabled=!ranked.length;
@@ -265,7 +297,7 @@ document.title=data.suite+(single?" · Benchmark results":" · Workload-pair mat
 $("suite").textContent=document.title;
 $("scope").textContent=(data.workload?data.names[0]:data.names.length+" benchmarks")+" · "+
     data.architectures.length+" architectures · "+(single?"":data.pairs.length+" workload entries · ")+
-    expectedSeeds+(expectedSeeds===1?" seed":" seeds");
+    expectedSeeds+(expectedSeeds===1?" seed":" seeds")+(backends.length===1?" · "+(names[backends[0]]||backends[0]):"");
 if(data.workload){
     $("filter").parentElement.hidden=true;
     $("sort").parentElement.hidden=true;

@@ -15,6 +15,29 @@ def log_width(size: int) -> int:
     return (size - 1).bit_length()
 
 
+# Initial and maximum live scores. Zero is invalid, so a maximum of two needs one protection bit.
+EXIT_BTB_SCORES = {
+    "taken": (1, 1), "invalidate": (1, 1), "hyst": (1, 2), "hyst_strong": (2, 2),
+    "useful_weak": (1, 3), "useful_mid": (2, 3), "useful": (3, 3),
+    "dominant": (3, 3), "early": (3, 3), "jump": (3, 3),
+    "xs": (3, 3), "guard": (1, 3), "fast_nt": (1, 3),
+}
+
+
+def btb_score_bits(spec):
+    training = spec.get("training", "counter")
+    if training == "counter":
+        return spec.get("counter_bits", 2)
+    return log_width(EXIT_BTB_SCORES[training][1])
+
+
+def victim_bits(spec):
+    ways = spec["ways"]
+    index = log_width(ways)
+    return {"fifo": index, "score": index, "lru": ways * index, "plru": ways - 1,
+            "random": 0, "hash": 0}[spec["replacement"]]
+
+
 def ebtb_owner_bits(sets: int, ways: int, slots: int, depth: int, tag: int, owner: str,
                     *, rtl_declared: bool = False) -> int:
     if not depth:
@@ -40,13 +63,18 @@ def tag_groups(tage):
     return sizes if isinstance(sizes, list) else [sizes] * len(tage["tables"])
 
 
+def exit_ways(tage):
+    ways = tage["exit_tage_ways"] if tage["record_mode"] in ("exit_packed", "slot_packed") else 1
+    return ways if isinstance(ways, list) else [ways] * len(tage["tables"])
+
+
 def table_payloads(f):
     """Logical data bits per bundle row. Slot, kind and counter qualify single-exit writes."""
     lanes = f["fetch_width"]
     slot = log_width(lanes)
     l0, l1 = f["l0_btb"], f["l1_btb"]
-    first = 2 + l0["counter_bits"] + l0["offset_bits"] - 2
-    second = 4 + l1["offset_bits"] - 2 + bool(l1["extended_entries"])
+    first = btb_score_bits(l0) + l0["offset_bits"]
+    second = btb_score_bits(l1) + l1["offset_bits"] + bool(l1["extended_entries"])
     l0_row = first + slot if l0["layout"] == "single" else lanes * first
     l1_row = {"per_slot": lanes * second, "single": second + slot,
               "rtl": lanes * 14, "shared": lanes * 14 + 11 + slot}[l1["layout"]]
@@ -149,12 +177,70 @@ def btq_target_layout_bits(config: dict) -> dict:
                 if t["exit_tage_compact_snapshot"]:
                     snapshot += tag + 3
             # A write snoops the saved set index and can invalidate that bank alone.
-            snapshot += sum(log_width(b["entries"]) + log_width(f["tage"]["exit_tage_ways"]) + 1
-                            for b in g["banks"])
+            snapshot += sum(log_width(b["entries"]) + log_width(ways) + 1
+                            for b, ways in zip(g["banks"], exit_ways(t), strict=True))
         if mode in ("exit", "exit_packed"):
             # Both exits are effective slots after suppression. The last flag proves full coverage.
             # Signed C reuses the provider counter. No BIM mask survives the selection stage.
             snapshot += 9  # winner and alternate including presence, last-conditional flag
+    # Keep the base model intact for SRAM. Reuse the request start and ring pointer.
+    removed = 0
+    rules = f["tage"].get("training") or {}
+    if rules and g["banks"]:
+        vis = rules.get("visibility", "snapshot")
+        banks = g["banks"]
+        row = max(log_width(b["entries"]) for b in banks)
+        way = max(log_width(n) for n in exit_ways(f["tage"]))
+        if rules.get("footprint") == "pair":
+            # Provider + victim only, each with a kill and dirty bit. No failed clears.
+            snapshot = 2 * (tag + row + way + 2) + 3 + 2 + 9 + 2 * t["exit_tage_chooser"]
+        if vis in ("strict", "context"):
+            removed = direction
+            cond -= ptr
+            snapshot = int(vis == "context")
+            first = (t["experiment"] or {}).get("live") in ("first","firstbound")
+            if (vis == "strict" or first) and all(f[level+"_pc_mode"] == "bundle" for level in ("l0","l1")):
+                start = 0
+        elif vis == "split":
+            removed = g["counter"] + g["useful"]
+            snapshot -= len(banks) + 2  # no dirty vector or victim U
+        elif vis != "snapshot":
+            # Per branch retain predicted T and the SRAM BIM operand, when present.
+            removed = direction - 1 - (0 if vis in ("all","reselect") else g["base_counter"])
+            if vis in ("all", "reselect") and rules.get("allocate") in ("weak", "hard"):
+                removed -= 1  # Original BIM weakness qualifies these optional allocation gates.
+            snapshot = 1 + len(banks)  # last, allocation mask
+            if vis == "reselect":
+                snapshot += g["fetch"] * (1 + int(t["sequence"]["agree"]))
+            else:
+                snapshot += log_width(len(banks)+1) + row + way + 1 + 4 + 4  # owner, kill, signed exit, alternate
+                if (rules.get("utility") == "whole" or t["corrector"]
+                        or (t["experiment"] or {}).get("u") in ("first","exact","policy","bounds")):
+                    snapshot += 4
+                if vis in ("ideal","register"):
+                    snapshot += max(b["history_length"] for b in banks)
+        if rules.get("base") == "register":
+            removed += g["base_counter"] - int(rules.get("allocate") in ("weak","hard"))
+        cond -= removed
+    sc_meta = sc_shared = 0
+    if f["tage"].get("corrector") and rules.get("visibility") not in ("strict", "context"):
+        from .statistical import transport
+        sc_meta, sc_shared = transport(f["tage"]["corrector"], mode == "exit_packed")
+        cond += sc_meta
+    u = (f["tage"].get("experiment") or {}).get("u")
+    if mode == "exit_packed" and rules.get("visibility") not in ("strict","context"):
+        if u in ("raw","bounds","common"):
+            snapshot += 5  # shorter claim present, slot, sign
+        if u == "policy" and sc_meta:
+            snapshot += 8  # two effective SC exits
+    if mode == "standard" and u == "policy" and f["tage"].get("corrector"):
+        cond += 1
+        sc_meta += 1
+    if mode == "standard" and (f["tage"].get("experiment") or {}).get("rescue"):
+        cond += 1  # corrected lane sign, shared with cutoff in signed Exit profiles
+        sc_meta += 1
+    if (f["tage"].get("experiment") or {}).get("fork") == "rescue":
+        snapshot += 4
     common += start
     selected = common + max(cond + saved + local + snapshot, jump + high_source)
     control = 2 * max(1, log_width(depth)) + (1 if config["frontend"]["compact_transport"] else log_width(depth + 1) + 6)
@@ -164,12 +250,19 @@ def btq_target_layout_bits(config: dict) -> dict:
     if config["frontend"]["compact_transport"]:
         result.update(btq_conditional_bits=cond + saved, btq_cfi_id_bits=0)
     result["btq_conditional_bits"] += local + snapshot
+    if removed:
+        result["direction_eliminated_bits"] = removed
+        if rules.get("visibility") in ("strict","context"):
+            result["btq_history_pointer_bits"] = 0
     if snapshot:
         result["record_snapshot_bits"] = snapshot
         if f["tage"]["exit_tage_compact_snapshot"]:
             # One last-slot index in place of the per-lane last flag until IQ insertion.
             result["shared_snapshot_savings"] = (g["fetch"]-1)*snapshot - (log_width(g["fetch"])-1)
     result["request_slot_bits"] = start
+    if sc_meta:
+        result["sc_training_bits"] = sc_meta
+        result["shared_snapshot_savings"] = result.get("shared_snapshot_savings",0) + (g["fetch"]-1)*sc_shared
     result["local_direction_bits"] = local
     result["btq_extra_bits"] = depth * (selected - (common - start + max(cond + saved, jump + high_source)))
     if grouped:
@@ -235,11 +328,21 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
         first, second = table_payloads(f)
         if entries:
             reg("l0_columns", "l0", first, entries)
+            if l0.get("training", "counter") != "counter":
+                reg("l0_directory", "l0", l0["tag_bits"], entries)
         if compact:
-            reg("l1_directory", "l1", l1["tag_bits"] * ways + 1, sets)
+            for level, spec in (("l0", l0), ("l1", l1)):
+                key = level + "_victim"
+                if key in result and spec["replacement"] in ("plru", "hash", "score"):
+                    if bits := victim_bits(spec):
+                        reg(key, level, bits, result[key].depth)
+                    else:
+                        del result[key]
+            valid = int(l1.get("training", "counter") == "counter")
+            reg("l1_directory", "l1", l1["tag_bits"] * ways + valid, sets)
             reg("l1_lookup", "l1", ways + (log_width(sets) - log_width(ext) if ext else 0))
         if l1["layout"] == "single":
-            fields = log_width(lanes) + 4
+            fields = log_width(lanes) + 2 + btb_score_bits(l1)
             reg("l1_exit", "l1", fields, sets * ways)
             second -= fields
             del result["l1_forward"]
@@ -258,10 +361,26 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
 
     rows, base_ctr = g["base_rows"], g["base_counter"]
     base_r = max(1, log_width(rows))
+    rules = (f["tage"].get("training") or {}) if selected else {}
+    vis = rules.get("visibility", "snapshot")
+    if rules.get("exception") == "adaptive":
+        reg("suffix_preference", "direction", 4)
     strict = selected and g["banks"] and f["tage"].get("positive")
-    if selected and g["banks"] and f["tage"]["exit_tage_hysteresis"] == 4:
+    if vis in ("strict","context"):
+        gaps = (f["tage"]["experiment"] or {}).get("gaps", False)
+        reg("publication", "direction", (120 if vis == "strict" else 133) + 38 * gaps)
+        if f["tage"]["exit_tage_hysteresis"] == 4:
+            reg("bim", "direction", lanes, rows)
+            reg("bim_hysteresis", "direction", lanes, rows//4)
+        else:
+            reg("bim", "direction", lanes * base_ctr, rows)
+        reg("bim_output", "direction", lanes * base_ctr)
+    elif selected and g["banks"] and f["tage"]["exit_tage_hysteresis"] == 4:
         ram("bim", "direction", rows, lanes)
         ram("bim_hysteresis", "direction", rows // 4, lanes)
+    elif vis in ("all", "reselect") or rules.get("base") == "register":
+        reg("bim", "direction", lanes * base_ctr, rows)
+        reg("bim_output", "direction", lanes * base_ctr)
     elif not strict:
         ram("bim" if g["banks"] else "gshare", "direction", rows, lanes * base_ctr)
     if selected and (f["tage"].get("sequence") or {}).get("transition"):
@@ -272,12 +391,19 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
         reg("exit_bias", "l1", 1, sets * ways)
         reg("bias_lookup", "l1", requests + 1)
     if not strict:
-        reg("base_forward", "direction", 2 * (base_r + v + base_ctr) + 3)
+        if vis not in ("all","reselect","strict","context") and rules.get("base") != "register":
+            size = 8 if rules.get("base") == "fifo8" else 2
+            reg("base_forward", "direction", size * (base_r + v + base_ctr + 1) + log_width(size))
         reg("base_scrub", "direction", base_r + 2)
     if not g["banks"] and rows > 1:
         reg("gshare_fold", "direction", min(f["gshare"]["history_length"], base_r))
     if g["banks"]:
         reg("tage_lfsr", "direction", 8)
+    if selected and (f["tage"].get("experiment") or {}).get("pressure"):
+        reg("age_pressure", "direction", 4 * len(g["banks"]))
+    if selected and (f["tage"].get("experiment") or {}).get("reread"):
+        wait = f["tage"]["experiment"]["reread"] == "wait"
+        reg("reread_pending", "direction", 1+2*wait)
     for bank, spec in enumerate(g["banks"]):
         prefix = f"t{bank}"
         rows, tag, hist = (spec[k] for k in ("entries", "tag_bits", "history_length"))
@@ -295,15 +421,43 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
                 width = tag + 2 * (1 + log_width(lanes) - 1 + ctr)
         slot = log_width(lanes) if selected and tage["single_table"] else v
         if selected and tage["record_mode"] in ("exit_packed", "slot_packed"):
-            ways = tage["exit_tage_ways"]
-            ram(prefix + "_records", "direction", rows, ways * (width + useful))
+            ways = exit_ways(tage)[bank]
+            cursor = log_width(ways) if ways>1 and (tage.get("experiment") or {}).get("victim")=="pointer" else 0
+            if vis == "snapshot":
+                ram(prefix + "_records", "direction", rows, ways * (width + useful)+cursor)
+            else:
+                live_width = ways * (ctr + useful if vis == "split" else width + useful)+cursor
+                reg(prefix + "_live", "direction", live_width, rows)
+                reg(prefix + "_output", "direction", live_width)
+                if vis == "split":
+                    ram(prefix + "_records", "direction", rows, ways * (width - ctr))
             slot += log_width(ways)
         else:
             ram(prefix + "_tags", "direction", rows, width)
             ram(prefix + "_useful", "direction", rows, groups * useful)
-        reg(prefix + "_forward", "direction", 2 * (order + slot + entry + useful) + 3)
+        if vis == "snapshot":
+            depth = (tage.get("training_buffer_depth") or 2) if selected and tage.get("sequence") else 2
+            reg(prefix + "_forward", "direction", depth * (order + slot + entry + useful + 1) + log_width(depth))
         reg(prefix + "_folds", "direction", min(hist, tag) + (min(hist, order) if rows > 1 else 0))
         reg(prefix + "_maintenance", "direction", tag + 2 * order + 2 + 11 + max(1, log_width(useful)))
+    if selected and f["tage"].get("corrector"):
+        from .statistical import Corrector, structures
+        spec = f["tage"]["corrector"]
+        structures(spec,reg,ram)
+        if spec.get("local"):
+            reg("sc_local_fetch","frontend",Corrector(spec).local_bits,requests)
+        if spec.get("integrate") == "bim":
+            sc = Corrector(spec)
+            bim = result["bim"]
+            assert bim.depth == sc.rows[0]
+            ram("bim", "direction", bim.depth, bim.width + sc.bits * sc.width)
+        if spec.get("integrate") == "tag":
+            sc = Corrector(spec)
+            for bank, depth in zip(sc.banks, sc.rows):
+                key = f"t{bank}_" + ("records" if f["tage"]["single_table"] else "tags")
+                old = result[key]
+                assert old.depth == depth and old.sram
+                ram(key, "direction", depth, old.width + sc.bits * sc.width)
     reg("history", "history", (1 << ptr) + ptr)
     ras = g["ras"]
     stack = max(1, log_width(ras)) + log_width(ras + 1) if ras else 0
@@ -330,9 +484,15 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
         reg("fetch_controls", "frontend", 4 * token + 1 + 3 * requests)
         meta += btq.get("btq_group_snapshot_bits", 0)
     if selected:
+        meta -= btq.get("direction_eliminated_bits", 0)
+        meta += btq.get("sc_training_bits",0)
         meta += btq["local_direction_bits"] + btq.get("record_snapshot_bits", 0)
     grouped = ident + checkpoint + ptr + ((meta + 169) * lanes if current else 126 + (meta + 40) * lanes)
     sharing = btq.get("shared_snapshot_savings", 0) if selected else 0
+    if selected and (f["tage"].get("corrector") or {}).get("pipeline"):
+        # One additional held response with data, saved training fields and
+        # the predicted history contribution (valid, count, terminal sign).
+        reg("sc_overlap", "frontend", result["late"].width + meta*lanes - sharing + 6)
     grouped -= sharing
     reg("fetch_spill", "frontend", grouped, 2)
     reg("decode_input_spill", "frontend", grouped, 2)

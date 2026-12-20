@@ -95,6 +95,24 @@ enabled profile or a nonempty sweep.
   `--max-runs` rejects an oversized expanded plan. The profile, retarget policy
   and settings fingerprint identify results. Plot labels omit the fingerprint.
 
+For original-depth signed Exit TAGE, see the opt-in
+[selective-way](config/exit-native.yaml) and [one-way](config/exit-native-1w.yaml)
+profiles. [The separate secondary profile](config/exit-secondary.yaml) changes
+capacity. Use `python -m system_level.native_study --help` for the cached-trace
+runner, with `PYTHONPATH=python` from the repository root.
+
+With `predictor.sequence.partial` enabled, `predictor.training.exception` accepts
+`mistake` (ordinary), `protect`, `fork`, `suffix`, `free` or `adaptive`. Fork can
+install a more specific exception in another bank when retargeting. The optional
+`footprint: pair` suppresses failure clears outside the saved provider and victim.
+`visibility` selects `snapshot`, `ideal`, `register`, `minimal`, `all`, `reselect`
+or `split`. Live models use current tagged state only at authorized BTQ service.
+`base: fifo8` or `base: register` isolates BIM training. `age: tail` or `age: fast`
+accelerates rotating U maintenance on the two longest or all banks. Select
+`initial: firm`, `firm_t` or `firm_nt` for stronger initial C. The earlier training
+rules and defaults remain available. With a live single-exit BTB score,
+`replacement: score` selects a minimum-score victim with rotating tie-breaking.
+
 Run these previews from the repository root. They require no benchmark traces.
 
 ```sh
@@ -112,7 +130,7 @@ both yields 1, 3 or 4 jobs per workload, backend and seed. The retarget example
 previews three training policies. The layouts example previews four L0/L1 pairs,
 five with ideal. Adding `predictor.ways: [1, 2, 4]` and
 `predictor.policy: [longest, tier, confidence]` to that sweep gives 36 profiles.
-The six-element depths remain fixed. CLI overrides `--exit-tage-ways`,
+The six-element depths remain fixed. CLI overrides `--exit-tage-ways`, `--exit-tage-victim`,
 `--exit-tage-policy`, `--exit-tage-nt-mode` and `--exit-tage-retarget-policy` apply to packed Exit
 profiles. An override cannot also be a sweep axis. Use `--backends` for backend
 IDs. See [the limited study](#packed-exit-tage) for the bounded runner.
@@ -944,6 +962,10 @@ Use `predictor.type: tage_exit` for the configurable model. The original
 defaults to one way, longest history and conservative retargeting. The compact
 keys `ways`, `policy`, `retarget_policy` and `nt_mode` resolve under `frontend.tage` as
 `exit_tage_ways`, `exit_tage_policy`, `exit_tage_retarget_policy` and `exit_tage_nt_mode`.
+In a profile, `ways` accepts an integer from 1 through 4 or one count per bank
+in history order, e.g. `ways: [2, 2, 1, 1, 1, 1]`. The configured row depths
+stay fixed. A sweep axis takes a list of choices, so wrap a vector in an outer
+list there. The CLI accepts a uniform count.
 The following rules describe the default `taken_only` control. See
 [signed Exit TAGE](#signed-exit-tage) for the three experimental modes.
 
@@ -991,7 +1013,9 @@ negative feedback but cannot establish an unseen later alternate or fall-through
 - Only a wrong prediction with a known taken exit can allocate. Retargeting
   skips allocation. Eligible longer histories, or all banks on a miss, use
   the existing masked bank choice. Each row nominates its first invalid way,
-  then its first U=0 way. New tags start at C=1 and U=0. No replacement pointer
+  then its first U=0 way with the default `victim: first`. With `victim: weak`
+  the least confident U=0 way wins, with the lowest way breaking ties.
+  Signed C=0 and C=−1 tie for weakest. New tags start at C=1 and U=0. No replacement pointer
   is needed. Failed allocation after a provider can clear the nominated U in
   each higher blocked row, excluding matching tags. The existing miss policy
   does not clear other banks without a provider.
@@ -1009,7 +1033,7 @@ negative feedback but cannot establish an unseen later alternate or fall-through
 ### Logical cost
 
 The full BIM uses 4,096 bits. Add `sets × ways × (tag_bits + 9)` per bank. Each
-8-bit-tag row reads 17, 34 or 68 bits. Original, half and quarter depths at 1,
+8-bit-tag row reads 17, 34, 51 or 68 bits. Original, half and quarter depths at 1,
 2 and 4 ways respectively all give 21,504 bits. Two ways at original depths give
 38,912. These are logical capacities with no macro rounding or timing estimate.
 

@@ -119,7 +119,7 @@ class Profiles(unittest.TestCase):
                     main()
 
     def test_invalid(self):
-        for axis in ({"l1.ways": []}, {"predictor.bad": [2]}, {"sets": [128, 64]}, {"predictor.ways": [3]},
+        for axis in ({"l1.ways": []}, {"predictor.bad": [2]}, {"sets": [128, 64]}, {"predictor.ways": [5]},
                      {"predictor.retarget_policy": ["maybe"]}, {"l0": [{}], "l0.storage": ["per_slot"]},
                      {"l0.layout": ["single"], "l0.storage": ["single_exit"]}):
             raw = layouts()

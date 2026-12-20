@@ -127,7 +127,7 @@ def cached(name, cfg, offset, n):
     program = load_program(window, SEED)
     if len(program) != n + warm or (not offset and program[warm].pc != entry):
         raise ValueError("unexpected measurement region")
-    if name == "matmult-int" and program[512].pc != 0x103cc:
+    if name == "matmult-int" and offset == 3524 and warm == 0 and program[512].pc != 0x103cc:
         raise ValueError("unexpected matmult-int loop alignment")
     validate_program(program, cfg["execution"])
     times = sample_timing(program, cfg, SEED)
@@ -137,19 +137,22 @@ def cached(name, cfg, offset, n):
     return program, times, str(elf), signature
 
 
-def sample(name, profile, arch, cfg, data):
+def sample(name, profile, arch, cfg, data, *, seed=SEED, probe=None):
     from .exit_sequence_diagnostics import observe
 
     program, times, elf, signature = data
     warm = cfg["simulation"]["warmup_instructions"]
-    sim = MeasuredBlocks(arch, cfg, program, times, seed=SEED, elf=elf)
+    sim = MeasuredBlocks(arch, cfg, program, times, seed=seed, elf=elf)
     finish = observe(sim, warm)
+    save = probe(sim) if probe else None
     result = sim.run()
     n, cycles = result["committed"], result["cycles"]
     if n + warm != len(program) or sim.cursor != len(program):
         raise AssertionError("different committed work")
     diagnostics = finish()
     obs = sorted(diagnostics.pop("observations"), key=lambda r: r["index"])
+    if save:
+        save(obs)
     counts = sim.stats.counts
     misses = sum(r["miss"] for r in obs)
     if (len(obs) != counts["bp_cond_instructions"] or len({r["index"] for r in obs}) != len(obs)
@@ -157,7 +160,7 @@ def sample(name, profile, arch, cfg, data):
             or misses != counts["bp_cond_misses_taken"] + counts["bp_cond_misses_nt"]):
         raise AssertionError("measured conditional accounting mismatch")
     row = dict(name=name, profile=profile, signature=signature, counts=dict(counts), **diagnostics,
-               boundary_overhang=sim.overhang,
+               boundary_overhang=sim.overhang, delay=sim.stats.samples["btq_prediction_to_training"].report(),
                warmup=warm, warmup_cycles=result.get("warmup", {}).get("cycles", 0),
                n=n, cycles=cycles, misses=misses, ipc=n / cycles, mpki=1000 * misses / n)
     return row, obs

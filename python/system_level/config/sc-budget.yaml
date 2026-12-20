@@ -1,0 +1,297 @@
+# Opt-in LEN5 predictor comparison. No default profile changes.
+# sc_study supplies the cached input and warm/timed boundaries per workload.
+architectures:
+  enabled: [basic_block_ooo_commit]
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+    predictor: {pc_mode: fetch_start}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  profiles:
+  - name: full__stripe3__ring
+    predictor:
+      type: tage_len5
+      corrector:
+        history: [4, 12, 24, 36]
+        rows: 32
+        bits: 3
+        prior: 2
+        gate: 4
+        train: 16
+        index: skew
+        lanes: 2
+        partition: sign
+        max_conf: 2
+        reindex: true
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: full__stripe4__ring
+    predictor:
+      type: tage_len5
+      corrector:
+        history: [4, 12, 32]
+        rows: 64
+        bits: 3
+        prior: 2
+        gate: 4
+        train: 16
+        index: skew
+        lanes: 2
+        partition: sign
+        max_conf: 2
+        reindex: true
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__stripe3__ring
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      corrector:
+        history: [4, 12, 24, 36]
+        rows: 32
+        bits: 3
+        prior: 2
+        gate: 4
+        train: 16
+        index: skew
+        lanes: 2
+        partition: sign
+        max_conf: 2
+        reindex: true
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__stripe4__ring
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      corrector:
+        history: [4, 12, 32]
+        rows: 64
+        bits: 3
+        prior: 2
+        gate: 4
+        train: 16
+        index: skew
+        lanes: 2
+        partition: sign
+        max_conf: 2
+        reindex: true
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: small_long
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+    sets: [32, 32, 32, 32, 32, 128]
+    bim: {entries: 512}
+  - name: small_long__m3
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+    sets: [8, 8, 16, 16, 16, 32]
+    bim: {entries: 256}
+  - name: small_long__m3sc__tinypair__ring
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      corrector:
+        history: [8, 16, 32, 64]
+        rows: [8, 16, 16, 32]
+        banks: [2, 3, 4, 5]
+        index: bank
+        bits: 3
+        unit: duel
+        prior: 3
+        gate: 5
+        train: 16
+        integrate: tag
+        reindex: true
+    sets: [4, 4, 8, 16, 16, 32]
+    bim: {entries: 256}
+  - name: small_long__m3sc__strict__tinypair__standalone__rf
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair, visibility: strict}
+      corrector:
+        history: [8, 16, 32, 64]
+        rows: [8, 16, 16, 32]
+        banks: [2, 3, 4, 5]
+        index: bank
+        bits: 3
+        unit: duel
+        prior: 3
+        gate: 5
+        train: 16
+        integrate: none
+        storage: rf
+    sets: [4, 4, 8, 16, 16, 32]
+    bim: {entries: 256}
+  - name: small_long__m4
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+    sets: [4, 4, 16, 16, 32, 64]
+    bim: {entries: 512}
+  - name: small_long__m4sc__tinyfour__ring
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      corrector:
+        history: [8, 16, 32, 64]
+        rows: [8, 16, 16, 64]
+        banks: [2, 3, 4, 5]
+        index: bank
+        bits: 2
+        unit: duel
+        prior: 1
+        gate: 2
+        train: 6
+        integrate: tag
+        reindex: true
+    sets: [4, 8, 8, 16, 16, 64]
+    bim: {entries: 512}
+  - name: small_long__m4sc__strict__tinyfour__standalone__rf
+    predictor:
+      type: tage_exit
+      hysteresis: 4
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair, visibility: strict}
+      corrector:
+        history: [8, 16, 32, 64]
+        rows: [8, 16, 16, 64]
+        banks: [2, 3, 4, 5]
+        index: bank
+        bits: 2
+        unit: duel
+        prior: 1
+        gate: 2
+        train: 6
+        integrate: none
+        storage: rf
+    sets: [4, 8, 8, 16, 16, 64]
+    bim: {entries: 512}
+analysis:
+  seeds: [42]
+simulation:
+  parallel: {workers: 1}
+  seed: 42
+  dispatch_width: 4
+  cdb_width: 4
+  commit_width: 4
+  rob_size: 32
+  max_cycles: 2000000
+  record_events: false
+smt: {mode: disabled}
+execution:
+  units:
+    alu:
+      count: 2
+      rs_size: 8
+      rs_issue_width: 2
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    mul:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 1}
+    div:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 8
+      latency: {type: uniform, min: 6, max: 14}
+    branch:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    lsu:
+      count: 2
+      rs_size: 24
+      rs_issue_width: 2
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    fp:
+      count: 1
+      rs_size: 8
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 4}
+basic_block:
+  registers: {integer_physical: 64, fp_physical: 64}
+  max_active_blocks: 16
+  max_instructions: 32
+  max_stores_per_new_block: 1
+frontend:
+  fetch_width: 8
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  btq: {capacity: 16, allocation_width: 4}
+  bim: {entries: 2048}
+  tage:
+    tables:
+    - {entries: 128, tag_bits: 7, history_length: 2}
+    - {entries: 128, tag_bits: 7, history_length: 4}
+    - {entries: 256, tag_bits: 8, history_length: 8}
+    - {entries: 256, tag_bits: 8, history_length: 16}
+    - {entries: 128, tag_bits: 9, history_length: 32}
+    - {entries: 128, tag_bits: 9, history_length: 64}
+workload: {instructions: 3000, region: benchmark}
+memory:
+  l1: {miss_probability: 0.12, latency: 2}
+  l2: {miss_probability: 0.3, latency: 7}
+  llc: {miss_probability: 0.35, latency: 16}
+  dram_latency: {type: uniform, min: 40, max: 80}
+  queue_delay: {type: fixed, value: 0}
+  store_latency: {type: fixed, value: 4}
+  max_outstanding_loads: 10
+  mshr_capacity: 5
+  response_width: 2
+  load_buffer_capacity: 16
+  store_buffer_capacity: 12
+  store_drain_width: 1
+branch:
+  misprediction_probability: 0.05
+  recovery_latency: {type: uniform, min: 5, max: 12}

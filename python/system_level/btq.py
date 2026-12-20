@@ -51,7 +51,7 @@ class BTQ:
             self.stats.occupancy_failure("btq")
             return False
         entry = TrainingEntry(uid, thread_id, index, fetched, cycle)
-        if self.tage is not None and (meta := fetched.meta.get("tage")) is not None:
+        if self.tage is not None and not self.tage.fresh and (meta := fetched.meta.get("tage")) is not None:
             entry.tage_training = prepared if prepared is not None else self.tage.prepare_training(meta, self.stats.counts)
         self.entries.append(entry)
         self.by_uid[uid] = entry
@@ -60,7 +60,7 @@ class BTQ:
 
     def stage(self, uid, thread_id, index, fetched, cycle):
         prepared, counters = None, None
-        if (self.tage is not None and self.tage.policy != "tage_buffer"
+        if (self.tage is not None and not self.tage.fresh and self.tage.policy != "tage_buffer"
                 and (meta := fetched.meta.get("tage")) is not None):
             counters = Counter()
             prepared = self.tage.prepare_training(meta, counters)

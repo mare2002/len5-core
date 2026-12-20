@@ -109,6 +109,17 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(data["pairs"][0]["architectures"][NORMAL]["isolated"]["ipc"]["label"], "1.25")
         self.assertEqual(data["sort_ipc"], {"solo": 1.25})
 
+    def test_pooled_ipc_uses_all_counts_and_omits_incomplete_profiles(self):
+        arch = BLOCKS + "@bp.compact_2w4w_sc.conservative.prefix_nt.2-2-2-2-4-4w.abc123"
+        runs = [dict(benchmark=name, architecture=arch, seed=seed, committed=n, cycles=c, ipc=n / c)
+                for name, n, c in (("A", 100, 50), ("B", 900, 900)) for seed in (1, 2)]
+        runs.append(dict(runs[0], architecture=NORMAL))
+        matrix = build_matrix(dict(runs=runs, seeds=[1, 2]))
+        self.assertEqual(matrix["pooled_ipc"], {arch: dict(committed=2000, cycles=1900, ipc=2000 / 1900)})
+        self.assertEqual(matrix["pairs"][0]["architectures"][arch]["isolated"]["ipc"]["mean"], 2)
+        self.assertIsNone(build_matrix(dict(runs=runs, seeds=[1, 2], benchmarks=["A", "B", "C"]))["pooled_ipc"])
+        self.assertIsNone(build_matrix(dict(runs=[smt(("A", "B"), NORMAL, 1, 1)], seeds=[1]))["pooled_ipc"])
+
     def test_hundred_ordered_pairs_in_one_offline_file(self):
         names = ["a</script>"] + [f"bench-{n}" for n in range(9)]
         rows = [smt((a, b), NORMAL, 7, i + 1) for i, a in enumerate(names) for b in names]

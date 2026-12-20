@@ -225,7 +225,8 @@ def main() -> None:
     for flag in EXIT_SWITCHES:
         parser.add_argument("--exit-tage-" + flag.replace("_", "-"), action=argparse.BooleanOptionalAction)
     parser.add_argument("--exit-tage-hysteresis", type=int, choices=(1, 4))
-    parser.add_argument("--exit-tage-ways", type=int, choices=(1, 2, 4))
+    parser.add_argument("--exit-tage-ways", type=int, choices=(1, 2, 3, 4))
+    parser.add_argument("--exit-tage-victim", choices=("first", "weak"))
     parser.add_argument("--exit-tage-policy", choices=("longest", "confidence", "tier"))
     parser.add_argument("--exit-tage-retarget-policy", choices=("conservative", "balanced", "aggressive"))
     parser.add_argument("--exit-tage-nt-mode", choices=("taken_only", "prefix_nt", "bundle_nt", "slot_nt"))

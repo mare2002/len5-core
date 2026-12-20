@@ -10,7 +10,7 @@ from sys import float_info
 
 import yaml
 
-from .predictor_hardware import AREA_DEFAULTS
+from .predictor_hardware import AREA_DEFAULTS, EXIT_BTB_SCORES
 
 UNLIMITED = "unlimited"
 VARIANT_SEPARATOR = "@"
@@ -102,6 +102,20 @@ TAGE_TABLES = [{"entries": e, "tag_bits": t, "history_length": h}
 EXIT_SWITCHES = ("merge", "chooser", "train_alternate", "extend_prefix", "precise_guard",
                  "compact_snapshot", "bias_filter")
 
+EXIT_TRAINING = {
+    "age": ("normal", "tail", "fast"),
+    "base": ("standard", "fifo8", "register"),
+    "visibility": ("snapshot", "ideal", "register", "minimal", "all", "reselect", "split", "strict", "context"),
+    "exception": ("mistake", "suffix", "free", "protect", "fork", "adaptive"),
+    "footprint": ("full", "pair"),
+    "initial": ("weak", "firm", "firm_nt", "firm_t"),
+    "expand": ("none", "nt", "taken", "both", "carry", "fresh", "guarded"),
+    "penalty": ("unit", "early", "late", "reserve"),
+    "utility": ("relative", "decay", "reset", "whole", "retain"),
+    "allocate": ("normal", "short", "hard", "weak", "unique", "taken"),
+    "silent": (False, True), "incremental": (False, True),
+}
+
 FRONTEND = {
     "enabled": False,
     "predictor": "tage",
@@ -123,18 +137,20 @@ FRONTEND = {
     "issue_queue": {"capacity": 16, "enqueue_width": UNLIMITED},
     "history": {"update": "per_branch", "stale_policy": "relookup"},
     "l0_btb": {"layout": "per_slot", "enabled": True, "entries": 16, "ways": 16, "tag_bits": 12, "offset_bits": 13,
-               "counter_bits": 2, "replacement": "lru", "latency": 0, "organization": "per_bundle"},
+               "counter_bits": 2, "training": "counter", "replacement": "lru", "latency": 0, "organization": "per_bundle"},
     "l1_btb": {"layout": "per_slot", "split_target": False, "sets": 128, "ways": 2, "tag_bits": 13, "offset_bits": 13, "extended_entries": 128,
                "extended_offset_bits": "full", "extended_owner": "full", "rtl_compatible": False,
-               "replacement": "lru", "latency": 2, "organization": "per_bundle",
+               "training": "counter", "replacement": "lru", "latency": 2, "organization": "per_bundle",
                "read_ports": 1, "write_ports": 1, "single_port": False},
     "bim": {"entries": 2048, "counter_bits": 2, "read_ports": 1, "write_ports": 1, "single_port": False},
     "gshare": {"entries": 4096, "history_length": 16, "counter_bits": 2, "latency": 1, "start": "response",
                "organization": "per_slot", "history_compression": "xor_fold", "history": "speculative",
                "train_index": "saved", "bypass_entries": 4, "read_ports": 1, "write_ports": 1,
                "single_port": False},
-    "tage": {"single_table": False, "record_mode": "standard", "positive": None, "sequence": None,
-             "exit_tage_ways": 1, "exit_tage_policy": "longest", "exit_tage_retarget_policy": "conservative",
+    "tage": {"single_table": False, "record_mode": "standard", "positive": None, "sequence": None, "training": None,
+             "corrector": None, "experiment": None,
+             "exit_tage_ways": 1, "exit_tage_victim": "first",
+             "exit_tage_policy": "longest", "exit_tage_retarget_policy": "conservative",
              "exit_tage_nt_mode": "taken_only", "exit_tage_hysteresis": 1,
              **{"exit_tage_" + name: False for name in EXIT_SWITCHES},
              "direction_policy": "weak_alt", "exit_policy": "first",
@@ -323,6 +339,9 @@ def configure(changes: dict | None = None) -> dict:
         integer(s["parallel"]["workers"], "simulation.parallel.workers")
     smt = c["smt"]
     choice(smt["mode"], SMT_MODES, "smt.mode")
+    if (c["frontend"]["tage"]["training"] or {}).get("visibility") in ("strict", "context"):
+        if smt["mode"] != "disabled" or any(backend_name(n) != "basic_block_ooo_commit" for n in enabled):
+            raise ValueError("reconstructed live history needs single-thread basic_block_ooo_commit publication")
     integer(smt["threads"], "smt.threads", 2, 2)
     integer(smt["initial_priority"], "smt.initial_priority", 0, 1)
     choice(smt["dispatch_policy"], ("majority_feedback",), "smt.dispatch_policy")
@@ -689,7 +708,7 @@ def validate_frontend(f: dict, path: str) -> None:
     f["history"]["update"] = HISTORY_MODES.get(f["history"]["update"], f["history"]["update"])
     choice(f["history"]["update"], ("per_branch", "per_bundle"), path + ".history.update")
     choice(f["history"]["stale_policy"], ("relookup", "use_stale"), path + ".history.stale_policy")
-    replacement = ("lru", "plru", "random", "fifo")
+    replacement = ("lru", "plru", "random", "fifo", "hash", "score")
     l0 = f["l0_btb"]
     boolean(l0["enabled"], path + ".l0_btb.enabled")
     unlimited_or(l0["entries"], path + ".l0_btb.entries")
@@ -722,10 +741,11 @@ def validate_frontend(f: dict, path: str) -> None:
                 or depth & (depth - 1) or depth > sets):
             raise ValueError(f"{path}.l1_btb requires finite power-of-two sets, ways and extended_entries <= sets")
         if (f["instruction_bytes"] != 4 or f["fetch_width"] not in (1, 2, 4, 8)
-                or l1["organization"] != "per_bundle" or l1["replacement"] != "fifo"
+                or l1["organization"] != "per_bundle" or (l1["replacement"] != "fifo" and
+                    not (l1["layout"] == "single" and l1["replacement"] in ("hash", "plru", "score")))
                 or l1["latency"] != 1 or l1["single_port"]
                 or (l1["read_ports"], l1["write_ports"]) != (1, 1)):
-            raise ValueError(f"{path}.l1_btb RTL mode requires 4-byte slots, bundled FIFO rows and 1R1W latency 1")
+            raise ValueError(f"{path}.l1_btb RTL mode requires 4-byte slots, bundled rows and 1R1W latency 1")
         if l1["tag_bits"] > 62 - (f["fetch_width"] - 1).bit_length() - (sets - 1).bit_length():
             raise ValueError(f"{path}.l1_btb.tag_bits exceeds the source PC")
     if (l1["rtl_compatible"] and f["predictor"] == "gshare_len5"
@@ -758,6 +778,15 @@ def validate_frontend(f: dict, path: str) -> None:
         integer(spec["offset_bits"], f"{path}.{name}.offset_bits", 2, 64)
         integer(spec["latency"], f"{path}.{name}.latency", 0)
         choice(spec["replacement"], replacement, f"{path}.{name}.replacement")
+        choice(spec["training"], ("counter", *EXIT_BTB_SCORES), f"{path}.{name}.training")
+        if spec["replacement"] == "score" and spec["training"] == "counter":
+            raise ValueError(f"{path}.{name} score replacement requires single-exit score training")
+        if (spec["training"] != "counter" or spec["replacement"] == "hash"
+                or (name == "l1_btb" and spec["rtl_compatible"] and spec["replacement"] == "plru")):
+            if spec["layout"] != "single" or not f["compact_transport"]:
+                raise ValueError(f"{path}.{name} exit training and replacement require compact single-exit storage")
+            if spec["ways"] == UNLIMITED or spec["ways"] & (spec["ways"] - 1):
+                raise ValueError(f"{path}.{name} exit policies require power-of-two ways")
         choice(spec["organization"], ("per_slot", "per_bundle"), f"{path}.{name}.organization")
     integer(l0["counter_bits"], path + ".l0_btb.counter_bits", 1, 8)
     bim = f["bim"]
@@ -780,6 +809,39 @@ def validate_frontend(f: dict, path: str) -> None:
     if not isinstance(t["tables"], list) or not t["tables"]:
         raise ValueError(f"{path}.tage.tables must be a nonempty list")
     seq = t["sequence"]
+    rules = t["training"]
+    if t["corrector"] is not None or t["experiment"] is not None:
+        from .statistical import validate
+        validate(f)
+    if rules is not None:
+        if not isinstance(rules, dict) or not isinstance(seq, dict) or not seq.get("partial"):
+            raise ValueError("predictor.training requires a partial sequence")
+        for key, value in rules.items():
+            if key not in EXIT_TRAINING:
+                raise ValueError(f"unknown predictor.training.{key}")
+            if key in ("silent", "incremental"):
+                boolean(value, "training." + key)
+            else:
+                choice(value, EXIT_TRAINING[key], "training." + key)
+        if seq.get("deepen") and "expand" in rules:
+            raise ValueError("choose either training.expand or sequence.deepen")
+        live = rules.get("visibility", "snapshot") != "snapshot"
+        fresh = rules.get("visibility") in ("strict", "context")
+        if fresh and (seq["agree"] or f["btq"]["capacity"] == UNLIMITED or f["btq"]["capacity"] > 16):
+            raise ValueError("current-state learner requires ordinary BIM and at most 16 BTQ entries")
+        if live and (t["exit_tage_train_alternate"] or t["exit_tage_chooser"] or rules.get("incremental")
+                     or (not fresh and t["exit_tage_hysteresis"] != 1) or t["training_policy"] != "tage_buffer"
+                     or f["tage_pc_mode"] != "fetch_start" or f["history"]["update"] != "per_branch"
+                     or f["history"]["stale_policy"] != "relookup"):
+            raise ValueError("live Exit training requires a single provider, fetch-start and per-branch history")
+        if rules.get("base","standard") != "standard" and (live or t["exit_tage_hysteresis"] != 1):
+            raise ValueError("base isolation requires unshared BIM and ordinary tagged SRAM")
+        if rules.get("exception") == "protect" and rules.get("allocate", "normal") not in ("normal", "short"):
+            raise ValueError("protected exceptions require uninhibited allocation")
+        if rules.get("footprint") == "pair" and ((live and not fresh) or t["exit_tage_train_alternate"]):
+            raise ValueError("pair metadata supports SRAM provider and victim only")
+        if rules.get("exception") in ("suffix", "free", "adaptive") and (seq.get("deepen") or "expand" in rules):
+            raise ValueError("compatible exceptions own prefix expansion")
     if seq is not None:
         if not isinstance(seq, dict) or set(seq) != {"partial", "deepen", "credit", "fold", "agree", "transition"}:
             raise ValueError("invalid predictor.sequence options")
@@ -828,8 +890,14 @@ def validate_frontend(f: dict, path: str) -> None:
     boolean(t["defer_aging"], path + ".tage.defer_aging")
     boolean(t["single_table"], path + ".tage.single_table")
     choice(t["record_mode"], ("standard", "two", "exit", "exit_packed", "slot_packed"), path + ".tage.record_mode")
-    integer(t["exit_tage_ways"], path + ".tage.exit_tage_ways", 1)
-    choice(t["exit_tage_ways"], (1, 2, 4), path + ".tage.exit_tage_ways")
+    ways = t["exit_tage_ways"]
+    if isinstance(ways, list) and (t["record_mode"] != "exit_packed" or len(ways) != len(t["tables"])):
+        raise ValueError("predictor.ways requires one way count per packed Exit TAGE bank")
+    for count in ways if isinstance(ways, list) else [ways]:
+        integer(count, path + ".tage.exit_tage_ways", 1, 4)
+    choice(t["exit_tage_victim"], ("first", "weak"), path + ".tage.exit_tage_victim")
+    if t["exit_tage_victim"] != "first" and t["record_mode"] != "exit_packed":
+        raise ValueError("predictor.victim requires packed Exit TAGE")
     choice(t["exit_tage_policy"], ("longest", "confidence", "tier"), path + ".tage.exit_tage_policy")
     choice(t["exit_tage_retarget_policy"], ("conservative", "balanced", "aggressive"),
            path + ".tage.exit_tage_retarget_policy")
@@ -871,8 +939,9 @@ def validate_frontend(f: dict, path: str) -> None:
         reduced = t["record_mode"] == "two" and depths == [128] * 6
         if (not t["single_table"] or f["fetch_width"] != 8
                 or [b["history_length"] for b in history_banks] != [2, 4, 8, 16, 32, 64]
-                or [b["tag_bits"] for b in history_banks] != [7, 7, 8, 8, 9, 9]
-                or (not packed and f["bim"]["entries"] != 2048) or t["training_buffer_depth"] != 2
+                or [b["tag_bits"] for b in history_banks] != (t.get("experiment") or {}).get("tags",[7, 7, 8, 8, 9, 9])
+                or (not packed and f["bim"]["entries"] != 2048) or (t["training_buffer_depth"] != 2
+                    and not (packed and seq and t["training_buffer_depth"] in (4, 8)))
                 or (not packed and depths != RECORD_DEPTHS and not reduced)):
             raise ValueError("two-record and exit TAGE require eight slots, the six reference banks "
                              "(also 128 rows each for two-record), a finite BIM and two-entry forwarding")
@@ -910,7 +979,8 @@ def validate_frontend(f: dict, path: str) -> None:
     boolean(t["rtl_compatible"], path + ".tage.rtl_compatible")
     if t["rtl_compatible"]:
         if (f["predictor"] != "tage_len5" or not l1["rtl_compatible"] or len(t["tables"]) > 8
-                or t["training_policy"] != "tage_buffer" or t["training_buffer_depth"] not in (None, 2)
+                or t["training_policy"] != "tage_buffer" or (t["training_buffer_depth"] not in (None, 2)
+                    and not (packed and seq and t["training_buffer_depth"] in (4, 8)))
                 or any((rows := bank["entries"]) == UNLIMITED or rows & (rows - 1)
                        or rows.bit_length() - 1 + bank["tag_bits"] > 62 - (f["fetch_width"] - 1).bit_length()
                        for bank in t["tables"])):

@@ -11,9 +11,12 @@ from .frontend import actual_direction
 def observe(sim, warmup):
     """Return a finalizer. Its outputs never enter the simulator's decision path."""
     fe = sim.frontend
+    if getattr(fe, "live_learner", None):
+        from .sc_live import observe as observe_live
+        observe_live(fe)
     t = fe.predictors.tage
     assert not t.two and not t.slot_tagged and all(n == 1 for n in t.groups)
-    banks = [Counter(bank=i, history=b["history_length"], capacity=b["entries"] * t.records)
+    banks = [Counter(bank=i, history=b["history_length"], capacity=b["entries"] * t.bank_records[i])
              for i, b in enumerate(t.tables)]
     detail = Counter()
     requests, retired, feedback = {}, {}, {}
@@ -26,6 +29,21 @@ def observe(sim, warmup):
     record, drop = fe.record_prediction, fe.btq.drop
     check = fe.ring_check
     packed_hits = []
+    promoted = set()
+    update = t._update_exit
+
+    def update_exit(meta, state, taken, correction, stats):
+        loc = state.provider
+        correct, _ = t._exit_feedback(meta, state, taken)
+        if loc in promoted and correct is not None:
+            promoted.remove(loc)
+            stats["promotion_graded"] += 1
+            stats["promotion_wrong"] += not correct
+        before = stats["compatible_promotion"]
+        changed = update(meta, state, taken, correction, stats)
+        if stats["compatible_promotion"] > before:
+            promoted.add(loc)
+        return changed
 
     def context(i, pc, history):
         word = pc >> (2 if t.pc_mode == "fetch_start" else 5)
@@ -42,6 +60,8 @@ def observe(sim, warmup):
         write(w, stats, physical=physical, install=install)
         if w.tag is None:
             return
+        if install or (t.exit and w.invalidates_exit):
+            promoted.discard(w.location)
         i, row, way = w.location
         cell = resident.get(w.location)
         loc = None if t.exit and w.invalidates_exit else w.location
@@ -86,6 +106,9 @@ def observe(sim, warmup):
     def direction(bundle, history):
         nonlocal tick
         result = lookup(bundle, history)
+        if not warmup or sim.warm:
+            detail["tag_reads"] += sum(bundle.entered > b["entries"] for b in t.tables)
+            detail["bim_reads"] += int(bool(fe.predictors.tage_base) and bundle.entered > fe.predictors.scrub_rows)
         tick += 1
         slots = [s.pc >> 2 & 7 for s in fe.conditional_slots(bundle)]
         if not slots:
@@ -120,6 +143,8 @@ def observe(sim, warmup):
         if client != "tage":
             return train(entry, cycle, client)
         c = sim.stats.counts
+        if not warmup or sim.warm:
+            detail["bim_writes"] += int("bim" in entry.fetched.meta.get("tage", {}))
         keys = ("suppressed_allocations", "allocations", "suppressed_provider_updates", "provider_updates")
         before = [c["tage_training_" + k] for k in keys]
         train(entry, cycle, client)
@@ -149,6 +174,10 @@ def observe(sim, warmup):
             alt=m.get("alternate_exit" if t.exit else "alt_taken"),
             hits=[(i, s, c, u, alias) for i, s, c, u, _, alias in matched],
             prior_loss=losses[slot], ordinal=ordinal)
+        if "sc_vote" in m:
+            v=m["sc_vote"]
+            retired[f.index].update(sc_score=v.score,sc_gate=v.gate,sc_c=v.confidence,sc_raw=v.raw,
+                                    sc_raw_exit=m["sc_raw_exit"],sc_proposed=v.proposed,sc_accept=v.accepted)
         if f.index < warmup or not m or t.exit and not deciding:
             return
         for bank in banks:
@@ -216,11 +245,15 @@ def observe(sim, warmup):
                 bank["installs_observed"] += 1
                 bank["reused"] += int(g["used"])
         for i, bank in enumerate(banks):
+            for _, e in t.entries(i):
+                detail[f"C{e.counter}"] += 1
+                detail[f"U{e.useful}"] += 1
             bank["occupied"] = t.valid[i]
             bank["peak"] = max(bank["peak"], t.valid[i])
             assert bank["hits"] <= bank["probes"]
         return dict(observations=result, banks=banks, detail=detail)
 
+    t._update_exit = update_exit
     t.read_rows, t._tagged_write = read_rows, tagged_write
     fe.direction_lookup, fe.train_client, fe.record_prediction = direction, train_client, score
     fe.btq.drop, fe.ring_check = dropped, ring_check

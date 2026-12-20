@@ -13,7 +13,7 @@ ALIASES = {"tage_slot": "fe_tage_exit", "tage_exit": "fe_tage_exit", "tage_exit_
            "tage_two_record": "fe_tage_two_record", "tage_single_table": "fe_tage_single_table_configured",
            "legacy_tage_len5": "tage_len5", "legacy_gshare_len5": "gshare_len5",
            "perfect_direction": "ideal", "l0_l1": "fe_l0_l1", "tage_len5": "fe_tage_g1", "gshare_len5": "fe_per_slot"}
-EXIT_OPTIONS = ("ways", "policy", "retarget_policy", "nt_mode", "hysteresis", *EXIT_SWITCHES)
+EXIT_OPTIONS = ("ways", "victim", "policy", "retarget_policy", "nt_mode", "hysteresis", *EXIT_SWITCHES)
 
 
 def merge(base, overrides):
@@ -110,6 +110,12 @@ def profile_config(base, profile, options, implicit_width):
             if type(rows) is not int or rows < 1 or rows & (rows - 1):
                 raise ValueError(f"sets must contain positive power-of-two depths, got {sets}")
             bank["entries"] = rows
+    if isinstance(pred.get("experiment"),dict) and "tags" in pred["experiment"]:
+        widths=pred["experiment"]["tags"]
+        if not isinstance(widths,list) or len(widths)!=len(t["tables"]):
+            raise ValueError("experimental widths require one value per bank")
+        for bank,bits in zip(t["tables"],widths):
+            bank["tag_bits"]=bits
     if spec:
         raise ValueError(f"unknown key {next(iter(spec))}")
     if pred:
@@ -181,7 +187,17 @@ def resolve(raw, options=None, info=None):
             tage.pop("exit_tage_nt_mode")
         # Default-off additions must preserve previous control IDs.
         fingerprint = deepcopy(changes)
+        for level in ("l0_btb", "l1_btb"):
+            if fingerprint["frontend"][level]["training"] == "counter":
+                del fingerprint["frontend"][level]["training"]
         params = fingerprint["frontend"]["tage"]
+        for option in ("corrector", "experiment"):
+            if params[option] is None:
+                del params[option]
+        if params["exit_tage_victim"] == "first":
+            del params["exit_tage_victim"]
+        if params["training"] is None:
+            del params["training"]
         if params["sequence"] is None:
             del params["sequence"]
         elif not params["sequence"]["transition"]:
@@ -207,8 +223,13 @@ def resolve(raw, options=None, info=None):
         policy = ""
         if tage["record_mode"] == "exit_packed":
             depths = "-".join(str(b["entries"]) for b in tage["tables"])
+            ways = tage["exit_tage_ways"]
+            if isinstance(ways, list):
+                ways = "-".join(map(str, ways))
             policy = (f".{tage['exit_tage_retarget_policy']}.{tage['exit_tage_nt_mode']}."
-                      f"{tage['exit_tage_ways']}w.{depths}.{tage['exit_tage_policy']}")
+                      f"{ways}w.{depths}.{tage['exit_tage_policy']}")
+            if tage["exit_tage_victim"] != "first":
+                policy += "." + tage["exit_tage_victim"]
         if tage["record_mode"] == "slot_packed":
             policy = ".slot2." + "-".join(str(b["entries"]) for b in tage["tables"])
         bim = changes["frontend"]["bim"]["entries"]

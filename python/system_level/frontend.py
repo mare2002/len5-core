@@ -30,7 +30,7 @@ from .image import Image, Static, pc_add, sign
 from .instruction import Instruction
 from .metrics import Metrics
 from .predictors import BTB, BTBHit, Bimodal, SharedBIM, GShare, Ports, TAGE, displacement, displacement_width, index_bits, mask, train_counter, Bypass
-from .predictor_hardware import tag_groups, table_payloads, ebtb_owner_bits, history_live_bound
+from .predictor_hardware import btb_score_bits, victim_bits, tag_groups, exit_ways, table_payloads, ebtb_owner_bits, history_live_bound
 from .ras import RAS, Checkpoint
 from .workload import Timing
 
@@ -53,12 +53,6 @@ def target_storage_bits(f: dict, address_bits: int = 64) -> dict:
         label = "packed" if short else "declared"
         offsets = lambda bits: max(0, bits - 2) if short else bits
 
-        def replacement(spec, sets, ways):
-            if ways == 1:
-                return 0
-            index = index_bits(ways)
-            return sets * {"fifo": index, "lru": ways * index, "plru": ways - 1, "random": 0}[spec["replacement"]]
-
         l0_bits = l1_bits = ebtb_bits = 0
         if f["predictor"] != "ideal" and l0["enabled"]:
             entries, ways = l0["entries"], l0["ways"]
@@ -68,7 +62,7 @@ def target_storage_bits(f: dict, address_bits: int = 64) -> dict:
                 slots = width if l0["organization"] == "per_bundle" else 1
                 column = 2 + l0["counter_bits"] + offsets(l0["offset_bits"])
                 l0_bits = entries * (1 + l0["tag_bits"] + slots * column)
-                l0_bits += replacement(l0, entries // ways, ways)
+                l0_bits += victim_bits(l0) * (entries // ways)
         if f["predictor"] in MULTI_LEVEL:
             sets, ways = l1["sets"], l1["ways"]
             slots = width if l1["organization"] == "per_bundle" else 1
@@ -78,7 +72,7 @@ def target_storage_bits(f: dict, address_bits: int = 64) -> dict:
                 l1_bits = None
             else:
                 l1_bits = sets * ways * (1 + l1["tag_bits"] + slots * column)
-                l1_bits += replacement(l1, sets, ways) + address_bits + ways * (1 + slots * column)
+                l1_bits += victim_bits(l1) * sets + address_bits + ways * (1 + slots * column)
                 if l1["rtl_compatible"]:
                     l1_bits += 2 * (max(1, index_bits(sets)) + way_bits + slot_bits + 2 + 1) + 1
             if depth == "unlimited":
@@ -98,11 +92,14 @@ def target_storage_bits(f: dict, address_bits: int = 64) -> dict:
         if short and f["compact_transport"]:
             first, second = table_payloads(f)
             if l0["enabled"] and l0_bits is not None:
-                l0_bits = entries * (1 + l0["tag_bits"] + first) + replacement(l0, entries // l0["ways"], l0["ways"])
+                valid = int(l0.get("training", "counter") == "counter")
+                l0_bits = entries * (valid + l0["tag_bits"] + first) + victim_bits(l0) * (entries // l0["ways"])
             single = l1["layout"] == "single"
-            l1_bits = sets * (ways * (second + l1["tag_bits"]) + 1 + way_bits)
+            valid = int(l1.get("training", "counter") == "counter")
+            victim = way_bits if l1["replacement"] == "fifo" else victim_bits(l1)
+            l1_bits = sets * (ways * (second + l1["tag_bits"]) + valid + victim)
             l1_bits += ways + (index_bits(sets) - index_bits(depth) if depth else 0)
-            l1_bits += ways * (second - (index_bits(width) + 4 if single else 0))
+            l1_bits += ways * (second - (index_bits(width) + 2 + btb_score_bits(l1) if single else 0))
             if not single:
                 l1_bits += 2 * (max(1, index_bits(sets)) + way_bits + slot_bits + 2) + 3
             if depth:
@@ -151,16 +148,19 @@ def predictor_storage_bits(f: dict, address_bits: int = 64) -> dict:
         if t["record_mode"] == "two":
             sizes = [table(x["entries"], x["tag_bits"] + 2 + 2 * (1 + 2 + 3)) for x in t["tables"]]
         elif t["single_table"]:
-            ways = t["exit_tage_ways"] if t["record_mode"] in ("exit_packed", "slot_packed") else 1
             sizes = [table(x["entries"], ways * (x["tag_bits"] + (columns - 1).bit_length() + 6))
-                     for x in t["tables"]]
+                     for x, ways in zip(t["tables"], exit_ways(t), strict=True)]
         bits["tage"] = None if None in sizes else sum(sizes)
-        if t["training_policy"] == "btq_broadcast":
+        training = t.get("training") or {}
+        if training.get("exception") == "adaptive":
+            bits["suffix_preference"] = 4
+        if t["training_policy"] == "btq_broadcast" or training.get("visibility", "snapshot") != "snapshot":
             bits["tage_bypass"] = 0
         elif t["record_mode"] in ("exit_packed", "slot_packed"):
-            # Two recent writes, including their way addresses, and three control bits per bank.
-            bits["tage_bypass"] = sum(2 * (max(1, index_bits(x["entries"])) + index_bits(ways)
-                                            + x["tag_bits"] + 9) + 3 for x in t["tables"])
+            depth = t["training_buffer_depth"] or 2
+            bits["tage_bypass"] = sum(depth * (max(1, index_bits(x["entries"])) + index_bits(ways)
+                                                + x["tag_bits"] + 10) + index_bits(depth)
+                                      for x, ways in zip(t["tables"], exit_ways(t), strict=True))
         elif t["training_policy"]:
             depth = t["training_buffer_depth"] or 2
             bits["tage_bypass"] = depth * sum(48 + x["tag_bits"] + t["counter_bits"] + t["useful_bits"]
@@ -269,6 +269,8 @@ class Bundle:
     final_time: int = 0
     lookup: dict | None = None
     lookup_history: int = 0
+    sc_local: int | None = None
+    sc_ahead: tuple | None = None
     history_ptr: int | None = None
     done: bool = False
     fetched: list = field(default_factory=list)
@@ -382,10 +384,12 @@ class PredictorSet:
             if f["tage"]["exit_tage_hysteresis"] == 4:
                 self.tage_base.table = SharedBIM(f["bim"]["entries"], f["fetch_width"])
             self.tage_base.table.initial = self.tage_base.table.mid
-            self.tage_base_bypass = Bypass(2, refresh_on_hit=False)
+            if not self.tage.live_base:
+                depth = 8 if self.tage.rules.get("base") == "fifo8" else 2
+                self.tage_base_bypass = Bypass(depth, refresh_on_hit=False)
         self.direction = self.tage or (self.gshare if kind in ("gshare", "gshare_len5") else None)
         spec = f["tage"] if self.tage else f["gshare"]
-        self.direction_latency = spec["latency"]
+        self.direction_latency = spec["latency"] + (spec.get("corrector") or {}).get("extra_cycle", 0)
         self.scrub_rows = (f["bim"]["entries"] // f["fetch_width"] if self.tage and self.tage.rtl_compatible else
                            f["gshare"]["entries"] // f["fetch_width"] if rtl_gshare else 0)
         if strict:
@@ -447,6 +451,12 @@ class Frontend:
         self.btq_width = limit(width) if width is not None else (
             limit(config["execution"]["units"]["branch"]["rs_issue_width"]) if f["l1_btb"]["rtl_compatible"] else inf)
         self.btq = BTQ(f["btq"]["capacity"], stats, self.predictors.tage)
+        self.live_learner = None
+        self.reread_cycle = None
+        self.reread_wait = 0
+        if self.predictors.tage and self.predictors.tage.fresh:
+            from .sc_live import LiveLearner
+            self.live_learner = LiveLearner(self.predictors.tage)
         self.rng = Random(f"{seed}:wrong-path:{thread_id}")
         self.units = {name: distribution(unit["latency"], minimum=0)
                       for name, unit in config["execution"]["units"].items()}
@@ -466,6 +476,10 @@ class Frontend:
             if capacity < minimum:
                 raise ValueError(f"frontend.hardware.history_capacity must be at least {minimum}")
         self.ring = HistoryRing(capacity, self.predictors.history_length) if capacity else None
+        if not self.ring and self.predictors.tage and self.predictors.tage.visibility in ("minimal", "all", "reselect"):
+            raise ValueError("ring-based live training requires bounded queues and history")
+        if not self.ring and self.predictors.tage and self.predictors.tage.sc and self.predictors.tage.sc.reindex:
+            raise ValueError("SC address reconstruction requires a bounded history ring")
         self.confirmed_ptr = 0
         self.history_mask = mask(self.predictors.history_length)
         self.seq = 0
@@ -1082,6 +1096,19 @@ class Frontend:
             self.predecode.popleft()
             bundle.entered = cycle
             self.output.append(bundle)
+            if self.predecode and self.predecode[0].sc_ahead is not None:
+                # Bind the incoming pointer only after the older correction.
+                younger = self.predecode[0]
+                if self.ring is not None:
+                    younger.history_ptr = self.ring.next
+                    self.ring_check("lookup", younger.history_ptr, self.history)
+                if younger.sc_ahead != bundle.bits:
+                    self.stats.counts["sc_overlap_replays"] += 1
+                    self.start_lookup(younger, cycle)
+                else:
+                    assert younger.lookup_history == self.history
+                    self.stats.counts["sc_overlap_kept"] += 1
+                younger.sc_ahead = None
 
     def start_lookup(self, bundle: Bundle, cycle: int) -> None:
         p = self.predictors
@@ -1090,9 +1117,32 @@ class Frontend:
             bundle.lookup = None
             bundle.final_time = max(bundle.final_time, cycle + 1)
             return
+        if p.tage and p.tage.sc and p.tage.sc.pipeline:
+            # A provisional-history replay may cross the SRAM scrub boundary.
+            bundle.entered = cycle
         bundle.lookup = self.direction_lookup(bundle, self.history)
         bundle.lookup_history = self.history
-        bundle.final_time = max(bundle.final_time, cycle + p.direction_latency)
+        bundle.final_time = max(bundle.final_time, cycle + self.response_delay(bundle))
+
+    def response_delay(self, bundle):
+        p = self.predictors
+        if p.tage and p.tage.sc and p.tage.sc.early_bypass and not p.tage.sc.wait_for_correction(bundle.lookup):
+            self.stats.counts["sc_stage_bypasses"] += 1
+            return p.direction_latency-1
+        return p.direction_latency
+
+    def provisional_bits(self, older, pipeline):
+        """Forward raw history only. The correction stage owns RAS, cut and successor."""
+        if pipeline == "stale":
+            return NONE
+        count = 0
+        for item in self.conditional_slots(older):
+            count += 1
+            if older.lookup and item.pc in older.lookup:
+                m = older.lookup[item.pc][1]["tage"]
+                if m["sc_raw_exit"] == (item.pc >> 2) & 7:
+                    return count, 1
+        return count, 0
 
     @staticmethod
     def conditional_slots(bundle):
@@ -1121,6 +1171,9 @@ class Frontend:
                     counts["exit_bias_overrides"] += not bim[slot][0]
                     bim[slot] = True, bim[slot][1]
         meta = p.tage.predict_exit(rows, bim, counts)
+        if p.tage.visibility == "reselect":
+            meta["eligible"] = sum(1 << s for s in by_slot)
+            meta["forward"] = sum(1 << s for s, item in by_slot.items() if p.tage.agree and forward_branch(item))
         counts["tage_lookups"] += 1
         counts[f"tage_lookups:{start}"] += 1
         counts["tage_provider_hits"] += meta["provider"] is not None
@@ -1169,7 +1222,11 @@ class Frontend:
                     (entry.tag if p.tage.two else entry.tag.tag) != tag
                     for _, tag, entry in rows if entry)
             if p.tage.exit:
-                return self.exit_lookup(slots, rows, start, bundle) if slots else {}
+                lookup = self.exit_lookup(slots, rows, start, bundle) if slots else {}
+                if p.tage.sc:
+                    return p.tage.sc.choose(bundle.pc, history, [s.pc for s in slots], lookup,
+                                            True, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local)
+                return lookup
         if p.tage and p.tage.exit:
             return {}
         for item in bundle.slots:
@@ -1203,6 +1260,9 @@ class Frontend:
             elif base_valid:
                 taken, meta = p.gshare.predict(item.pc, history)
                 lookup[item.pc] = (taken, {"gshare": meta})
+        if p.tage and p.tage.sc and base_valid:
+            return p.tage.sc.choose(bundle.pc, history, [s.pc for s in self.conditional_slots(bundle)],
+                                    lookup, False, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local)
         return lookup
 
     def finalize(self, bundle: Bundle, cycle: int) -> None:
@@ -1496,12 +1556,20 @@ class Frontend:
     def confirm_span(self, hist_in: int, bits: tuple) -> None:
         """Basic-block publication: the block's incoming history must equal the confirmed history."""
         assert hist_in == self.confirmed, "a published block must continue the confirmed history"
+        if self.live_learner:
+            self.live_learner.publish(bits)
         self.confirmed = append(hist_in, bits, self.predictors.history_length)
         self.confirmed_ptr += bits[0]
         if self.ring is not None:
             self.ring_check("confirmed", self.confirmed_ptr, self.confirmed)
 
     def record_prediction(self, fetched: Fetched | None) -> None:
+        if self.live_learner:
+            if self.live_learner.gaps:
+                self.live_learner.commit(sum(e.safe for e in self.btq.entries),
+                                         fetched.static.cfi == "branch" if fetched else None)
+            else:
+                self.live_learner.commit()
         if fetched is None or fetched.index is None or fetched.index < self.config["simulation"]["warmup_instructions"]:
             return
         self.prediction_statistics(fetched.source, fetched.slot, fetched.static, fetched.index)
@@ -1604,6 +1672,10 @@ class Frontend:
             local, info = bundle.lookup[item.pc]
             counts["bp_dir_correct"] += local == taken
             tage = self.predictors.tage
+            if tage and tage.sc and "sc_vote" in info["tage"]:
+                # Instruction-scoped bp_ counters survive a warm-up cycle
+                # which publishes both warm and measured instructions.
+                tage.sc.record(info["tage"], item.pc >> 2 & 7, taken, counts, prefix="bp_")
             if tage and tage.single:
                 self.score_exit(bundle, item, taken)
             if tage and tage.single and not tage.positive:
@@ -1686,9 +1758,16 @@ class Frontend:
                 continue
             if self.f["l1_btb"]["rtl_compatible"] and self.predictors.l1 is not None and "l1" not in bundle.hits:
                 return
-            if len(self.predecode) >= (1 if self.rtl_compatible else self.stage_capacity):
-                return
             p = self.predictors
+            pipeline = p.tage.sc.pipeline if self.rtl_compatible and p.tage and p.tage.sc else None
+            if len(self.predecode) >= (1 if self.rtl_compatible and not pipeline else self.stage_capacity):
+                return
+            ahead = None
+            if pipeline and self.predecode:
+                older = self.predecode[0]
+                if older.final_time > cycle+1 or older.lookup is None or older.done:
+                    return
+                ahead = self.provisional_bits(older, pipeline)
             if self.rtl_compatible and p.direction is not None and not p.direction.ports.read(cycle):
                 self.stats.counts["fe_direction_read_conflicts"] += 1
                 return
@@ -1700,12 +1779,16 @@ class Frontend:
             bundle.final_time = cycle + self.f["pipeline"]["predecode_latency"]
             if self.rtl_compatible and p.direction is not None:
                 bundle.lookup_history = self.history
-                if self.ring is not None:
+                if ahead is not None:
+                    bundle.sc_ahead = ahead
+                    bundle.lookup_history = append(self.history, ahead, p.history_length)
+                    self.stats.counts["sc_overlap_reads"] += 1
+                elif self.ring is not None:
                     bundle.history_ptr = self.ring.next
                     self.ring_check("lookup", bundle.history_ptr, self.history)
-                bundle.lookup = self.direction_lookup(bundle, self.history)
-                bundle.final_time = cycle + max(1, p.direction_latency)
-                self.stats.event(cycle, "fe_direction_launch", bundle=bundle.seq, pc=bundle.pc, history=self.history)
+                bundle.lookup = self.direction_lookup(bundle, bundle.lookup_history)
+                bundle.final_time = cycle + max(1, self.response_delay(bundle))
+                self.stats.event(cycle, "fe_direction_launch", bundle=bundle.seq, pc=bundle.pc, history=bundle.lookup_history)
             if p.l1 is not None:
                 bundle.final_time = max(bundle.final_time, bundle.created + self.f["l1_btb"]["latency"])
             if p.direction is not None and p.direction_start == "response" and not self.decoupled:
@@ -1746,6 +1829,9 @@ class Frontend:
         self.seq += 1
         bundle = Bundle(self.seq, self.pc, cycle, self.slots(self.pc), self.trace)
         p = self.predictors
+        if p.tage and p.tage.sc and p.tage.sc.local:
+            bundle.sc_local = p.tage.sc.local_read(bundle.pc)
+            counts["sc_local_reads"] += 1
         if self.rtl_compatible:
             start = self.start_class(bundle.pc)
             counts[f"fe_requests:{start}"] += 1
@@ -1774,6 +1860,60 @@ class Frontend:
         counts["fe_wrong_path_bundles"] += bundle.trace is None
 
     # ------------------------------------------------------------------ training
+
+    def reread_head(self, tage, entry, cycle):
+        """Optional two-cycle operation. Keep the safe head until its read returns."""
+        c = self.stats.counts
+        if self.reread_cycle is not None:
+            assert self.reread_cycle == cycle-1
+            self.reread_cycle = None
+            return False
+        policy = tage.experiment["reread"]
+        m = entry.fetched.meta["tage"]
+        state = entry.tage_training
+        vote = m.get("sc_vote")
+        actual = self.training_taken(entry)
+        if policy not in ("idle","wait") and not entry.fetched.mispredict:
+            return False
+        tag = policy in ("tag","both") and state and (state.provider or state.candidate)
+        sc = policy != "tag" and vote and vote.addresses and (vote.weak or vote.proposed!=actual)
+        if not tag and not sc:
+            return False
+        # Reserve a real port after prediction, with no prediction preemption.
+        # Conservatively use only cycles where the entire direction bus is idle.
+        if (self.predecode and not self.predecode[0].done) or not tage.ports.read(cycle):
+            c["sc_reread_conflicts"] += 1
+            if policy=="wait" and self.reread_wait < 2:
+                self.reread_wait += 1
+                c["sc_reread_waits"] += 1
+                return True
+            self.reread_wait = 0
+            return False
+        self.reread_wait = 0
+        self.reread_cycle = cycle
+        c["sc_reread_hold"] += 1
+        if tag:
+            # Capture in the occupied head. Consumption is next cycle only.
+            # The ordinary invalidation/ABA guards remain authoritative.
+            for loc in (state.provider,state.candidate):
+                if loc is None:
+                    continue
+                current = tage._resident(loc)
+                c["sc_reread_tags"] += 1
+                tage.busy.add(loc[0])  # prevent age between read and consume
+                if loc == state.provider:
+                    if not current or current.tag != state.provider_tag:
+                        state.replaced = True
+                    else:
+                        state.counter, state.useful = current.counter, current.useful
+                else:
+                    state.candidate_useful = current.useful if current else 0
+        if sc:
+            values = tuple(table[k] for table,k in zip(tage.sc.values,vote.addresses))
+            c["sc_reread_weights"] += len(values)
+            c["sc_reread_changed"] += values != vote.weights
+            m["sc_vote"] = replace(vote,weights=values)
+        return True
 
     def train(self, cycle: int) -> None:
         """Train from the BTQ head, in order, only after irrevocable commitment of the head."""
@@ -1805,7 +1945,7 @@ class Frontend:
                 if self.rtl_compatible:
                     if "gshare" not in fetched.meta:
                         needed.discard("gshare")
-                    if "tage" not in fetched.meta and self.predictors.tage is not None:
+                    if not self.live_learner and "tage" not in fetched.meta and self.predictors.tage is not None:
                         needed.difference_update(("bim", "tage"))
                     elif "tage" in needed:
                         # Base and tagged arrays share the RTL direction client.
@@ -1817,10 +1957,13 @@ class Frontend:
                     stats.counts["btq_direction_scrub_wait_cycles"] += 1
                     continue
                 if name == "tage" and self.predictors.tage.rtl_compatible:
-                    banks = tage.training_banks(fetched.meta["tage"], self.training_taken(entry))
+                    banks = (set(range(len(tage.tables))) if self.live_learner else
+                             tage.training_banks(fetched.meta["tage"], self.training_taken(entry)))
                     if banks & aging or any(cycle <= tage.tables[bank]["entries"] for bank in banks):
                         stats.counts["btq_tage_maintenance_wait_cycles"] += 1
                         stats.counts["btq_tage_age_wait_cycles"] += bool(banks & aging)
+                        continue
+                    if tage.experiment.get("reread") and self.reread_head(tage,entry,cycle):
                         continue
                 coalesced = self.f["btq"]["coalesce"] and written.get(name) == fetched.bundle
                 if name in tables and not coalesced and not tables[name].write(cycle):
@@ -1878,6 +2021,10 @@ class Frontend:
         kind = {"push": "call", "pop": "ret", "pop_push": "coroutine"}.get(action, item.cfi)
         p, counts = self.predictors, self.stats.counts
         # BTBs learn actual return targets too: they are the fallback when the RAS entry is invalid.
+        if client == "tage" and self.live_learner:
+            self.stats.event(cycle, "btq_client_write", uid=entry.uid, client=client, pc=item.pc)
+            self.live_learner.train(self, entry)
+            return
         if client in ("gshare", "tage") and self.ring is not None and fetched.source.history_ptr is not None:
             self.ring_check("train", fetched.source.history_ptr, fetched.source.lookup_history)
         if client not in ("l0_btb", "l1_btb") or target is not None:
@@ -1893,8 +2040,32 @@ class Frontend:
                        fetched.meta.get("l1_btb"), cfi=item.cfi, fetch_pc=request)
         if client in ("bim", "gshare", "tage"):
             base = p.bim or p.tage_base
+            direction = fetched.meta.get("tage")
+            state = entry.tage_training
+            if (client == "tage" and direction and p.tage.live
+                    and (taken or direction.get("sc_stop", direction["prediction"])
+                         or direction["slot"] == direction["last_slot"])):
+                source = fetched.source
+                history = source.lookup_history
+                if p.tage.visibility in ("minimal", "all", "reselect") and source.history_ptr is not None:
+                    # Only the bounded ring drives training. Full history is a differential check.
+                    history = self.ring.window(source.history_ptr, read_old=True)
+                    assert history == source.lookup_history, "incoming history lost before authorized service"
+                bim = {}
+                if p.tage.visibility == "reselect":
+                    for slot in range(p.tage.columns):
+                        if direction["eligible"] & (1 << slot):
+                            vote, saved = base.predict((request & ~31) + 4 * slot)
+                            bim[slot] = vote ^ bool(direction["forward"] & (1 << slot)), saved
+                    counts["live_bim_row_reads"] += 1
+                direction, state = p.tage.live_training(direction, request, history, bim, counts)
             if base is not None and (client == "bim" or client == "tage" and self.rtl_compatible):
-                if p.tage_base_bypass is None:
+                if client == "tage" and p.tage.live_base:
+                    if direction:
+                        vote = taken ^ (p.tage.agree and forward_branch(item))
+                        base.train((base.index(item.pc), 0), vote)
+                        counts["live_bim_updates"] += 1
+                elif p.tage_base_bypass is None:
                     base.train((base.index(item.pc), 0), taken)
                 elif (meta := fetched.meta.get("tage")) is not None:
                     index, saved = meta["bim"]
@@ -1908,8 +2079,24 @@ class Frontend:
                     meta = index, p.gshare.table.get(index)
                 p.gshare.train(item.pc, meta, taken, counts)
             if client == "tage" and "tage" in fetched.meta:
-                p.tage.train(fetched.meta["tage"], taken, counts, self.stats.histograms, entry.tage_training)
+                p.tage.train(direction, taken, counts, self.stats.histograms, state)
+                if p.tage.sc and "sc_vote" in fetched.meta["tage"]:
+                    sc = p.tage.sc
+                    if sc.local:
+                        sc.local_update(request, taken, counts)
+                    vote = fetched.meta["tage"]["sc_vote"]
+                    if sc.reindex:
+                        history = self.ring.window(fetched.source.history_ptr, read_old=True)
+                        assert history is not None, "SC training history overwritten"
+                        rebuilt = sc.recover(vote, p.tage, request, history, item.pc >> 2 & 7)
+                        assert rebuilt.addresses == vote.addresses, "SC key mismatch at safe service"
+                        counts["sc_reindexed"] += 1
+                        vote = rebuilt
+                    sc.train(vote, taken, counts, cycle, tage=p.tage)
+
     def apply_training(self, entry, cycle: int) -> None:
+        if self.live_learner:
+            self.live_learner.retire(entry)
         fetched = entry.fetched
         counts = self.stats.counts
         counts["btb_training_unknown_target"] += entry.resolution[1] is None
@@ -1965,4 +2152,4 @@ class Frontend:
                 self.stats.counts[f"tage_valid_entries:t{i}"] = valid
                 if spec["entries"] != "unlimited":
                     self.stats.counts[f"tage_rows:t{i}"] = spec["entries"]
-                    self.stats.counts[f"tage_capacity:t{i}"] = spec["entries"] * p.tage.records
+                    self.stats.counts[f"tage_capacity:t{i}"] = spec["entries"] * p.tage.bank_records[i]

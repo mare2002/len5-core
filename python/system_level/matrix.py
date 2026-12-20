@@ -230,6 +230,22 @@ def _trial_views(joint: dict | None, alone: dict, paired: bool) -> dict:
     return views
 
 
+def _pooled_ipc(rows, benchmarks, seeds, architectures):
+    """Pool raw counts only for complete single-thread benchmark panels."""
+    if len(benchmarks) < 2 or not seeds:
+        return None
+    totals = {}
+    for arch in sorted(architectures):
+        runs = [rows[label].get(seed, {}).get(arch, {}).get(0, {})
+                for label in benchmarks for seed in seeds]
+        if any(r.get("committed") is None or not r.get("cycles") for r in runs):
+            continue
+        committed = sum(r["committed"] for r in runs)
+        cycles = sum(r["cycles"] for r in runs)
+        totals[arch] = dict(committed=committed, cycles=cycles, ipc=committed / cycles)
+    return totals or None
+
+
 def build_matrix(report: dict) -> dict:
     pairs = {label: tuple(pair) for label, pair in report.get("benchmark_pairs", {}).items()}
     for run in report.get("runs", ()):
@@ -329,6 +345,7 @@ def build_matrix(report: dict) -> dict:
                 for f in report.get("failures", ())]
     return {"suite": report.get("suite", "Benchmark suite"), "names": sorted(names), "pairs": cells,
             "paired": bool(pairs),
+            "pooled_ipc": None if pairs else _pooled_ipc(rows, labels, report.get("seeds"), arch_names),
             # Report order first, so `backend@variant` names keep the configured order.
             "architectures": [a for a in dict.fromkeys([*report.get("architectures", ()), *ARCHITECTURES, *sorted(arch_names)])
                               if a in arch_names],
