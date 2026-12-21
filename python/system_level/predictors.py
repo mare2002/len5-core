@@ -775,10 +775,15 @@ class TAGE:
         self.fresh = self.visibility in ("strict", "context")
         self.live_base = self.fresh or self.visibility in ("all", "reselect") or self.rules.get("base") == "register"
         self.experiment = spec.get("experiment") or {}
+        self.phase_mask = self.experiment.get("skip_mask") in ("chron","phase")
         self.sc = None
         if spec.get("corrector"):
-            from .statistical import Corrector
-            self.sc = Corrector(spec["corrector"])
+            if "selector" in spec["corrector"]:
+                from .selection import ExitSelector
+                self.sc = ExitSelector(spec["corrector"])
+            else:
+                from .statistical import Corrector
+                self.sc = Corrector(spec["corrector"])
         self.suffix_preference = 0
         self.fold_pc = (self.positive or self.sequence or {}).get("fold", False)
         self.agree = bool(self.sequence and self.sequence["agree"])
@@ -881,8 +886,13 @@ class TAGE:
         tag = (address ^ fold(history, length, tag_bits) ^ (fold(history, length, tag_bits - 1) << 1)) & mask(tag_bits)
         return index, tag
 
-    def begin_bundle(self) -> None:
-        if self.rtl_compatible and not self.fresh:
+    def begin_bundle(self, position=None) -> None:
+        if self.phase_mask:
+            # Eight wires from the speculative history ring. A flush restores
+            # this phase automatically, even when it changes lookup count.
+            pos = position & 255
+            self.allocation_mask = pos ^ (pos >> 3) ^ ((pos << 5) & 255) ^ (pos >> 6)
+        elif self.rtl_compatible and not self.fresh:
             self.allocation_mask = (self.allocation_mask >> 1) ^ (0xfa if self.allocation_mask & 1 else 0)
 
     def midpoint(self, bank: int | None) -> int:
@@ -1039,6 +1049,13 @@ class TAGE:
 
     def _exit_bank(self, eligible, rows, stats, allocation_mask):
         admit = self.experiment.get("admit")
+        if (first := self.experiment.get("admission_depth")) is not None:
+            # Sample replacements in full long-history rows. LFSR bits
+            # 6 and 7 are disjoint from the six bank-priority bits.
+            eligible = [i for i in eligible if i<first or rows[i][2] is None
+                        or allocation_mask & (1 << (i+2))]
+        if self.experiment.get("skip_mask"):
+            allocation_mask = self._skip_mask(rows[4][0],rows[4][1],allocation_mask)
         if admit == "fixed":
             # Deterministic skip mask from already available lookup tags.
             allocation_mask = sum((tag & 1) << i for i,(_,tag,_) in enumerate(rows))
@@ -1133,7 +1150,15 @@ class TAGE:
                 if use_alt:
                     winner = alt
             if self.spec.get("exit_tage_train_alternate") and len(hits) > 1:
-                extra["alternate_bank"] = hits[-2]
+                if self.experiment.get("second")=="supply":
+                    # Only a tagged supplier after an open prefix contributes.
+                    if saved[provider][1]<0 and winner is not None:
+                        supply = next((i for i in reversed(hits[:-1])
+                                       if saved[i][1]>=0 and saved[i][0].slot==winner),None)
+                        if supply is not None:
+                            extra["alternate_bank"] = supply
+                else:
+                    extra["alternate_bank"] = hits[-2]
         if self.spec.get("exit_tage_compact_snapshot"):
             # A row installation invalidates the allocation/clear guard. Only
             # a match bit per bank is needed to exclude existing contexts.
@@ -1141,6 +1166,8 @@ class TAGE:
             if self.sc:
                 # Combinational, consumed before packing the selected lane.
                 extra["sc_hits"] = tuple((saved[i][0].slot, saved[i][1]) for i in hits)
+                if getattr(self.sc, "selector", False) or getattr(self.sc, "nominate", None):
+                    extra["selection_hits"] = tuple((i,saved[i][0].slot,*saved[i][1:]) for i in hits)
                 if self.sc.project:
                     extra["sc_project"] = tuple((e[0].slot,e[1]) for i,e in enumerate(saved)
                         if e and (self.sc.mode=="untagged" or not ((e[0].tag^locations[i][1])&3)))
@@ -1250,10 +1277,30 @@ class TAGE:
                 meta["blocked"] = len(blocked)
                 eligible = [b for b in eligible if b not in blocked]
             if self.rtl_compatible:
-                meta["allocation"] = self._masked_bank(eligible)
+                allocation_mask = self.allocation_mask
+                if self.experiment.get("skip_mask"):
+                    allocation_mask = self._skip_mask(locations[4][0][0],locations[4][1],allocation_mask)
+                meta["allocation"] = self._masked_bank(eligible,allocation_mask)
             else:
                 meta["allocation"] = self._choose_candidate(eligible, self.allocation_rng)
         return prediction, meta
+
+    def _skip_mask(self,row,tag,draw):
+        # Substitute only allocation priority. H32's existing tag and row
+        # are available together before selecting a candidate victim.
+        mode = self.experiment["skip_mask"]
+        if mode=="short":
+            return 0
+        stable = row ^ tag ^ (tag>>3)
+        if mode=="chron":
+            return draw
+        if mode=="phase":
+            return stable ^ draw
+        if mode=="folded":
+            return stable
+        if mode=="tail":
+            return (draw & 15) | (stable & 48)
+        return (draw & 48) | (stable & 15)
 
     def _masked_bank(self, eligible, allocation_mask=None):
         bits = self.allocation_mask if allocation_mask is None else allocation_mask
@@ -1410,6 +1457,8 @@ class TAGE:
         allocate = meta["prediction"] != taken
         if self.exit:
             allocate = self._exit_correction(meta, taken) is not None
+            if self.experiment.get("feedback") and "sc_stop" in meta:
+                allocate |= meta["sc_stop"] != taken
         if allocate:
             if (candidate := meta["allocation"]) is not None:
                 banks.add(candidate)
@@ -1824,6 +1873,17 @@ class TAGE:
             correct, delta = self._exit_feedback(meta, state, taken)
         if correct is None:
             stats["exit_unknown_provider"] += 1
+            if self.experiment.get("u")=="front":
+                # At an early SC cutoff only the disputed direction can
+                # be conclusive. Preserve C, slot and the original tag.
+                from .statistical import usefulness
+                delta = usefulness("front",meta,(state.provider_tag.slot,state.counter>=0),taken,0)
+                u = min(3, max(0,state.useful+delta))
+                if u!=state.useful:
+                    self._tagged_write(TaggedWrite(*state.provider,state.provider_tag,state.counter,u,3),stats)
+                    stats["tage_training_provider_updates"] += 1
+                    stats["exit_cut_credit"] += 1
+                    stats[f"u_change:{state.useful}:{u}"] += 1
             return False
         if not partial and (rule := self.experiment.get("u")):
             from .statistical import usefulness
@@ -1833,6 +1893,28 @@ class TAGE:
         useful = min(3, max(0, state.useful + delta))
         confidence = self._exit_confidence(state.counter)
         counter = self._next_confidence(state.counter, correct)
+        if (credit := self.experiment.get("confidence")) and not partial:
+            # Reuse the pair's confirmed direction interval. Test the raw
+            # evidence even when a separate U policy changes retention.
+            _,advantage = self._exit_feedback(meta,state,taken)
+            if credit=="earned" and correct and not state.useful and not advantage and confidence>=2:
+                counter=state.counter
+            elif credit=="switch" and not correct and advantage<0 and counter is not None:
+                counter=self._next_confidence(counter,False)
+            elif credit=="shield" and not correct and not advantage and state.useful and confidence>=3:
+                counter=state.counter
+            elif credit=="split" and not correct and taken and meta["slot"]<state.provider_tag.slot and counter is not None:
+                counter=self._next_confidence(counter,False)
+            elif credit=="rare" and not correct and confidence==4 and not state.useful:
+                counter=self._next_confidence(counter,False)
+            elif (credit in ("release","releaseall") and not correct and not taken and state.counter>=0
+                  and state.useful==0 and state.provider_tag.slot==meta["slot"] and advantage<0
+                  and (credit=="releaseall" or state.provider[0]==len(self.tables)-1)):
+                # A repeated early false T can be reinforced by another history
+                # with the same partial tag. Let A answer on the next lookup.
+                # No proof of a suffix exit is needed to drop the stale claim.
+                counter=correction=None
+                stats["exit_released"]+=1
         tag = state.provider_tag
         utility = None if partial else self.rules.get("utility")
         if utility == "whole":
@@ -1919,6 +2001,14 @@ class TAGE:
         stats["tage_training_operations"] += 1
         correction = self._exit_correction(meta, taken) if self.exit else None
         wrong = correction is not None if self.exit else meta["prediction"] != taken
+        raw_error = wrong
+        if (rule := self.experiment.get("feedback")) and "sc_stop" in meta:
+            final_error = meta["sc_stop"]!=taken
+            complete = taken or meta["slot"]==meta["last_slot"]
+            if rule=="final" or rule=="damage" and final_error or rule=="complete" and complete:
+                wrong = final_error
+            stats["sc_admit_new"] += wrong and not raw_error
+            stats["sc_admit_spared"] += raw_error and not wrong
         exception = self.rules.get("exception")
         extra = (exception in ("free", "adaptive") and taken and state.provider is not None
                  and state.counter < 0 and meta["slot"] > state.provider_tag.slot)
@@ -1969,8 +2059,20 @@ class TAGE:
                         effect = "unchanged"
                     stats["exit_suppressed_effect:" + effect] += 1
             elif self.exit:
-                if deciding and not state.useful and "alternate_bank" in meta:
-                    self._train_alternate(meta, taken, stats)
+                if deciding and "alternate_bank" in meta:
+                    second = self.experiment.get("second")
+                    train_alt = not state.useful
+                    if second in ("both","supply"):
+                        train_alt = True
+                    elif second=="weak":
+                        train_alt = raw_error and state.counter in (-1,0)
+                    elif second=="conflict":
+                        train_alt = meta["winner"]!=meta["alternate_exit"]
+                    elif second=="rescue":
+                        train_alt = raw_error and (taken or meta["slot"]==meta["last_slot"]) and (
+                            meta["alternate_exit"]==(meta["slot"] if taken else None))
+                    if train_alt:
+                        self._train_alternate(meta, taken, stats)
                 stats["tage_training_incorrect_provider_writes"] += "tag" in hazards
                 # Slot-local feedback cannot transfer another slot into the
                 # provider. Weaken this proposal and learn the taken slot separately.
@@ -2028,6 +2130,10 @@ class TAGE:
                 self._tagged_write(TaggedWrite(*state.provider, entry.tag, entry.counter,
                                                entry.useful, mask(self.useful_bits[bank])), stats)
                 stats["tage_training_provider_updates"] += 1
+        if wrong and not raw_error:
+            # Only admission follows the corrected decision. The old owner
+            # above is still graded on the unmodified issued claim.
+            correction = 0 if taken else -1
         if wrong and meta.get("no_suffix_install"):
             stats["rf_no_suffix_install"] += 1
             return
@@ -2121,8 +2227,9 @@ class TAGE:
                     initial = 1 if initial >= 0 else -2
                 if self.exit and initial < 0:
                     stats["exit_negative_allocations"] += 1
+                start_u = int(bank >= self.experiment.get("initial_u_from",len(self.tables)))
                 self._tagged_write(TaggedWrite(*state.candidate, tag, initial,
-                                               state.candidate_useful if same_tag else 0,
+                                               state.candidate_useful if same_tag else start_u,
                                                0 if same_tag else mask(self.useful_bits[bank])), stats,
                                    install=not same_tag)
         elif wrong and (meta["provider"] is not None or self.packed):

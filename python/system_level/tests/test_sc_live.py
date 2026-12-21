@@ -20,7 +20,7 @@ from system_level.workload import sample_timing
 def configuration(mode, name="dual", capacity=16, correct=False, gaps=False):
     raw, profiles = options()
     p = profiles[name]
-    if mode in ("first", "firstbound"):
+    if mode in ("first", "firstbound", "ends"):
         p["predictor"]["experiment"] = {"live": mode}
         mode = "context"
     if gaps:
@@ -113,7 +113,7 @@ class LiveRF(TestCase):
         self.assertEqual(normal["rf_reconstructed"], poisoned["rf_events"])
 
     def test_context_matches_recovered_requests(self):
-        for mode in ("context", "first", "firstbound"):
+        for mode in ("context", "first", "firstbound", "ends"):
             counts, _ = trace(mode, False)
             self.assertGreater(counts["btq_dropped_correct_path"], 0)
             self.assertEqual(counts["rf_start_changes"], 0)
@@ -142,7 +142,7 @@ class LiveRF(TestCase):
             self.assertEqual(keys, [(START+4, 1, 3, False), (*second, 6, True)])
 
     def test_sc_no_prediction_payload(self):
-        for mode in ("strict", "firstbound", "context"):
+        for mode in ("strict", "firstbound", "ends", "context"):
             normal, reference = trace(mode, False, True)
             poisoned, state = trace(mode, True, True)
             self.assertEqual(reference, state)

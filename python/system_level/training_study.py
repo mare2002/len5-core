@@ -215,6 +215,8 @@ def replay(cfg, data, delay=0, log=None, *, audit=None):
     fe = frontend(cfg)
     t, q, counts = fe.predictors.tage, fe.btq, fe.stats.counts
     assert fe.f["history"]["update"] == "per_branch" and not t.fresh
+    if t.phase_mask:
+        raise ValueError("allocation phase requires the cycle simulator's speculative ring")
     stream = synthetic(data) if isinstance(data, str) else trace_requests(fe, data)
     uid = seq = 0
 

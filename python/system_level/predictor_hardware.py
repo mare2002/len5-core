@@ -198,7 +198,9 @@ def btq_target_layout_bits(config: dict) -> dict:
             removed = direction
             cond -= ptr
             snapshot = int(vis == "context")
-            first = (t["experiment"] or {}).get("live") in ("first","firstbound")
+            first = (t["experiment"] or {}).get("live") in ("first","firstbound","ends")
+            if (t["experiment"] or {}).get("live")=="ends":
+                snapshot=2
             if (vis == "strict" or first) and all(f[level+"_pc_mode"] == "bundle" for level in ("l0","l1")):
                 start = 0
         elif vis == "split":
@@ -215,7 +217,7 @@ def btq_target_layout_bits(config: dict) -> dict:
             else:
                 snapshot += log_width(len(banks)+1) + row + way + 1 + 4 + 4  # owner, kill, signed exit, alternate
                 if (rules.get("utility") == "whole" or t["corrector"]
-                        or (t["experiment"] or {}).get("u") in ("first","exact","policy","bounds")):
+                        or (t["experiment"] or {}).get("u") in ("first","exact","policy","bounds","decisive")):
                     snapshot += 4
                 if vis in ("ideal","register"):
                     snapshot += max(b["history_length"] for b in banks)
@@ -259,6 +261,9 @@ def btq_target_layout_bits(config: dict) -> dict:
         if f["tage"]["exit_tage_compact_snapshot"]:
             # One last-slot index in place of the per-lane last flag until IQ insertion.
             result["shared_snapshot_savings"] = (g["fetch"]-1)*snapshot - (log_width(g["fetch"])-1)
+            if (t["experiment"] or {}).get("live")=="ends":
+                # Two physical indices until IQ insertion, two flags thereafter.
+                result["shared_snapshot_savings"] -= log_width(g["fetch"])-1
     result["request_slot_bits"] = start
     if sc_meta:
         result["sc_training_bits"] = sc_meta
@@ -452,7 +457,11 @@ def ledger(config: dict, g: dict, btq: dict, layout: str) -> dict[str, Storage]:
             assert bim.depth == sc.rows[0]
             ram("bim", "direction", bim.depth, bim.width + sc.bits * sc.width)
         if spec.get("integrate") == "tag":
-            sc = Corrector(spec)
+            if "selector" in spec:
+                from .selection import ExitSelector
+                sc = ExitSelector(spec)
+            else:
+                sc = Corrector(spec)
             for bank, depth in zip(sc.banks, sc.rows):
                 key = f"t{bank}_" + ("records" if f["tage"]["single_table"] else "tags")
                 old = result[key]

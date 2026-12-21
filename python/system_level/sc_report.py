@@ -35,6 +35,11 @@ def ledger(s):
         n = sum(rows) if isinstance(rows,list) else rows*len(sc["history"])
         width = sc.get("lanes",8) if sc.get("unit","lanes")=="lanes" else 1
         weights = n*width*sc.get("bits",5)*(2 if sc.get("partition")=="sign" else 1)
+        if "selector" in sc:
+            from .selection_rules import CONTEXT_ROWS, fields
+            rule = sc["selector"]
+            weights = (n*rule.get("columns",1) + CONTEXT_ROWS[rule.get("context","none")])*fields(rule)*sc["bits"]
+            weights += mem.get("sc_reliability_live",{}).get("array_bits",0)
     groups = {k:sum(v.values()) for k,v in g.items()}
     controls = sum(mem.get(k,{}).get("array_bits",0) for k in ("sc_adapter","sc_trust"))
     logical = g["direction"]["sram_bits"]+regarray+controls
@@ -69,6 +74,16 @@ def ledger(s):
         collision=sum(2+(w-1).bit_length() for w in exit_ways(t))
     held=8-mem["sc_old_allow"]["array_bits"] if "sc_old_allow" in mem else 0
     held+=8 if sc.get("adaptive") and "sc_gate_at_read" not in mem else 0
+    if "selector" in sc:
+        late=CONTEXT_ROWS[rule.get("context","none")]
+        if sc.get("storage")!="rf":
+            held+=len(sc["history"])*(rule.get("columns",1).bit_length()+fields(rule)*sc["bits"])
+        if late and fields(rule):
+            held+=late.bit_length()+fields(rule)*sc["bits"]
+        held+=6*int(bool(rule.get("calibrate")))+3*int(bool(rule.get("adaptive")))
+    if sc.get("snoop"):
+        columns=width*(2 if sc.get("partition")=="sign" else 1)
+        held+=len(sc["history"])*(1+sc["bits"]+(columns-1).bit_length())
     return dict(family=s.get("family",family),rows="/".join(map(str,s["geometry"][0])),
                 histories="/".join(map(str,s["geometry"][1])),tags="/".join(map(str,s["geometry"][2])),
                 ways=t["exit_tage_ways"] if t["single_table"] else "8 columns",
@@ -127,8 +142,8 @@ def score(rows):
               "exit_skip_failed_clear","exit_retargets","exit_silent","exit_alt_updates","compatible_extension",
               "compatible_promotion","promotion_graded","promotion_wrong","exit_partial_updates","exit_forked",
               "exit_inhibited","exit_fork_spared","pressure_age_requested","exit_victim_rotations",
-              "exit_blocked_allocations","live_cu_reads","live_bim_updates","fe_history_repairs",
-              "tage_age_deferred","tage_allocation_failures","live_tag_reads","live_bim_row_reads"):
+              "exit_blocked_allocations","exit_cut_credit","live_cu_reads","live_bim_updates","fe_history_repairs",
+              "tage_age_deferred","tage_allocation_failures","live_tag_reads","live_bim_row_reads","exit_released"):
         result[k]=c[k]
     result["no_snapshot"]=d["no_snapshot"]
     result["no_snapshot_miss"]=d["no_snapshot_miss"]
@@ -172,6 +187,7 @@ def without_sc(s):
     # These interventions cannot occur with SC disabled. On signed exits
     # corrected-policy usefulness reduces exactly to the raw exact-exit rule.
     exp.pop("rescue",None)
+    exp.pop("feedback",None)
     if exp.get("reread")=="both":
         exp["reread"]="tag"
     elif exp.get("reread") in ("error","idle","wait"):
@@ -189,7 +205,7 @@ def without_sc(s):
 
 
 
-def collect(root):
+def collect(root, rejected=None):
     """Reject stale checkpoints, mismatched streams and duplicate results at a paired point."""
     matrix=defaultdict(dict)
     bank_rows=[]
@@ -203,7 +219,11 @@ def collect(root):
         status=read(folder/"status.json")
         specs=read(folder/"designs.json")
         seed,stage=plan["seed"],plan["stage"]
-        index=(stage,seed,tuple(sorted(plan["windows"])))
+        omitted=set((rejected or {}).get(tag,()))
+        if omitted:
+            assert stage!="whole" and omitted < set(plan["windows"])
+            assert not any((folder/f"{w}.{p}.json").exists() for w in omitted for p in plan["profiles"])
+        index=(stage,seed,tuple(sorted(set(plan["windows"])-omitted)))
         cpu=seconds=peak=0
         complete=0
         finished=0
@@ -270,8 +290,9 @@ def window_checks(windows,detail):
         yield result
 
 
-def report(root,reference):
-    matrix=collect(root)
+def report(root,reference,matrix=None):
+    if matrix is None:
+        matrix=collect(root)
     detail,aggregate,windows,sensitivity,seeds=[],[],[],[],[]
     for (stage,seed,works),profiles in matrix.items():
         whole=stage=="whole" and len(works)==13

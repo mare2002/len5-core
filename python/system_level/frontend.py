@@ -1200,8 +1200,18 @@ class Frontend:
     def direction_lookup(self, bundle: Bundle, history: int) -> dict:
         """Read GShare or TAGE for the bundle's conditional branches with ``history``."""
         p = self.predictors
+        steered = None
+        if p.tage and getattr(p.tage.sc, "qualifier", None) == "route" and bundle.exit is not None:
+            steered = bundle.slots[bundle.exit].pc
         lookup = {}
-        if p.tage is not None:
+        if p.tage and p.tage.phase_mask:
+            if self.ring is None or self.ring.capacity%256:
+                raise ValueError("allocation phase needs an eight-bit history address")
+            # A replay already has the resolved pointer. Only the first
+            # provisional lookup advances over the still-pending response.
+            ahead = bundle.sc_ahead if bundle.history_ptr is None else None
+            p.tage.begin_bundle(self.ring.next + (ahead[0] if ahead else 0))
+        elif p.tage is not None:
             p.tage.begin_bundle()
         cycle = bundle.entered if self.rtl_compatible else None
         base_valid = cycle is None or cycle > p.scrub_rows
@@ -1225,7 +1235,8 @@ class Frontend:
                 lookup = self.exit_lookup(slots, rows, start, bundle) if slots else {}
                 if p.tage.sc:
                     return p.tage.sc.choose(bundle.pc, history, [s.pc for s in slots], lookup,
-                                            True, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local)
+                                            True, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local,
+                                            steered=steered)
                 return lookup
         if p.tage and p.tage.exit:
             return {}
@@ -1262,7 +1273,8 @@ class Frontend:
                 lookup[item.pc] = (taken, {"gshare": meta})
         if p.tage and p.tage.sc and base_valid:
             return p.tage.sc.choose(bundle.pc, history, [s.pc for s in self.conditional_slots(bundle)],
-                                    lookup, False, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local)
+                                    lookup, False, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local,
+                                    steered=steered)
         return lookup
 
     def finalize(self, bundle: Bundle, cycle: int) -> None:
@@ -2082,6 +2094,20 @@ class Frontend:
                 p.tage.train(direction, taken, counts, self.stats.histograms, state)
                 if p.tage.sc and "sc_vote" in fetched.meta["tage"]:
                     sc = p.tage.sc
+                    if getattr(sc, "selector", False):
+                        m = fetched.meta["tage"]
+                        slot = item.pc >> 2 & 7
+                        if sc.reindex:
+                            history = self.ring.window(fetched.source.history_ptr, read_old=True)
+                            assert history is not None, "SC selector history overwritten"
+                            assert history == fetched.source.lookup_history, "SC selector history mismatch"
+                            sc.train_packet(m["sc_packet"], request, history, taken, counts, cycle)
+                            if taken or slot in (m["sc_last"],m["sc_exit"]):  # Diagnostics only.
+                                counts["sc_service_decisions"] += 1
+                                counts["sc_service_cut"] += not taken and slot!=m["sc_last"]
+                        else:
+                            sc.train_choice(m, slot, taken, counts, cycle, p.tage)
+                        return
                     if sc.local:
                         sc.local_update(request, taken, counts)
                     vote = fetched.meta["tage"]["sc_vote"]
@@ -2092,7 +2118,7 @@ class Frontend:
                         assert rebuilt.addresses == vote.addresses, "SC key mismatch at safe service"
                         counts["sc_reindexed"] += 1
                         vote = rebuilt
-                    sc.train(vote, taken, counts, cycle, tage=p.tage)
+                    sc.train(vote, taken, counts, cycle, tage=p.tage, slot=item.pc >> 2 & 7)
 
     def apply_training(self, entry, cycle: int) -> None:
         if self.live_learner:

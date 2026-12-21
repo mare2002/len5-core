@@ -233,6 +233,11 @@ def run(args,root,clock):
                 continue
             est=(sum(windows[w][1:])*.00065+2)*(1.5 if w in args.trace else 1)
             pending.append((w,name,key,est))
+    if not pending and (folder/"status.json").exists():
+        status = read(folder/"status.json")
+        if status["finished"] and not status["remaining"]:
+            print(folder,"already verified",flush=True)
+            return
     print(folder, "jobs",len(pending),"seed",args.seed,"remaining",int(remaining(clock)),flush=True)
     for p,(_,s) in specs.items():
         print(p,s['geometry'],s['bits'],s['total'],flush=True)

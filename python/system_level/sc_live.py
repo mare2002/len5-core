@@ -38,6 +38,13 @@ class Leading:
     first: bool
 
 
+@dataclass(frozen=True, slots=True)
+class Boundary:
+    """Static endpoints of the uncut conditional list, independent of prediction."""
+    first: bool
+    last: bool
+
+
 class LiveLearner:
     """Single thread, per-branch history, one direction service per cycle."""
 
@@ -48,7 +55,8 @@ class LiveLearner:
             raise ValueError("live learner requires signed eight-lane Exit TAGE with ordinary RF BIM")
         self.tage = tage
         self.context = tage.visibility == "context"
-        self.first = self.context and tage.experiment.get("live") in ("first", "firstbound")
+        self.endpoints = self.context and tage.experiment.get("live")=="ends"
+        self.first = self.endpoints or self.context and tage.experiment.get("live") in ("first", "firstbound")
         self.gaps = tage.experiment.get("gaps", False)
         self.markers = []  # At most two (older safe controls, missing conditionals).
         self.width = HISTORY_BITS + MAX_QUEUE + (7 if self.context else 0) + (16 if self.gaps else 0)
@@ -155,7 +163,10 @@ class LiveLearner:
             # bundle.exit, delivered count, original TAGE/SC, or the history ring.
             source = entry.fetched.source
             slots = fe.conditional_slots(source)
-            if self.first:
+            if self.endpoints:
+                pcs = tuple(s.pc for s in slots)
+                request = Boundary(pcs[0]==pc,pcs[-1]==pc)
+            elif self.first:
                 request = Leading(not any(s.pc < pc for s in slots))
             else:
                 request = Request((source.pc >> 2) & 7, not any(s.pc > pc for s in slots))
@@ -163,7 +174,7 @@ class LiveLearner:
 
     def _context(self, e, slot, request, stats):
         """Produce a single training key and the prefix whose NTs were observed."""
-        expected = Leading if self.first else Request if self.context else type(None)
+        expected = Boundary if self.endpoints else Leading if self.first else Request if self.context else type(None)
         if type(e) is not Confirmed or type(request) is not expected:
             raise TypeError("unexpected training fields")
         if not 1 <= e.branches <= e.ready <= MAX_QUEUE:
@@ -190,7 +201,7 @@ class LiveLearner:
                 # A surviving suffix after a gap cannot reconstruct its start.
                 self.mode = 128
                 return None
-            return self.previous, prefix, slot == 7
+            return self.previous, prefix, request.last if self.endpoints else slot == 7
         if self.context:
             assert 0 <= request.start <= slot
             start = aligned + request.start * 4
@@ -253,7 +264,12 @@ class LiveLearner:
             m.update(slot=slot, prediction=m["winner"] == slot, reselected=True,
                      last_slot=slot if last else -1, bim=operand)
             if getattr(t, "sc", None) is not None:
-                t.sc.live_train(start, history, slot, taken, m, stats)
+                if getattr(t.sc, "selector", False):
+                    # A context-bound learner can see several services for this key.
+                    if not self.context or taken or last or t.sc.live_pivot:
+                        t.sc.live_request(start, history, slot, taken, m, stats, votes)
+                else:
+                    t.sc.live_train(start, history, slot, taken, m, stats)
             already = self.context and bool(self.mode & 128)
             decisive = taken or last or m["prediction"]
             rule = t.experiment.get("live", "normal")
@@ -363,3 +379,22 @@ def observe(fe):
         return m
 
     t.read_rows, t.predict_exit = held, chosen
+    if getattr(t.sc, "selector", False):
+        evaluate = t.sc.evaluate_request
+
+        def ballot(*args, **kwargs):
+            current = evaluate(*args, **kwargs)
+            e = fe.btq.servicing
+            if e is not None:
+                old = (e.fetched.meta.get("tage") or {}).get("selection")
+                if old is not None:
+                    counts = fe.stats.counts
+                    counts["rf_ballots"] += 1
+                    counts["rf_changed_keys"] += old.keys != current.keys
+                    counts["rf_changed_choices"] += old.context.exits != current.context.exits
+                    counts["rf_changed_scores"] += old.decision.scores != current.decision.scores
+                    def winner(b):
+                        return b.context.exits[b.decision.choice if b.enabled and b.trusted else 0]
+                    counts["rf_changed_vote"] += winner(old) != winner(current)
+            return current
+        t.sc.evaluate_request = ballot
