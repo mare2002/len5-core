@@ -778,7 +778,10 @@ class TAGE:
         self.phase_mask = self.experiment.get("skip_mask") in ("chron","phase")
         self.sc = None
         if spec.get("corrector"):
-            if "selector" in spec["corrector"]:
+            if "minimal" in spec["corrector"]:
+                from .minsc import Minimal
+                self.sc = Minimal(spec["corrector"])
+            elif "selector" in spec["corrector"]:
                 from .selection import ExitSelector
                 self.sc = ExitSelector(spec["corrector"])
             else:

@@ -39,6 +39,16 @@ def frozen(root,label,workers):
                  "--work",*plan["windows"]]
         if plan["trace"]:
             command.extend(["--trace",*plan["trace"]])
+        if "minsc_study.py" in code:
+            # Minimum-storage batches have their own launch clock, parent
+            # assertions and adaptive CPU admission. Preserve these on resume.
+            batch=sandbox/"resume.queue"
+            args=command[4:]
+            del args[args.index("--workers"):args.index("--seed")]
+            del args[args.index("--mode"):args.index("--work")]
+            batch.write_text(shlex.join(args)+"\n")
+            command=[sys.executable,"-m","system_level.minsc_study",str(root.resolve()),str(batch),
+                     "--workers",str(workers)]
         subprocess.run(command,cwd=sandbox,env=dict(os.environ,PYTHONPATH=str(target.parent)),check=True)
 
 

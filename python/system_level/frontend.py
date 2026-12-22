@@ -1234,6 +1234,15 @@ class Frontend:
             if p.tage.exit:
                 lookup = self.exit_lookup(slots, rows, start, bundle) if slots else {}
                 if p.tage.sc:
+                    if getattr(p.tage.sc, "late_permit", False):
+                        return lookup
+                    if getattr(p.tage.sc, "backward", False):
+                        for item in slots:
+                            lookup[item.pc][1]["tage"]["sc_backward"] = not forward_branch(item)
+                    if getattr(p.tage.sc, "target_filter", None):
+                        for item in slots:
+                            lookup[item.pc][1]["tage"]["sc_target_ok"] = p.tage.sc.target_ok(
+                                bundle.pc, item.pc, item.target)
                     return p.tage.sc.choose(bundle.pc, history, [s.pc for s in slots], lookup,
                                             True, self.stats.counts, p.tage.experiment.get("u")=="policy",bundle.sc_local,
                                             steered=steered)
@@ -1283,6 +1292,12 @@ class Frontend:
             bundle.lookup = bundle.hdp if bundle.hdp is not None and bundle.hdp_hist == self.history else None
         old = (bundle.exit, bundle.next_pc)
         old_actions = bundle.ras_actions
+        tage = self.predictors.tage
+        if bundle.lookup and tage and getattr(tage.sc, "late_permit", False):
+            # The registered old TAGE response remains unchanged under stall.
+            # Sample a broadcast permission bit only on acceptance into the mixer.
+            tage.sc.choose(bundle.pc, bundle.lookup_history, list(bundle.lookup), bundle.lookup,
+                           True, self.stats.counts)
         preds, actions, checkpoints = self.final_stage(bundle)
         bundle.stage_preds["final"] = bundle.preds = preds
         bundle.exit, bundle.next_pc = self.choose_exit(bundle, preds)
@@ -1935,6 +1950,8 @@ class Frontend:
         if self.btq.entries and not self.btq.entries[0].safe and self.btq.confirmed_waiting:
             stats.counts["btq_head_of_line_blocking_cycles"] += 1
         tage = self.predictors.tage
+        if tage and getattr(tage.sc, "subbanks", 0):
+            tage.sc.retire(stats.counts)
         aging = tage.age(cycle, stats.counts) if tage and not tage.spec.get("defer_aging") else set()
         budget = limit(self.f["btq"]["training_width"])
         tables = self.predictors.tables()
@@ -2094,6 +2111,17 @@ class Frontend:
                 p.tage.train(direction, taken, counts, self.stats.histograms, state)
                 if p.tage.sc and "sc_vote" in fetched.meta["tage"]:
                     sc = p.tage.sc
+                    if getattr(sc, "minimal", False):
+                        if sc.quiet and any(b.lookup is not None and not b.done for b in self.predecode):
+                            # A withheld RF write keeps the unlatched response stable.
+                            counts["sc_quiet_skip"] += 1
+                            return
+                        if sc.rows:
+                            history = self.ring.window(fetched.source.history_ptr, read_old=True) if sc.reindex else 0
+                            assert history is not None
+                            assert not sc.reindex or history == fetched.source.lookup_history, "SC history mismatch"
+                            sc.confirm(request, history, fetched.meta["tage"], taken, counts, cycle)
+                        return
                     if getattr(sc, "selector", False):
                         m = fetched.meta["tage"]
                         slot = item.pc >> 2 & 7

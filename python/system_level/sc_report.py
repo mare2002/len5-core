@@ -30,7 +30,9 @@ def ledger(s):
                    if m["group"]=="direction" and not m["sram"]
                    and (k.endswith("_live") or k in ("bim","bim_hysteresis")))
     weights = 0
-    if sc.get("history"):
+    if "minimal" in sc:
+        weights=sum(m["array_bits"] for k,m in mem.items() if k.startswith("sc") and k.endswith(("_live","_weights")))
+    elif sc.get("history"):
         rows = sc["rows"]
         n = sum(rows) if isinstance(rows,list) else rows*len(sc["history"])
         width = sc.get("lanes",8) if sc.get("unit","lanes")=="lanes" else 1

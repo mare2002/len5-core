@@ -248,6 +248,9 @@ def run(args,root,clock):
         quota,period=limit.read_text().split()
         if quota!="max":
             available=min(available,max(1,int(quota)//int(period)))
+    admission=getattr(args,"admission",None)
+    if admission:
+        admission.distribute(pending)
     bins=[[] for _ in range(min(args.workers,len(pending),max(1,available-1)))]
     for job in sorted(pending,key=lambda j:-j[3]):
         min(bins,key=lambda b:sum(j[3] for j in b)).append(job)
@@ -269,9 +272,15 @@ def run(args,root,clock):
     update()
     while todo or live:
         h=host()
+        if admission:
+            admission.sample(h,live)
+            if admission.position.value>=len(pending):
+                todo.clear()
         if remaining(clock)<1800 or h["disk_mib"]<2048:
             todo.clear()
         while todo and (h["MemAvailable"]>3000+500*len(live) or (not live and h["MemAvailable"]>1600)):
+            if admission and len(live)>=admission.limit:
+                break
             b=todo.pop(0)
             if sum(j[3] for j in b)>remaining(clock)-1800:
                 print("Deferring jobs past report reserve",flush=True)
@@ -279,10 +288,12 @@ def run(args,root,clock):
             pid=os.fork()
             if not pid:
                 try:
-                    worker(folder,plan,b,specs,clock)
+                    worker(folder,plan,admission.take(clock) if admission else b,specs,clock)
                 finally:
                     os._exit(0)
             live[pid]=b
+            if admission:
+                admission.publish(live)
         if remaining(clock)<600:
             for pid in live:
                 os.kill(pid,signal.SIGTERM)

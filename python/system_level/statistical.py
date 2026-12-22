@@ -101,6 +101,12 @@ def validate(f):
             raise ValueError("full TAGE has per-branch usefulness")
     if sc is None:
         return
+    if isinstance(sc,dict) and "minimal" in sc:
+        if (t["start"]!="response" or f["history"]["update"]!="per_branch" or
+                not f["compact_transport"] or f["pipeline"]["stage_capacity"]!=2 or f["fetch_width"]!=8):
+            raise ValueError("minimal correction needs the bounded eight-slot per-branch response")
+        from .minsc import check
+        return check(sc,t)
     if not isinstance(sc,dict) or not sc or set(sc)-{
             "mode","history","rows","bits","prior","gate","train","partition","scope","storage",
             "suffix","extra_cycle","adaptive","index","forward","integrate","max_conf","protect",
@@ -910,6 +916,10 @@ class Corrector:
 
 def transport(spec,exit_mode):
     """Per-conditional training field and its request-shared address component."""
+    if "minimal" in spec:
+        # The existing direction bit carries stop. Raw = winner == serviced slot.
+        assert exit_mode
+        return 0,0
     if "selector" in spec:
         from .selection import transport as selector_transport
         return selector_transport(spec,exit_mode)
@@ -929,6 +939,9 @@ def transport(spec,exit_mode):
 
 
 def structures(spec,reg,ram):
+    if "minimal" in spec:
+        from .minsc import structures as minimal_structures
+        return minimal_structures(spec,reg,ram)
     if "selector" in spec:
         from .selection import structures as selector_structures
         return selector_structures(spec,reg,ram)
