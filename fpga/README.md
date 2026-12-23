@@ -1,0 +1,212 @@
+# LEN5 standalone benchmark runner for Kria KR260
+
+One Cortex-A53 #0 application holds the test inventory and RISC-V images in PS DDR. It loads, verifies, starts, polls, validates and reports each case. LEN5 executes from PL RAM only. The host can leave after the single ARM download. The host UART reader is optional.
+
+**Verification status** — All five native memory configurations and the 24-case Verilator smoke session passed. Vivado 2026.2 validated the KR260 block design. A separate pre-implementation XSA enabled a Vitis standalone BSP and a full A53 application link. This development export has no bitstream. The programming flow requires the routed XSA and its matching bitstream. See [KR260 configuration and bring-up](boards/kr260/README.md) for tool checks, hardware results, boot sequence and limitations.
+
+## From a clean checkout
+
+Use the repository tool environment with FuseSoC, Edalize, Verilator, host GCC/G++, Python 3.8 or newer, Tcl and the RV64 bare-metal GCC toolchain with newlib-nano and LP64D support. For hardware add licensed Vivado with K26 support, Vitis embedded tools and XSDB from the same release. Development here used 2026.2, Verilator 5.040 and RISC-V GCC 15.2.0. The local tool initializer is private and shared across worktrees. Substitute your installation paths if different. Run these commands from the repository root.
+
+```bash
+source "$HOME/Xilinx/2026.2/Vivado/settings64.sh"
+source "$HOME/Xilinx/2026.2/Vitis/settings64.sh"
+source "$HOME/miniconda3/etc/profile.d/conda.sh"
+source ../len5-core/private/init.sh
+make -C fpga help
+make -C fpga setup
+make -C fpga BOARD=kr260 FREQ_MHZ=50 IMEM_LATENCY=1 DMEM_LATENCY=1 VIVADO_THREADS=1 bitstream xsa
+make -C fpga BOARD=kr260 platform
+```
+
+Use an exclusively reserved board with the J4 FTDI cable, factory QSPI boot straps, debug enabled, no competing debugger, boot media or OS. Identify the UART1 serial device and close any existing reader. The **one-time** `program` step resets the system with a volatile JTAG boot override, configures the PL once and starts PMU firmware and the matching FSBL to initialize the PS. This overwrites volatile state. It leaves QSPI intact. A power-on reset restores the strapped boot mode. Read the [exact initialization and recovery steps](boards/kr260/README.md#one-time-initialization-and-one-application-launch) first.
+
+```bash
+make -C fpga BOARD=kr260 program
+make -C fpga BOARD=kr260 run SUITE=all REPEAT=1 UART=/dev/ttyUSB1
+```
+
+`run` builds the ARM application, opens capture at 115200 8N1, waits for the port to be ready and invokes `launch.tcl` once. `CAPTURE=0` leaves serial collection to another reader. After checking the live PL, XSDB resets **only A53 #0** for application startup, downloads one ARM ELF and continues that core. There are no XSDB commands between tests. `fpga -state` queries configuration. The command that writes the bitstream is confined to `program.tcl`. There is no board filesystem, network or shell requirement.
+
+### Software-only choices
+
+```bash
+make -C fpga bundle SUITE=all             # RISC-V images and manifest, no BSP required
+make -C fpga arm SUITE=all                # link against the matching platform
+make -C fpga run SUITE=coremark
+make -C fpga run SUITE=embench
+make -C fpga run BENCHMARK=matmult-int
+make -C fpga run CASE=coremark/validation
+make -C fpga run SUITE=coremark SMOKE=1  # functional CRC check only
+```
+
+Each `run` above is an alternative application launch. To run everything in one launch, use only the full command above. The unfiltered default includes 21 standard cases. `REPEAT=1` appends three diagnostics on an all-suite run. `launch` does the ARM build and launch without capture. `capture` starts a standalone reader for an already prepared manifest. Set `TIMEOUT` in seconds for host capture, default 600. An offline replay command appears below.
+
+Builds live under `build/fpga/kr260/`. The hardware directory is `hw/<MHz>MHz-i<IMEM bytes>l<latency>-d<DMEM bytes>l<latency>/`. It contains the map, Edalize project, reports, bitstream, XSA, Vitis workspace/platform and simulation models. The software directory `sw/<same configuration>/<suite>-<benchmark>-<case>-s<smoke>-r<repeat>/` holds ELF files, linker maps, logs, manifest, payload, ARM application and captures. Case slashes become hyphens. `clean` removes this board's generated tree including captures. Save evidence first.
+
+## Hardware boundaries and implementation
+
+`len5_fpga.core` resolves the existing processor filesets, packages and include paths through FuseSoC/Edalize. The same synthesizable `tb/memory/sram_1r1w.sv` used for predictor storage remains a dependency. `len5_fpga.sv` instantiates the original `len5_top` with the source-selected `UserCfg`, builds its normal configuration and fixes the boot PC to the testbench link address. There is no fork, internal probe, AXI processor wrapper or DDR execution path. The Verilog module reference in `boards/kr260/` adapts this top to IP Integrator.
+
+* In **LOAD**, PS M_AXI_HPM0_FPD goes through SmartConnect to the 32-bit AXI4-Lite endpoint. A 32-bit access selects the appropriate word in a wide row. Strobes control individual byte lanes. Reads multiplex the selected bank and subword after synchronous RAM access. LEN5 stays in local reset.
+* In **RUN**, the loader loses RAM access. The native instruction address selects a full bundle of eight 32-bit instructions per cycle at the default width. Load and store requests use 64-bit DMEM through separate read and write ports. The same memory arrays serve both owners. The only connection from the loader to the native arrays is the ownership selection at their inputs. Control reads use the AXI endpoint independently.
+* All paths use PL0. Each UltraRAM lane uses the same clock for read and write. BRAM captures characters. No bitstream memory initialization is required. All PS traffic uses programmed I/O. There are no external PL pins or clock crossings in the wrapper. `proc_sys_reset` synchronizes deassertion of the external reset. A registered enable releases the local asynchronous reset synchronously after START.
+
+The [K26 resources](https://docs.amd.com/r/en-US/ds987-k26-som/Programmable-Logic) include 64 URAM288 and 144 RAMB36. IMEM uses four 64-bit-wide parallel lanes, 2,048 rows each. DMEM uses eight 4,096-row banks with registered read-bank selection. The default request is **12 URAM288 plus one RAMB36** for program, data and output. This estimate excludes predictor SRAM, register files, queues, logic and PS interface IP. Look for those in the total and hierarchical reports. A deeper IMEM adds depth banks every 128 KiB at this width. Each extra 32 KiB of DMEM adds one bank. The bank mux, load byte shifter and return path must meet the selected clock. Only Vivado can confirm the final mapping and timing.
+
+`IMEM_SIZE_BYTES` accepts powers of two from 32768 through 262144. `DMEM_SIZE_BYTES` accepts powers of two from 32768 through 1048576. Keep the current 256 KiB DMEM for these linker reservations. The default 64 KiB IMEM leaves room for compiler variation while using the same number of width lanes as a 32 KiB configuration.
+
+Use `elaborate`, `synth`, `impl`, `bitstream`, `xsa` or `reports` to drive hardware stages. `reports` may run synthesis or implementation if needed. The 50 MHz target has a nominal 20 ns constraint. Check `reports/` for synthesis and routed utilization, RAM primitive settings, timing, setup/hold paths, clock/CDC checks, routing, constraints, DRC and power. `metrics.tsv` records routed slack, period and primitive counts. Resolve warnings, unconstrained paths and CDC issues before using the design. Evaluate 100 MHz in a separate build with `FREQ_MHZ=100` after checking the default. Keep clock, capacities and latencies identical on all subsequent targets for a build. A changed hardware configuration, map, clock, constraint, memory organization or RTL needs a new implementation, XSA, platform and initial programming. Benchmark inputs, inventory, validation, repetitions and reports are software-only. Hardware setup does not read the bundle. `arm` and `run` check source, bitstream, XSA and platform identity and fail if missing or stale.
+
+## Address map
+
+The source is [runner_pkg.sv](rtl/runner_pkg.sv). `scripts/config.py` checks the LEN5 bases and MMIO addresses against `tb_config_pkg`, then writes the C and Tcl maps under the configuration directory. The hardware build checks the BD mapping, the platform build checks the XSA and BSP and both XSDB and the ARM program check live registers. All offsets are bytes and all words are little-endian.
+
+| Region | PS address | LEN5 address | Default bytes | Access |
+|---|---|---|---:|---|
+| Registers | 0xa4000000 | — | 72 | PS, see below |
+| Captured text | 0xa4010000 | 0x20000000 | 4096 | PS read when held, LEN5 append via fixed address |
+| IMEM | 0xa4100000 | 0x00010000 | 65536 | PS read/write when held, LEN5 fetch |
+| DMEM | 0xa4200000 | 0x00050000 | 262144 | PS read/write when held, LEN5 load/store |
+| Exit | via status | 0x20000100 | 1 | LEN5 store low byte |
+| ARM program, stack, heap and bundle | 0x01000000 | — | 67108864 | Reserved PS DDR link range |
+
+For each RAM, PS address = PS region base + LEN5 address − LEN5 region base. The PS window extends through 0xa43fffff. Use aligned 32-bit accesses. Invalid addresses, unaligned words, disallowed operations and illegal register strobes return SLVERR. RAM writes allow any WSTRB. The application checks identity-mapped Device-nGnRnE translations of both 2 MiB blocks, uses Xil_In32/Xil_Out32 and orders transfers with DSB SY and readback. The payload remains normal PS DDR data. No CPU cache maintenance substitutes for device ordering.
+
+### Runner registers
+
+All offsets below are hexadecimal from 0xa4000000. Registers are read-only unless indicated.
+
+| Offset | Register | Meaning |
+|---|---|---|
+| 00, 04 | ID, version | 0x4c454e35, 1 |
+| 08, 0c, 10 | IMEM, DMEM, log | capacities in bytes |
+| 14 | Boot PC | fixed 0x00010180 |
+| 18, 1c | Frequency, latency | nominal MHz, then IMEM cycles in low 16 bits and DMEM cycles in high 16 |
+| 20 | Command, write-only | full-word CLEAR = 1, START = 2, ABORT = 4 |
+| 24 | Status | bits 0–5 are READY, RUNNING, DONE, ERROR, OVERFLOW and ABORTED |
+| 28, 2c | Exit, count | low 8 bits of exit store, valid output byte count |
+| 30 | Fault | low 32 bits of latest faulting address, including possible speculative fetch/load |
+| 34 | Session, read/write | ARM increments once per application launch while held |
+| 38 | Runs | number of accepted STARTs since PL reset, modulo 2³² |
+| 3c, 40 | Native bases | IMEM and DMEM |
+| 44 | Implementation | 0x112 identifies UltraRAM IMEM and DMEM and BRAM output |
+
+1. After configuration or reset, READY holds LEN5. A compatible ARM application can ABORT an active core and wait for READY. It validates the case before writing. CLEAR while held resets previous output length, exit, errors and load flags. Session and run count survive LEN5-local resets.
+2. Write the PT_LOAD data and zero tails. Verify every loaded byte in a separate read pass. START requires CLEAR and at least one enabled write into each memory. The ARM is responsible for complete verification. AW and W can arrive separately. A read accepted concurrently with a LOAD write must retire before START. A write half accepted without ownership cannot become a valid RAM write by straddling exit.
+3. START releases the core on a clock edge. During RUN the PS can read status or issue ABORT. IMEM, DMEM and log accesses return SLVERR. After an accepted AR, RVALID appears by the third edge counting the handshake edge. Once both write halves are accepted, BVALID appears by the fourth edge including acceptance, even for a simultaneous stalled status read in RUN. Outstanding responses stay stable until ready. These are endpoint bounds, excluding interconnect delays and time waiting for missing beats or an occupied channel.
+4. Stores take effect on acceptance. A terminal store, bad authorized store or ABORT stops new grants. The next edge retires the final store acknowledgement, resets the core and publishes sticky READY and DONE. A speculative fetch or load error returns the native exception and only updates the diagnostic address. Check status and exit before interpreting it. Further output at capacity is dropped, the count saturates, and ERROR and OVERFLOW become sticky. The ARM copies exactly count bytes, so stale BRAM tails never enter the report.
+5. The PS generic timer bounds polling independently of LEN5. The runner checks the session and expected run count even when DONE precedes the first poll. On timeout it issues ABORT, gives the hardware 100 ms to acknowledge, and records the result before clearing for the next test. Failed recovery or session loss prevents further starts. Remaining cases receive NOT_RUN and the final report records failure. A missing response from a physically unavailable PS bus cannot be recovered by a software polling deadline. Check clock/reset and JTAG readiness before launch.
+
+### Native port timing
+
+The reference is the SRAM execution contract in `tb/memory/`. A request is accepted on `req && gnt`. Fetch uses the bundle-aligned row, with an exception code per lane. DMEM load and store masks are unshifted 01, 03, 0f or ff. The address supplies the byte offset. The adapter shifts store data and masks into the selected lanes and extracts low-order load bytes for the core. It returns the original tags. A simultaneous store to the same 64-bit word has priority and the load waits for grant, avoiding primitive-specific collision semantics.
+
+| Selected read latency | Edge N | Edge N+1 | Edge N+2 |
+|---|---|---|---|
+| 1 | accept A, synchronous RAM produces A after this edge | sample A, accept B | sample B |
+| 2 | accept A | register A and metadata, accept B | sample A, register B |
+
+Each ready port can accept another independent request every clock. The table assumes a ready consumer. For latency 2 the additional register captures the bank mux output. Stores acknowledge one cycle after acceptance for either setting. Response backpressure freezes the corresponding pipe, including RAM read enable, selection, exceptions and tags. A flush from the fetch cancellation interface invalidates its pipe. The default configuration drains outstanding responses on redirects, including loads, so a load-buffer redirect alone must not discard a response. The adapter honors load cancellation when the core configuration selects it. Local reset invalidates outstanding responses before the next owner runs. Arbitration before acceptance and CPU load-to-use timing are separate from the measured memory latency.
+
+## Benchmark inventory, loading and checks
+
+`firmware/package.py` inventories the vendored suites and emits `manifest.json`, `payload.bin`, `bundle.c` and `images/<benchmark>/{main.elf,main.map,build.log}`. The C tables and deduplicated file bytes link as constants in the ARM ELF. The executable check requires little-endian static RV64IMFD/Zicsr, LP64D, permitted load segments, a file-backed entry at the reset vector and valid vector, BSS, heap and stack layout. It preserves the ELF physical load address, uses the segment file offset for payload and installs data at the native execution address. This performs relocation of initialized data before start, without a LEN5 copy from IMEM. Gaps and BSS do not inflate the payload.
+
+The ARM validates each descriptor, bank, offset, zero tail, stack/heap reservation, entry and payload CRC before any program writes. It rejects overlapping and out-of-bounds records. Each case carries a SHA-256 image identifier. Partial words use read-modify-write. All zero tails, including BSS and the 128 KiB heap and 64 KiB stack reservations, are initialized every time. ROM/RAM link bases come from the map and the repository's `len5-sim.ld` and startup code are reused. The linker is allowed to size each image before the packer compares it with the selected memory capacities. Missing sources, unavailable checks, build failures and oversized images stay visible as UNSUPPORTED records. See the manifest for per-image sizes, shortfalls, flags, timeouts and case inputs. Runnable cases remain enabled.
+
+### CoreMark
+
+One ELF supplies both [standard 2,000-byte seed sets](https://github.com/eembc/coremark#run-rules) using separate runtime records. A single context exercises list, matrix and state. The table gives hexadecimal inputs and expected CRCs.
+
+| Case | Seeds | Seed CRC | List | Matrix | State |
+|---|---|---|---|---|---|
+| performance | 0, 0, 66 | e9f5 | e714 | 1fd7 | 8e3a |
+| validation | 3415, 3415, 66 | 18f2 | e3c1 | 0747 | 8d84 |
+
+Standard runs pass iterations = 0 for upstream automatic calibration. CoreMark checks the CRCs and the minimum ten-second interval. The port also checks the data types and algorithm mask and reports the result from `portable_fini`. The ARM checks the four CRCs again, target result, duration and exit. A functional `SMOKE=1` run forces one iteration. CoreMark prints its expected short-duration warning in that mode. A smoke PASS only confirms the functional checks. It is never a valid score. Selecting `BENCHMARK=coremark` runs both modes.
+
+### Embench
+
+Each vendored program defines one built-in input and verification path. The runner calls its initialization, warmup, benchmark and original `verify_benchmark`. The repository's warmup is 1 and its workload multiplier `CPU_MHZ` is 1. This is the supplied input scale, independent of physical PL frequency. The supplied local scale yields 11 timed repetitions for huffbench and one for each other program. The manifest is built from the source directories plus the expected inventory so missing programs cannot disappear.
+
+| Program | IMEM bytes | DMEM bytes including reservations |
+|---|---:|---:|
+| aha-mont64 | 9212 | 198144 |
+| crc32 | 8572 | 200176 |
+| cubic | 28676 | 206032 |
+| edn | 10200 | 202944 |
+| huffbench | 10680 | 207344 |
+| matmult-int | 9064 | 217328 |
+| minver | 9812 | 198432 |
+| nbody | 9752 | 198800 |
+| nettle-aes | 11728 | 209408 |
+| nettle-sha256 | 14364 | 198528 |
+| nsichneu | 29912 | 198240 |
+| picojpeg | 21404 | 201712 |
+| qrduino | 19280 | 207952 |
+| sglib-combined | 11896 | 207696 |
+| slre | 12620 | 198528 |
+| st | 9776 | 199808 |
+| statemate | 12180 | 198368 |
+| ud | 9296 | 201808 |
+| wikisort | 14904 | 204640 |
+
+The sizes above are from the default local build. Both CoreMark cases use 27,308 bytes of IMEM and 201,728 bytes of DMEM each. The maximum program is nsichneu and the maximum data footprint is matmult-int. The standard bundle contains 342,368 payload bytes. Only one case occupies PL RAM at a time.
+
+The root benchmark flow skips minver. The unmodified load sequence initially produced NaNs on LEN5 while the same image passed Spike. For this program alone, GCC reserves t6 and [minver.inc](firmware/minver.inc) expands FLW to LW plus FMV.W.X to preserve single-precision bits with RV64D NaN boxing. This changes the measured instruction stream. It leaves the algorithm, inputs and tolerance intact. It does not diagnose or repair the processor.
+
+### Performance boundaries and output
+
+The target uses existing 64-bit `mcycle` and `minstret` CSRs. CoreMark's start/stop hooks and the interval surrounding Embench's `benchmark()` exclude loading, verification, initialization, warmup, console output and collection. The two CSRs are sampled sequentially. The manifest and BEGIN record include nominal MHz and the frequency in Hz derived from the XSA clock once a platform exists. Simulation uses the configured nominal frequency. Divide cycles by that Hz value for seconds. The records carry timed-region cycles and instructions. Whole-program timing is unavailable on the board. Simulator totals include host emulation and must not be used for scoring.
+
+The port writes volatile stores to the existing serial and exit addresses. It appends a final `LEN5 <cycles> <instructions> <iterations> <valid>` line. Both the target's explicit validity and a successful exit are required. The largest smoke capture measured 663 bytes. The 4 KiB buffer has substantial space for score lines and diagnostics. Standard-duration output has yet to be measured.
+
+## UART and verification
+
+Each session starts with `@LEN5 BEGIN`. An `@LEN5 OUTPUT` header gives the ID, index and exact raw byte count. One framing newline follows the bytes. Each `@LEN5 CASE` gives ID, mode, image, readback result, session, run number, validation method, flags, fault address, duration in cycles, instructions, repetitions, exit and status. Unavailable values are marked NA. The ARM prints BENCHMARK and SUITE summaries, a TOTAL for the selected standard inventory, a separate DIAGNOSTIC summary and a FINAL for the entire selection. With `REPEAT=1` the additional sequence is one-iteration CoreMark performance, matmult-int, then the identical CoreMark image. Check that the session is constant and the start count increases once per verified run. Diagnostic results never contribute to the standard totals.
+
+A successful 21+3 session should end with these records.
+
+```text
+@LEN5 TOTAL name=standard planned=21 passed=21 failed=0 timeout=0 unsupported=0 not_run=0 status=PASS
+@LEN5 DIAGNOSTIC name=repeat planned=3 passed=3 failed=0 timeout=0 unsupported=0 not_run=0 status=PASS
+@LEN5 FINAL name=all planned=24 passed=24 failed=0 timeout=0 unsupported=0 not_run=0 status=PASS
+```
+
+`arm/uart.py` checks framing, IDs and order, manifest hashes, counters, validation, timestamps in cycles and reconciled totals. It saves `raw.log`, `cases.json` and `summary.json` to the selected software directory under `runs/`. It returns nonzero for FAIL, TIMEOUT, UNSUPPORTED, NOT_RUN, missing/duplicate records, invalid PASS claims or a truncated log. If capture times out, the board can still be running. Check the UART before relaunching.
+
+### Local checks
+
+```bash
+make -C fpga test
+make -C fpga test-system SMOKE=1 REPEAT=1
+make -C fpga reference SMOKE=1 REPEAT=1
+make -C fpga compare SMOKE=1 REPEAT=1
+make -j1 check-fetch-mem-if-drain JOBS=1 BUILD_DIR="$PWD/build/fpga/kr260/regression"
+
+sw=build/fpga/kr260/sw/50MHz-i65536l1-d262144l1/all-all-all-s1-r1
+python3 -B fpga/arm/uart.py --manifest "$sw/manifest.json" --input "$sw/system.log" --output "$sw/replay"
+```
+
+* `test-software` exercises the inventory, malformed and oversized ELF images, compact segments, error injection, large-to-small replacement, timeout recovery, invalid validation and UART replay including a pseudo-terminal. `test-board` runs the board metadata, link and XSDB checks described in the board guide.
+* `test-memory` drives the real AXI endpoint and native pins in Verilator with all four pairs of latency 1 and 2, plus a deeper IMEM. It writes and checks the entire loader aperture for each RAM, tests partial writes, channel ordering, backpressure, collisions, resets, handoff, faults and overflow, and compares native traces with and without hostile PS traffic. All five configurations passed locally. Each accepted 96 simultaneous fetch/load/store triples in 96 clocks and returned each read at its selected latency under ready conditions.
+* `test-system` connects the portable ARM runner compiled for the host to the AXI pins of the full Verilated design. The same C loop drives all runs, with simulated PS time and no A53 instruction emulation. `reference` replays the same packed images in the repository testbench with TC_SRAM. `compare` checks identities, successful exits and all serial bytes including CSR counts. Use the same configuration, selection and `SMOKE=1` on all three targets. A separate reference tree can be selected with `FPGA_REF`.
+* The host builds default to one job, allow up to two and run the matrix sequentially. Vivado runs use one job and at most two general threads. Reuse the generated project and model directories for incremental runs.
+
+### Measured local results
+
+At nominal 50 MHz, latency 1/1, the host-compiled runner and full Verilated RTL passed 21 selected cases and three diagnostic runs in one session. This included **one-iteration CoreMark smoke cases** and the complete repository Embench workloads. All 24 image identities, exit checks and printf bytes, including CSR measurements, matched successful TC_SRAM executions. Session 1 remained constant as the start counter advanced from 1 through 24. The repeat sequence reproduced the same bytes, cycles and retired counts as the earlier instances. The simulation took 25,736,204 PL clocks including loading, readback and polling. The standard CoreMark images were cross-built but their calibrated runs have not been executed.
+
+| Timed region | Cycles | Retired instructions | Output bytes |
+|---|---:|---:|---:|
+| CoreMark performance smoke | 459924 | 343473 | 663 |
+| CoreMark validation smoke | 463291 | 343262 | 662 |
+| matmult-int | 71170 | 63354 | 72 |
+| minver with the documented workaround | 1830 | 972 | 66 |
+
+The existing `check-fetch-mem-if-drain` passed. The separate `check-fetch-mem-if` cancellation suite passed 5 of 7 groups. All 100 seeds passed the C++ regression over 1,000,000 cycles with 93,423,213 checks and zero mismatches. Two checks in the existing framework failed. At cycle 7 the Python public-journal replay compared a non-taken lane's raw target with the bundle fall-through target. The mutation audit's literal `lost-error-response` pattern differs in whitespace from the current source. These tests live outside the FPGA target. The original test and core sources remain unchanged.
+
+## Future work
+
+A later FPGA-only passive monitor could count boundary handshakes, external memory stalls and visible flushes. Internal frontend/backend stalls, issue and execution-unit activity, ROB and reservation-station occupancy, load/store queue pressure, CDB contention and branch mispredictions require validated tool-supported observation of the relevant signals. Mark any inaccessible event unavailable. A memory-port stall cannot identify its internal cause. Count a full queue cycle separately from a request actually blocked by fullness. Define utilization as the sum of active slots divided by the sum of available slots over a specified interval of LEN5 clocks. ARM runtime selection could choose among implemented events. Adding a physical observation point would require a hardware rebuild and timing review. This iteration includes no such monitor.

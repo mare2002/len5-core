@@ -1,0 +1,3 @@
+# Single synchronous PL domain from PS8, no external PL I/O.
+# Constrain the root pin itself so the generated clock buffer stays on the path.
+create_clock -name len5_pl0 -period @PERIOD@ [get_pins -hierarchical -filter {REF_PIN_NAME == "PLCLK[0]"}]

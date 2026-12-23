@@ -1,0 +1,66 @@
+CAPI=2:
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+name: "polito:len5:fpga:0.1.0"
+description: "Native LEN5 benchmark system with a PS loader"
+filesets:
+  memory:
+    depend:
+      - polito:len5:packages
+    files:
+      - rtl/runner_pkg.sv
+      - rtl/runner_ram.sv
+      - rtl/runner_response.sv
+      - rtl/runner_axi.sv
+      - rtl/runner_memory.sv
+    file_type: systemVerilogSource
+  cpu:
+    depend:
+      - polito:len5:common
+      - polito:len5:frontend
+      - polito:len5:expipe
+      - polito:len5:datapath
+    files:
+      - rtl/sram_1r1w.sv
+      - rtl/len5_fpga.sv
+    file_type: systemVerilogSource
+  kr260:
+    files:
+      - boards/kr260/len5_bd.v
+    file_type: verilogSource
+
+parameters:
+  IMEM_SIZE_BYTES: {datatype: int, paramtype: vlogparam}
+  DMEM_SIZE_BYTES: {datatype: int, paramtype: vlogparam}
+  IMEM_LATENCY: {datatype: int, paramtype: vlogparam}
+  DMEM_LATENCY: {datatype: int, paramtype: vlogparam}
+  FREQ_MHZ: {datatype: int, paramtype: vlogparam}
+targets:
+  default: &default
+    filesets: [memory, cpu]
+    parameters: [IMEM_SIZE_BYTES, DMEM_SIZE_BYTES, IMEM_LATENCY, DMEM_LATENCY, FREQ_MHZ]
+    toplevel: len5_fpga
+  kr260:
+    <<: *default
+    default_tool: vivado
+    filesets_append: [kr260]
+    toplevel: len5_bd
+    tools:
+      vivado:
+        part: xck26-sfvc784-2LV-c
+        jobs: 1
+  sim: &sim
+    <<: *default
+    default_tool: verilator
+    tools:
+      verilator:
+        mode: cc
+        verilator_options:
+          - --cc
+          - --assert
+          - --timing
+          - --timescale 1ps/1ps
+          - -fno-dfg
+  memory:
+    <<: *sim
+    filesets: [memory]
+    toplevel: runner_memory
