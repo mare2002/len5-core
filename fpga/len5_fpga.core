@@ -23,7 +23,7 @@ filesets:
       - rtl/sram_1r1w.sv
       - rtl/len5_fpga.sv
     file_type: systemVerilogSource
-  kr260:
+  bd:
     files:
       - boards/kr260/len5_bd.v
     file_type: verilogSource
@@ -42,11 +42,21 @@ targets:
   kr260:
     <<: *default
     default_tool: vivado
-    filesets_append: [kr260]
+    filesets_append: [bd]
     toplevel: len5_bd
     tools:
       vivado:
         part: xck26-sfvc784-2LV-c
+        jobs: 1
+  zcu104:
+    <<: *default
+    default_tool: vivado
+    # Both block designs use the same board-independent AXI module reference.
+    filesets_append: [bd]
+    toplevel: len5_bd
+    tools:
+      vivado:
+        part: xczu7ev-ffvc1156-2-e
         jobs: 1
   sim: &sim
     <<: *default

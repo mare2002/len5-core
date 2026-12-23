@@ -1,16 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
 # Open the FuseSoC/Edalize project. Its filesets own all RTL and include paths.
 set hw $::env(FPGA_HW)
+set common_dir [file dirname [file normalize [info script]]]
 set board_dir $::env(FPGA_BOARD_DIR)
 set reports $hw/reports
 file mkdir $reports
 source $hw/config/map.tcl
-source $board_dir/threads.tcl
+source $common_dir/threads.tcl
 set stage [lindex $argv 0]
 if {$stage ni {elaborate synth impl bitstream xsa reports}} {error "Unknown hardware stage $stage"}
 open_project $::env(FPGA_XPR)
 if {![llength [get_files -quiet */system.bd]]} {
     source $board_dir/board.tcl
+    source $common_dir/../system.tcl
 }
 if {[get_property top [get_filesets sources_1]] ne "system_wrapper"} {
     error "Incorrect project top. Regenerate this hardware configuration."
@@ -71,8 +73,16 @@ proc memory_report {prefix} {
     close $stream
 }
 
-set_property STEPS.SYNTH_DESIGN.TCL.PRE $board_dir/threads.tcl [get_runs synth_1]
-set_property STEPS.OPT_DESIGN.TCL.PRE $board_dir/threads.tcl [get_runs impl_1]
+set_property STEPS.SYNTH_DESIGN.TCL.PRE $common_dir/threads.tcl [get_runs synth_1]
+if {$::env(RETIMING)} {
+    set synth [get_runs synth_1]
+    if {"STEPS.SYNTH_DESIGN.ARGS.GLOBAL_RETIMING" in [list_property $synth]} {
+        set_property STEPS.SYNTH_DESIGN.ARGS.GLOBAL_RETIMING on $synth
+    } else {
+        set_property STEPS.SYNTH_DESIGN.ARGS.RETIMING true $synth
+    }
+}
+set_property STEPS.OPT_DESIGN.TCL.PRE $common_dir/threads.tcl [get_runs impl_1]
 set_property STEPS.PLACE_DESIGN.ARGS.DIRECTIVE Explore [get_runs impl_1]
 set_property STEPS.PHYS_OPT_DESIGN.IS_ENABLED true [get_runs impl_1]
 set_property STEPS.PHYS_OPT_DESIGN.ARGS.DIRECTIVE AggressiveExplore [get_runs impl_1]

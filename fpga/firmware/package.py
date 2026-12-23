@@ -269,6 +269,7 @@ def package(cases, out, cfg_dir, cfg):
 
 def emit(out, cfg, cases, segments, payload):
     manifest = dict(config=cfg, cases=cases, case_count=len(cases), payload_size=len(payload),
+                    payload_sha256=hashlib.sha256(payload).hexdigest(),
                     segment_count=len(segments), unsupported=[c["id"] for c in cases if c["unsupported"]])
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
     (out / "payload.bin").write_bytes(payload)

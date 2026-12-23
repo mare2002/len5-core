@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
+"""Exercise transfers using tiny stand-in archives, never a hardware tool."""
+from contextlib import redirect_stdout
+import io
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+import zipfile
+
+import portable as flow
+from hardware_info import digest, read_hardware
+from test_runner import Fabric, make_package, package
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def run(*args, env=None, cwd=ROOT, fails=False):
+    proc = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if bool(proc.returncode) != fails:
+        raise AssertionError(f"{args}: {proc.stdout}")
+    return proc.stdout
+
+
+def hwh(board, cfg):
+    part, package, speed, _ = flow.PARTS[board].split("-")
+    params = dict(PSU__CRL_APB__PL0_REF_CTRL__ACT_FREQMHZ=str(cfg["FREQ_MHZ"] * 0.99999),
+                  PSU__MAXIGP0__DATA_WIDTH="32", C_MAXIGP0_DATA_WIDTH="32",
+                  PSU__USE__M_AXI_GP0="1", PSU__FPGA_PL0_ENABLE="1")
+    runner = {k: cfg[k] for k in ("IMEM_SIZE_BYTES", "DMEM_SIZE_BYTES", "FREQ_MHZ",
+                                   "IMEM_LATENCY", "DMEM_LATENCY")}
+
+    def module(name, values):
+        args = "".join(f'<PARAMETER NAME="{k}" VALUE="{v}"/>' for k, v in values.items())
+        return f'<MODULE MODTYPE="{name}"><PARAMETERS>{args}</PARAMETERS></MODULE>'
+
+    return f'''<EDKSYSTEM>
+        <SYSTEMINFO DEVICE="{part}" PACKAGE="{package}" SPEEDGRADE="-{speed}"
+                    BOARD="xilinx.com:{flow.PRESETS[board]}"/>
+        <MEMRANGE INSTANCE="len5" MASTERBUSINTERFACE="M_AXI_HPM0_FPD"
+                  BASEVALUE="{cfg['PL_BASE']}" HIGHVALUE="{cfg['PL_BASE'] + cfg['PL_RANGE'] - 1}"/>
+        {module("zynq_ultra_ps_e", params)}
+        {module("len5_bd", runner)}
+    </EDKSYSTEM>'''.encode()
+
+
+class Portable(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(dir=os.environ["FPGA_HW"])
+        self.addCleanup(scratch.cleanup)
+        self.work = Path(scratch.name)
+        self.server = self.work / "server"
+        self.dest = self.work / "exports"
+        self.laptop = self.work / "laptop"
+        self.package = self.dest / "hardware"
+        self.overlay = self.dest / "pynq"
+
+    def env(self, board, folder):
+        return dict(os.environ, FPGA_BOARD_DIR=str(ROOT / "boards" / board),
+                    FPGA_HW=str(folder), FPGA_EXPORT=str(self.dest), FPGA_BENCHMARK_HW="",
+                    HARDWARE=str(self.package), RETIMING="1", FREQ_MHZ="50", IMEM_LATENCY="1",
+                    DMEM_LATENCY="2", IMEM_SIZE_BYTES="65536", DMEM_SIZE_BYTES="262144")
+
+    def fixture(self, board):
+        server, client = self.env(board, self.server), self.env(board, self.laptop)
+        for env in (server, client):
+            run(sys.executable, "-B", "scripts/config.py", env=env)
+        config = self.server / "config/map.tcl"
+        cfg = {k: int(v) for k, v in re.findall(r"set (\w+) (\d+)", config.read_text())}
+        data = hwh(board, cfg)
+        bit, xsa = self.server / "len5.bit", self.server / "len5.xsa"
+        bit.write_bytes(b"fixture only")
+        with zipfile.ZipFile(xsa, "w") as z:
+            z.writestr("wrapper.bit", bit.read_bytes())
+            z.writestr("interconnect.hwh", "<EDKSYSTEM/>")
+            z.writestr("system.hwh", data)
+        edam = self.server / "fixture.eda.yml"
+        edam.write_text(str(self.server))
+        files = (bit, xsa, config, edam, ROOT / "rtl/runner_pkg.sv", ROOT / "len5_fpga.core", ROOT / "boards/system.tcl",
+                 ROOT / "boards/kr260/hardware.tcl", ROOT / f"boards/{board}/board.tcl")
+        (self.server / "hardware.json").write_text(json.dumps({str(p): digest(p) for p in files}))
+        return server, client, cfg, data
+
+    def notebook(self, board, client, cfg):
+        cases = package.select("all", "all", "all", False, True)
+        make_package(self.laptop, dict(cfg, PL_CLOCK_HZ=50_000_000), cases)
+        run(sys.executable, "-B", "scripts/portable.py", "export-benchmarks",
+            env=dict(client, FPGA_SW=str(self.laptop)))
+        upload = self.work / "upload" / "pynq"
+        shutil.unpack_archive(self.dest / "pynq.zip", upload.parent)
+        shutil.unpack_archive(self.laptop / "benchmarks.zip", upload)
+        fabric = Fabric(dict(cfg, PL_CLOCK_HZ=49_999_500), cases)
+        previous = Path.cwd()
+        with patch.dict(sys.modules, pynq=fabric), patch.dict(os.environ, BOARD=board.upper()), \
+                patch.object(sys, "path", [str(upload), *sys.path]), redirect_stdout(io.StringIO()):
+            # Import only the generated driver and its uploaded support modules.
+            for name in ("len5", "hardware_info", "uart"):
+                sys.modules.pop(name, None)
+            try:
+                os.chdir(upload)
+                kernel = {}
+                for cell in json.loads(Path("LEN5.ipynb").read_text())["cells"]:
+                    if cell["cell_type"] == "code":
+                        exec(cell["source"], kernel)
+                for name in ("len5", "hardware_info", "uart"):
+                    self.assertEqual(Path(sys.modules[name].__file__).parent, upload)
+            finally:
+                os.chdir(previous)
+        self.assertEqual(fabric.downloads, 1)
+        self.assertEqual(fabric.commands, ["clear", "start"] * len(cases))
+        self.assertEqual(json.loads((upload / "results/summary.json").read_text())["passed"], len(cases))
+
+    def transfer(self, board):
+        server, client, cfg, data = self.fixture(board)
+        for target in ("export-hardware", "export-pynq"):
+            run(sys.executable, "-B", "scripts/portable.py", target, env=server)
+        for folder in (self.package, self.overlay):
+            with zipfile.ZipFile(folder.with_suffix(".zip")) as z:
+                self.assertEqual(set(z.namelist()), {folder.name + "/" + f.name for f in folder.iterdir()})
+                self.assertIsNone(z.testzip())
+            text = (folder / "hardware.json").read_text()
+            self.assertNotIn(str(ROOT.parent), text)
+            self.assertNotIn("fixture.eda.yml", text)
+            info = read_hardware(folder / "hardware.json")
+            self.assertEqual(info["config"], dict(cfg, PL_CLOCK_HZ=49999500))
+            self.assertEqual((folder / "len5.hwh").read_bytes(), data)
+        self.assertFalse((self.overlay / "len5.xsa").exists())
+        for file in self.overlay.glob("*.py"):
+            compile(file.read_text(), str(file), "exec")
+        self.notebook(board, client, cfg)
+        code = "from len5 import LEN5; LEN5('hardware.json')"
+        run(sys.executable, "-B", "-c", code, cwd=self.overlay)
+        for cli in ("run.py", "program.py"):
+            run(sys.executable, "-B", cli, "--help", cwd=self.overlay)
+        # The exported driver pins this exact map and checks both copied artifacts.
+        manifest = self.overlay / "hardware.json"
+        original = manifest.read_bytes()
+        manifest.write_bytes(original + b" ")
+        run(sys.executable, "-B", "-c", code, cwd=self.overlay, fails=True)
+        manifest.write_bytes(original)
+        (self.overlay / "len5.bit").write_bytes(b"foreign")
+        run(sys.executable, "-B", "-c", code, cwd=self.overlay, fails=True)
+
+        portable = (sys.executable, "-B", "scripts/portable.py", "import-hardware")
+        run(*portable, env=client)
+        run(sys.executable, "-B", "scripts/hardware.py", "check-xsa", env=client)
+        local = (self.laptop / "hardware.json").read_text()
+        self.assertNotIn(str(self.server), local)
+        self.assertIn(str(self.laptop / "len5.xsa"), local)
+        run(*portable, env=dict(client, RETIMING="0"), fails=True)
+        run(sys.executable, "-B", "scripts/config.py",
+            env=dict(client, FPGA_BENCHMARK_HW=str(self.package)), cwd=ROOT)
+        self.assertIn("PL_CLOCK_HZ 49999500U", (self.laptop / "config/runner_map.h").read_text())
+        run(sys.executable, "-B", "scripts/config.py",
+            env=dict(client, FPGA_BENCHMARK_HW=str(self.package), IMEM_LATENCY="2"), fails=True)
+        src = self.package / "hardware.json"
+        info = json.loads(src.read_text())
+        original = info["sources"].copy()
+        info["sources"]["../outside"] = "test"
+        src.write_text(json.dumps(info))
+        self.assertIn("Invalid hardware source path", run(*portable, env=client, fails=True))
+        info["sources"] = original
+        info["sources"]["fpga/rtl/runner_pkg.sv"] = "wrong"
+        src.write_text(json.dumps(info))
+        self.assertIn("source mismatch", run(*portable, env=client, fails=True))
+        (self.package / "len5.xsa").write_bytes(b"corrupt")
+        self.assertIn("mismatched len5.xsa", run(*portable, env=client, fails=True))
+        self.assertEqual((self.laptop / "hardware.json").read_text(), local)
+        (self.laptop / "len5.bit").write_bytes(b"stale")
+        run(sys.executable, "-B", "scripts/hardware.py", "check-xsa", env=client, fails=True)
+
+    def test_kr260(self):
+        self.transfer("kr260")
+
+    def test_zcu104(self):
+        self.transfer("zcu104")
+
+    def test_guard_wrong_board_mapping_and_width(self):
+        _, _, cfg, data = self.fixture("kr260")
+        for bad in (data.replace(b'xck26', b'xczu7ev'), data.replace(b'HPM0', b'HPM1'),
+                    data.replace(b'DATA_WIDTH" VALUE="32', b'DATA_WIDTH" VALUE="64'),
+                    data.replace(b'IMEM_LATENCY" VALUE="1', b'IMEM_LATENCY" VALUE="2')):
+            with self.assertRaises(ValueError):
+                flow.check_hwh(bad, "kr260", cfg)
+        with self.assertRaises(ValueError):
+            flow.check_hwh(data, "zcu104", cfg)
+        # A valid checksum for each file cannot make unrelated bitstreams a pair.
+        (self.server / "len5.bit").write_bytes(b"another build")
+        with self.assertRaisesRegex(ValueError, "bitstream differs"):
+            flow.inspect_xsa(self.server)
+
+    def test_no_implicit_build(self):
+        for board in flow.PARTS:
+            plan = run("make", "-n", "BOARD=" + board, "export-pynq", "export-benchmarks",
+                       "export-hardware", "import-hardware")
+            self.assertNotRegex(plan, r"\b(vivado|vitis|xsdb|fusesoc|hardware\.py)\b")
+            plan = run("make", "-n", "BOARD=" + board, "bitstream", "pynq", "export-hardware")
+            self.assertEqual(plan.count("hardware.py xsa"), 1)
+            self.assertNotIn("hardware.py bitstream", plan)
+        run("make", "-n", "BOARD=zcu104", "program", fails=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

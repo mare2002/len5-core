@@ -39,10 +39,18 @@ def generate():
         literal = re.search(r"\b" + key + r":\s*64'h([\da-fA-F_]+)", tb)
         if not literal or int(literal[1], 16) != params[key]:
             raise ValueError(f'{key} disagrees with tb_config_pkg')
-    # Feed the BSP's XSA clock into software only. No dependency from PL to XSA.
+    # Feed the BSP's XSA clock or the PYNQ export clock into software only.
     platform = dest.parent / 'platform/ready.json'
     mhz = json.loads(platform.read_text())['actual_mhz'] if platform.exists() else params['FREQ_MHZ']
     hz = round(mhz * 1_000_000)
+    if os.getenv("FPGA_BENCHMARK_HW"):
+        path = Path(os.environ["FPGA_BENCHMARK_HW"])
+        info = json.loads((path / "hardware.json" if path.is_dir() else path).read_text())
+        exported = dict(info["config"])
+        hz = exported.pop("PL_CLOCK_HZ")
+        if info.get("schema") != 1 or exported != params or type(hz) is not int:
+            raise ValueError("Benchmark configuration does not match the portable hardware map")
+        mhz = hz / 1_000_000
     if abs(mhz - params['FREQ_MHZ']) > params['FREQ_MHZ'] * 0.001:
         raise ValueError('platform clock mismatch')
     write_changed(dest / 'runner_map.h', '#pragma once\n' +

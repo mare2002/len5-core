@@ -9,7 +9,8 @@ import sys
 root = Path(os.environ["FPGA_ROOT"])
 hw = Path(os.environ["FPGA_HW"])
 board = Path(os.environ["FPGA_BOARD_DIR"])
-flow = hw / "project/kr260-vivado"
+common = root / "boards/kr260"
+flow = hw / "project" / (board.name + "-vivado")
 stamp = hw / "project.json"
 handoff = hw / "hardware.json"
 
@@ -23,7 +24,7 @@ def build_runs(stage):
     completed = set()
     while True:
         pending.unlink(missing_ok=True)
-        subprocess.run(["vivado", "-mode", "batch", "-source", board / "hardware.tcl",
+        subprocess.run(["vivado", "-mode", "batch", "-source", common / "hardware.tcl",
                         "-tclargs", stage, *sorted(completed)], cwd=hw, check=True)
         if not pending.exists():
             return
@@ -51,7 +52,7 @@ def prepare(stage):
     setup = hw / "filesets.json"
     keys = {str(path): digest(path) for path in metadata}
     if not (flow / "Makefile").exists() or not setup.exists() or json.loads(setup.read_text()) != keys:
-        subprocess.run(["fusesoc", "run", "--no-export", "--target=kr260", "--tool=vivado",
+        subprocess.run(["fusesoc", "run", "--no-export", "--target=" + board.name, "--tool=vivado",
                         "--build-root", hw / "project", "--setup", "polito:len5:fpga",
                         *(f"--{key}={os.environ[key]}" for key in params)], cwd=root.parent, check=True)
         setup.write_text(json.dumps(keys, indent=2))
@@ -63,7 +64,8 @@ def prepare(stage):
         str((flow / f["name"]).resolve()) for f in design["files"] if f.get("is_include_file"))
     files = [flow / f["name"] for f in design["files"]]
     files += [edam, *metadata]
-    files += [board / f for f in ("board.tcl", "clock.xdc.in", "threads.tcl")]
+    files += [board / "board.tcl", common.parent / "system.tcl",
+              common / "clock.xdc.in", common / "threads.tcl"]
     inputs = {str(path.resolve()): digest(path) for path in files}
     if stage == "setup":
         print(f"Resolved {len(design['files'])} files in {edam}")
@@ -78,14 +80,15 @@ def prepare(stage):
         handoff.unlink(missing_ok=True)
     build_runs(stage)
     if stage == "xsa":
-        for path in (hw / "len5.xsa", hw / "len5.bit", board / "hardware.tcl"):
+        for path in (hw / "len5.xsa", hw / "len5.bit", common / "hardware.tcl"):
             inputs[str(path)] = digest(path)
         handoff.write_text(json.dumps(inputs, indent=2))
 
 
 def check(platform):
     if not handoff.exists():
-        raise SystemExit(f"No verified hardware in {hw}. Run make bitstream xsa platform first.")
+        raise SystemExit(f"No verified hardware in {hw}. Build with make xsa on the server "
+                         "or use make import-hardware HARDWARE=/path/to/hardware.")
     for name, expected in json.loads(handoff.read_text()).items():
         if not Path(name).is_file() or digest(Path(name)) != expected:
             raise SystemExit(f"Changed or missing {name}. Rebuild bitstream xsa platform and program once.")
