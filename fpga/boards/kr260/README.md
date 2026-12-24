@@ -17,39 +17,44 @@ The installed 2026.2 AMD Board Store defines `xilinx.com:kr260_som:part0:2.0` as
 
 ## Hardware build and platform
 
-Use the LEN5 toolchain environment, FuseSoC/Edalize, an AMD-supported Linux host, licensed Vivado with K26 support and the matching Vitis embedded tools. The following commands use the local installation layout. Run the board checks after sourcing AMD settings to include the IP metadata tests and the small AArch64 linker test.
+Use the LEN5 toolchain environment, FuseSoC/Edalize, an AMD-supported Linux host, licensed Vivado with K26 support and the matching Vitis embedded tools. Select `BOARD=kr260` in [fpga.config](../../fpga.config) and check the processor settings in [len5.config](../../len5.config). The [configuration guide](../../README.md#configuration-files) shows how to use separate files with `FPGA_CONFIG` and `LEN5_CONFIG`. Those paths are the only assignments accepted on the FPGA Make command line.
 
-```sh
-source "$HOME/Xilinx/2026.2/Vitis/settings64.sh"
-make -C fpga BOARD=kr260 test-board
-make -C fpga BOARD=kr260 setup
-make -C fpga BOARD=kr260 elaborate
-make -C fpga BOARD=kr260 FREQ_MHZ=50 IMEM_LATENCY=1 DMEM_LATENCY=1 VIVADO_THREADS=1 bitstream xsa
-make -C fpga BOARD=kr260 platform
+The following commands use the local installation layout. Run the board checks after sourcing AMD settings to include the IP metadata tests and the small AArch64 linker test.
+
+```bash
+source scripts/init.sh
+source scripts/init_fpga.sh path "$HOME/Xilinx/2026.2/Vivado/bin" "$HOME/Xilinx/2026.2/Vitis/bin"
+make -C fpga test-board
+make -C fpga config setup
+make -C fpga elaborate
+make -C fpga bitstream xsa
+make -C fpga platform
 ```
 
-Each hardware configuration has its own directory under `build/fpga/kr260/hw/`. The default is `50MHz-i65536l1-d262144l1`. Keep frequency, byte capacities and latency settings consistent through all targets. For a separate 100 MHz attempt repeat the hardware commands with `FREQ_MHZ=100`. Do the 50 MHz route first.
+Each hardware configuration has its own directory under `build/fpga/kr260/hw/`. The default name is `50MHz-i65536l1-d262144l1-cpu<12 hex digits>`. Check `make -C fpga config` for the exact path. Keep the hardware settings consistent through all targets. For a 100 MHz attempt, set `FREQ_MHZ=100` in a separate flow file. Check routed timing for the selected FPU pipeline and frequency.
 
 For node-locked licenses the host ID must be visible throughout the build. If Vivado reports `Common 17-3969`, verify the entitlement, host ID and [license search order](https://www.amd.com/en/products/software/adaptive-socs-and-fpgas/licensing-faq.html). When a combined file selects an incompatible tier, put a separately issued matching BASIC file first, for example `export XILINXD_LICENSE_FILE="/path/to/basic.lic:$HOME/.Xilinx/licence.lic"`. Keep license files private and outside source control.
 
-1. `hardware.tcl` generates the BD and wrapper. Vivado emits the run scripts with `launch_runs -jobs 1 -scripts_only`. Python closes out each project session before starting the generated job, checks its completion markers and checkpoint, then reopens the project. Synthesis and implementation run sequentially, with optimization, placement, physical optimization and routing in the latter. The default thread ceiling is four. Set `VIVADO_THREADS=1` on memory-constrained hosts and monitor the entire process tree including synthesis helpers. A successful XSA target exports `len5.bit` and `len5.xsa`. Platform generation compares the embedded bitstream with the programming file. Hardware inputs exclude benchmark images and manifests.
+1. `hardware.tcl` generates the BD and wrapper. Vivado emits the run scripts with `launch_runs -jobs 1 -scripts_only`. Python closes out each project session before starting the generated job, checks its completion markers and checkpoint, then reopens the project. Synthesis and implementation run sequentially, with optimization, placement, physical optimization and routing in the latter. Use `VIVADO_THREADS=auto` in `fpga.config` for Vivado defaults or set a limit from 1 through 8. Set `VIVADO_THREADS=1` on memory-constrained hosts and monitor the entire process tree including synthesis helpers. A successful XSA target exports `len5.bit` and `len5.xsa`. Platform generation compares the embedded bitstream with the programming file. Hardware inputs exclude benchmark images and manifests.
 2. Inspect `reports/synth-*` separately from `reports/route-*`. The hierarchy and utilization reports give totals and per-instance costs. The RAM TSV files expose primitive, read/write register, cascade and mode settings. Compare the memory instances with the bank estimates and make sure no extra RAM output register slipped into a one-cycle path. The `metrics.tsv` file gives worst setup/hold slack in ns, clock period and primitive counts. Consult `timing.rpt`, `setup.rpt`, `hold.rpt`, `routing.rpt`, `check-timing.rpt`, `clocks.rpt`, `clock-interaction.rpt`, `exceptions.rpt`, `cdc.rpt`, `drc.rpt`, `methodology.rpt` and `power.rpt` before accepting the build. The power estimate uses Vivado's default activity assumptions. Negative slack, missing constrained paths, detected unconstrained internal endpoints, missing BRAM or UltraRAM and DRC errors block bitstream generation.
 3. `vitis -s` builds a new workspace in `platform/` with a 64-bit standalone domain for `psu_cortexa53_0`, BSP, ZynqMP FSBL and PMU firmware. The script bounds build parallelism and applies a workspace-local override for the 2026.2 BSP scripts' explicit CMake job count. It checks the XSA part, mapping, clock, UART and BSP addresses before publishing `ready.json`. It leaves the installation unchanged.
-4. `make -C fpga arm SUITE=all REPEAT=1` uses Vitis's AArch64 GCC, specs, newlib, exported standalone BSP and A53 linker template. Each software selection under `build/fpga/kr260/sw/` gets `arm/lscript.ld`, `arm/len5.map` and `arm/len5.elf`. The application and immutable bundle share a reserved DDR window of 64 MiB at `0x01000000` through `0x04ffffff`, with 1 MiB of heap and a 64 KiB EL3 stack. The build checks every load segment, executable entry and the stack/heap symbols before publishing the ELF.
+4. `make -C fpga arm` uses Vitis's AArch64 GCC, specs, newlib, exported standalone BSP and A53 linker template. Each software selection under `build/fpga/kr260/sw/` gets `arm/lscript.ld`, `arm/len5.map` and `arm/len5.elf`. The application and immutable bundle share a reserved DDR window of 64 MiB at `0x01000000` through `0x04ffffff`, with 1 MiB of heap and a 64 KiB EL3 stack. The build checks every load segment, executable entry and the stack/heap symbols before publishing the ELF.
 
 ## One-time initialization and one application launch
 
 Use an exclusively reserved, non-secure development board with JTAG enabled. Initial programming resets the whole system once and overwrites volatile memory. Disconnect other debuggers. Start with no microSD card or network boot source. Leave the factory boot firmware intact. Connect the host to the [J4 FTDI JTAG/UART port](https://docs.amd.com/r/en-US/ug1092-kr260-starter-kit/Interfaces), supply board power and ensure the host cable drivers and serial permissions work. Use a single board on the default local `hw_server` connection. XSDB can start that server automatically. Identify the UART1 device via `/dev/serial/by-id/` or the boot console, then close any terminal using it. The example assumes `/dev/ttyUSB1`, [115200 baud, 8N1, flow control off](https://edf.docs.amd.com/en/latest/yocto/uart-configuration-and-override-guide.html).
 
+Set `UART` in `fpga.config` to that device. Use the default all-suite selection and set `REPEAT=1` to append the three diagnostic cases.
+
 ```sh
-make -C fpga BOARD=kr260 program
-make -C fpga BOARD=kr260 run SUITE=all REPEAT=1 UART=/dev/ttyUSB1
+make -C fpga program
+make -C fpga run
 ```
 
 * The [KR260 boot straps select QSPI32](https://docs.amd.com/r/en-US/ds988-kr260-starter-kit/Starter-Kit-Firmware-and-Software). `program.tcl` checks that mode or an existing JTAG override, writes the volatile [BOOT_MODE_USER register](https://docs.amd.com/r/en-US/ug1087-zynq-ultrascale-registers/BOOT_MODE_USER-CRL_APB-Register) at `0xff5e0200` with `0x100`, performs the initial system reset and verifies JTAG boot. This prevents continued execution of the QSPI boot chain. No flash command is issued. Power-on reset restores the strapped mode.
 * The script enables PMU debug access, configures the PL once, then starts [PMU firmware before the FSBL](https://docs.amd.com/r/2023.2-English/ug1137-zynq-ultrascale-mpsoc-swdev/Loading-PMU-Firmware-in-JTAG-Boot-Mode). Other A53s and the R5s receive no handoff. The A53 #0 FSBL initializes PS clocks, DDR and MIO. Its JTAG path checks PL_DONE and removes PS–PL isolation and reset. See the installed `data/embeddedsw/lib/sw_apps/zynqmp_fsbl/src/xfsbl_handoff.c`. The script waits up to 60 seconds for the `XFsbl_Exit` hardware breakpoint, checks FSBL status at `0xffd80060`, verifies a scratch DDR word and checks the live PL identity, settings and readiness.
 * The `run` target checks the saved hardware inputs and matching platform and builds the software selection. Capture opens before launch. `CAPTURE=0` omits host collection. `launch.tcl` reads the boot override, PL state and runner registers before touching the CPU. `fpga -state` is an XSDB query. The only execution commands are one A53 #0 processor reset for standalone startup, one ARM ELF download and one continue, followed by debugger disconnect. All subsequent loading, resets, validation and UART printing belong to that application. Never start a second launch while the previous suite is active.
-* If launch reports a stale configuration, select the same variables used for the programmed build. If the PS lost power or the design changed, rerun initial programming outside the suite. If initialization fails, inspect the FSBL UART log, JTAG target list, clock/reset reports and actual DDR and UART settings. Do not bypass the identity or memory checks. A missing capture can also indicate that another host process owns the serial port.
+* If launch reports a stale configuration, check that both files match the hardware settings used for the programmed build. If the PS lost power or the design changed, rerun initial programming outside the suite. If initialization fails, inspect the FSBL UART log, JTAG target list, clock/reset reports and actual DDR and UART settings. Do not bypass the identity or memory checks. A missing capture can also indicate that another host process owns the serial port.
 
 ## Evidence and limits
 

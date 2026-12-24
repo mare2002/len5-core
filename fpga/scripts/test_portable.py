@@ -15,6 +15,7 @@ from unittest.mock import patch
 import zipfile
 
 import portable as flow
+from profiles import cpu_settings, flow_settings, sv_package
 from hardware_info import digest, read_hardware
 from test_runner import Fabric, make_package, package
 
@@ -162,6 +163,12 @@ class Portable(unittest.TestCase):
             env=dict(client, FPGA_BENCHMARK_HW=str(self.package), IMEM_LATENCY="2"), fails=True)
         src = self.package / "hardware.json"
         info = json.loads(src.read_text())
+        info["config"]["LEN5_CONFIG_ID"] ^= 1
+        src.write_text(json.dumps(info))
+        run(*portable, env=client, fails=True)
+        run(sys.executable, "-B", "scripts/config.py",
+            env=dict(client, FPGA_BENCHMARK_HW=str(self.package)), fails=True)
+        info["config"]["LEN5_CONFIG_ID"] = cfg["LEN5_CONFIG_ID"]
         original = info["sources"].copy()
         info["sources"]["../outside"] = "test"
         src.write_text(json.dumps(info))
@@ -197,14 +204,55 @@ class Portable(unittest.TestCase):
             flow.inspect_xsa(self.server)
 
     def test_no_implicit_build(self):
+        profile = self.work / "portable.config"
+        template = (ROOT / "fpga.config").read_text()
+        env = dict(os.environ, MAKEFLAGS="", GNUMAKEFLAGS="", MAKEOVERRIDES="")
+        make = ("make", "-n", f"FPGA_CONFIG={profile}", f"LEN5_CONFIG={ROOT / 'len5.config'}")
         for board in flow.PARTS:
-            plan = run("make", "-n", "BOARD=" + board, "export-pynq", "export-benchmarks",
-                       "export-hardware", "import-hardware")
+            profile.write_text(re.sub(r"^BOARD\s*=.*$", f"BOARD={board}", template, flags=re.M))
+            plan = run(*make, "export-pynq", "export-benchmarks", "export-hardware", "import-hardware", env=env)
             self.assertNotRegex(plan, r"\b(vivado|vitis|xsdb|fusesoc|hardware\.py)\b")
-            plan = run("make", "-n", "BOARD=" + board, "bitstream", "pynq", "export-hardware")
+            plan = run(*make, "bitstream", "pynq", "export-hardware", env=env)
             self.assertEqual(plan.count("hardware.py xsa"), 1)
             self.assertNotIn("hardware.py bitstream", plan)
-        run("make", "-n", "BOARD=zcu104", "program", fails=True)
+            if board == "zcu104":
+                run(*make, "program", env=env, fails=True)
+        for setting in ("BOARD=kr260", "FREQ_MHZ=100", "FPU_PIPE_CONFIG=3", "SUITE=all", "TYPO=1"):
+            run(*make, "help", setting, env=env, fails=True)
+
+    def test_profile_selection(self):
+        profile = self.work / "flow settings.config"
+        cpu = self.work / "processor settings.config"
+        settings = flow_settings(ROOT / "fpga.config")
+        settings.update(BOARD="kr260", FREQ_MHZ="100", RETIMING="1", VIVADO_THREADS="8")
+        env = dict(os.environ, MAKEFLAGS="", GNUMAKEFLAGS="", MAKEOVERRIDES="",
+                   FREQ_MHZ="30", FPU_PIPE_CONFIG="AFTER")
+
+        def selected():
+            profile.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+            plan = run("make", "-s", f"FPGA_CONFIG={profile}", f"LEN5_CONFIG={cpu}", "help", env=env)
+            return plan.split("Hardware ")[-1].strip()
+
+        cpu.write_text("FPU_PIPE_CONFIG=DISTRIBUTED\nFPU_SPILL_SKIP=0\n")
+        original = selected()
+        self.assertRegex(original, r"^100MHz-.*-retimed-cpu[0-9a-f]{12}$")
+        values, digest = cpu_settings(cpu)
+        self.assertTrue(original.endswith(digest[:12]))
+        self.assertIn("cfg.FPU_PIPE_CONFIG = 32'h3;", sv_package(values))
+        self.assertIn("cfg.FPU_SPILL_SKIP = 1'h0;", sv_package(values))
+        settings.update(SUITE="embench", VIVADO_THREADS="1", SMOKE="1")
+        cpu.write_text("FPU_SPILL_SKIP = 0\nFPU_PIPE_CONFIG = 3 # same placement\n")
+        self.assertEqual(selected(), original)
+        for change in ("FPU_SPILL_SKIP=1\nFPU_PIPE_CONFIG=3", "FPU_SPILL_SKIP=0\nFPU_PIPE_CONFIG=0"):
+            cpu.write_text(change)
+            self.assertNotEqual(selected(), original)
+        for bad in ("FPU_PIPE_CONFIG=4", "FPU_PIPE_CONFIG=bad", "FPU_SPILL_SKIP=2",
+                    "BOOT_PC=0", "UNRECOGNIZED=0", "ISSUE_WIDTH=1\nISSUE_WIDTH=2"):
+            cpu.write_text(bad)
+            run("make", "-n", f"LEN5_CONFIG={cpu}", "synth", env=env, fails=True)
+        for bad in ("BOARD=zcu104", "MISSPELLED=1"):
+            profile.write_text((ROOT / "fpga.config").read_text() + "\n" + bad)
+            run("make", "-n", f"FPGA_CONFIG={profile}", "synth", env=env, fails=True)
 
 
 if __name__ == "__main__":

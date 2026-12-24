@@ -175,7 +175,7 @@ def export_hardware(pynq):
 
 
 def import_hardware():
-    require(os.getenv("HARDWARE"), "Set HARDWARE=/path/to/unpacked/hardware")
+    require(os.getenv("HARDWARE"), "Set HARDWARE=/path/to/unpacked/hardware in fpga.config")
     src = Path(os.environ["HARDWARE"]).resolve()
     path = src / "hardware.json" if src.is_dir() else src
     info = read_hardware(path)

@@ -6,7 +6,7 @@ module len5_fpga #(
   parameter int unsigned IMEM_LATENCY    = 1,
   parameter int unsigned DMEM_LATENCY    = 1,
   parameter int unsigned FREQ_MHZ        = 50,
-  parameter len5_config_pkg::len5_user_cfg_t UserCfg = len5_config_pkg::DEFAULT_LEN5_USER_CFG
+  parameter len5_config_pkg::len5_user_cfg_t UserCfg = len5_fpga_config_pkg::FPGA_USER_CFG
 ) (
   input logic clk_i,
   input logic rst_ni,

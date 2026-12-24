@@ -4,7 +4,67 @@ Choose the KR260 standalone Vitis application or the [PYNQ notebook flow](pynq/R
 
 ## Server builds and portable packages
 
-Use the same hardware sources on both machines. Run commands from the repository root. The local `private/` initializers are optional and ignored by Git. On a server, put FuseSoC and Edalize on PATH and source the appropriate licensed Vivado settings. Install the board definition and device files for the selected part. The local defaults are 50 MHz, one cycle per memory, 64 KiB IMEM and 256 KiB DMEM. Pass the same parameters on each command. The examples enable synthesis retiming.
+Run commands from the repository root in Bash. Use matching hardware sources and processor settings on both machines. Install the board definition and device files for the selected part on the hardware server.
+
+### Environment
+
+`source scripts/init.sh` activates `core-len5` when Conda is available. Set `LEN5_CONDA_ENV` to another environment name or export `LEN5_CONDA_ENV=""` to keep an existing Python environment. The script uses tools under `../tool` when available. Override the parent with `LEN5_TOOLS_DIR` or set `RISCV_PATH`, `VERILATOR_PATH` and `VERIBLE_PATH` to individual installation roots containing `bin/`.
+
+On the hardware server use FuseSoC, Edalize and licensed Vivado. The default FPGA initializer adds only the Vivado binaries under `$HOME/Xilinx/2026.2`. Set `LEN5_XILINX_ROOT` for a different release directory. For specific installations, choose one of these alternatives.
+
+```bash
+# PYNQ hardware build on a Vivado-only machine
+source scripts/init_fpga.sh path /opt/Vivado/bin
+source scripts/init_fpga.sh settings /opt/Vivado/settings64.sh
+
+# Standalone development with both tools
+source scripts/init_fpga.sh path /opt/Vivado/bin /opt/Vitis/bin
+source scripts/init_fpga.sh settings /opt/Vivado/settings64.sh /opt/Vitis/settings64.sh
+```
+
+A single combined settings file can load both tools. Use `path` for Vivado alone if the vendor settings file also loads Vitis. Keep license locations in the shell environment or the optional ignored `private/fpga_license.sh` hook. The benchmark export on the laptop and the PYNQ notebook on the board both work without `init_fpga.sh`. Run `bash scripts/test_init.sh` to check the setup modes with temporary tool directories.
+
+### Configuration files
+
+Edit the two files below or select copies. Each setting occupies one `KEY=value` line. The FPGA Makefile accepts only the file selectors `FPGA_CONFIG` and `LEN5_CONFIG` as command-line assignments. It rejects individual overrides such as `FREQ_MHZ=100`. With `make -C fpga`, relative selector paths start in `fpga/`. Either selector can be omitted to use its default.
+
+Copy the complete flow file so every setting is defined. Use literal paths in the files. Lines starting with `#` are comments. Duplicate and unrecognized keys fail before a hardware build starts. The root simulation Makefile retains its existing override interface.
+
+| Default file | Settings |
+|---|---|
+| [fpga.config](fpga.config) | Board, clock, memory capacities and latencies, synthesis retiming, parallelism, tools, import path, benchmark selection, UART and capture |
+| [len5.config](len5.config) | LEN5 processor settings used by synthesis and simulation, including FPU register placement, pipeline depth and input spill |
+
+The supplied flow targets KR260 at 50 MHz, with 64 KiB IMEM, 256 KiB DMEM, one cycle per memory and `RETIMING=0`. Set `RETIMING=1` for synthesis retiming. `VIVADO_THREADS=auto` keeps Vivado's defaults. Set a limit from 1 through 8 in `fpga.config` if needed. Synthesis and implementation run sequentially. Within a job Vivado can use several CPU cores and spawn helper processes. Start with `VIVADO_THREADS=1` on memory-constrained hosts.
+
+The FPGA profile selects `FPU_PIPE_CONFIG=DISTRIBUTED`, `FPU_PIPE_DEPTH=4` and `FPU_SPILL_SKIP=1`. FPnew's merged FMA places one register stage at the input, two inside and one at the output. The placement choices are `BEFORE` (0, general LEN5 default), `AFTER` (1), `INSIDE` (2) and `DISTRIBUTED` (3). Set `FPU_SPILL_SKIP=0` to enable the separate input spill cell. With multiple FPU units the input cell is always enabled. Omitted processor fields inherit `DEFAULT_LEN5_USER_CFG`. The runner fixes the boot PC. Keep the bare RV64IMFD configuration for the supplied firmware.
+
+`make -C fpga config` writes `config/len5_fpga_config_pkg.sv` for FuseSoC and `config/len5.json` for TC_SRAM replay under the printed hardware directory. Vivado and the FPGA Verilator model use the same generated package. The portable map and the benchmark manifest carry a 32-bit `LEN5_CONFIG_ID` derived from the normalized processor settings. Re-export older packages without this field before using the new PYNQ driver.
+
+For a separate 100 MHz experiment with retiming and the FPU input spill enabled, create two local copies. This example uses the supplied files as its starting point.
+
+```bash
+source scripts/init.sh
+mkdir -p build/fpga
+profiles=$(mktemp -d "$PWD/build/fpga/profiles.XXXXXXXX")
+sed -e 's/^FREQ_MHZ=.*/FREQ_MHZ=100/' -e 's/^RETIMING=.*/RETIMING=1/' \
+    fpga/fpga.config > "$profiles/100mhz.config"
+sed 's/^FPU_SPILL_SKIP=.*/FPU_SPILL_SKIP=0/' fpga/len5.config > "$profiles/cpu.config"
+make -C fpga FPGA_CONFIG="$profiles/100mhz.config" LEN5_CONFIG="$profiles/cpu.config" config setup
+```
+
+`config` generates the maps and prints the build paths. `setup` resolves the FuseSoC sources. Neither starts Vivado. To continue with these settings, export the paths in the same shell.
+
+```bash
+export FPGA_CONFIG="$profiles/100mhz.config"
+export LEN5_CONFIG="$profiles/cpu.config"
+source scripts/init_fpga.sh
+make -C fpga impl
+```
+
+`impl` runs synthesis and implementation through post-route timing checks. Keep both selectors for subsequent commands on this build. Use `unset FPGA_CONFIG LEN5_CONFIG` to return to the defaults. The 100 MHz target requires a successful routed timing report.
+
+### Build on the server
 
 | Board | Vivado board definition | Part | Controllers |
 |---|---|---|---|
@@ -14,12 +74,16 @@ Use the same hardware sources on both machines. Run commands from the repository
 The shared [block design](boards/system.tcl) uses one 32-bit HPM0 master and PL0. The [ZCU104 preset](boards/zcu104/board.tcl) retains the board's DDR4-2133P and UART routing. The [KR260 preset](boards/kr260/board.tcl) supplies its carrier UART route. These hardware definitions do not initialize a running Linux PS. Confirm that the PYNQ image on each board supports the PS configuration.
 
 ```bash
-# Server. Each command builds one board through timing checks, bitstream and XSA.
-make -C fpga BOARD=kr260  RETIMING=1 pynq export-hardware
-make -C fpga BOARD=zcu104 RETIMING=1 pynq
+# KR260. Use BOARD=kr260 in fpga.config.
+source scripts/init.sh
+source scripts/init_fpga.sh
+make -C fpga pynq export-hardware
 
 # Or repackage an existing verified build without calling Vivado.
-make -C fpga BOARD=kr260 RETIMING=1 export-pynq export-hardware
+make -C fpga export-pynq export-hardware
+
+# ZCU104. Select a copy of fpga.config containing BOARD=zcu104.
+make -C fpga FPGA_CONFIG=/path/to/zcu104.config pynq
 ```
 
 The `pynq` target includes `xsa`. Only the hardware build needs the AMD FPGA tools. The following directories and ZIPs are generated under `build/fpga/<board>/export/<config>/`.
@@ -29,14 +93,14 @@ The `pynq` target includes `xsa`. Only the hardware build needs the AMD FPGA too
 
 ### PYNQ from the browser
 
-On the laptop use the LEN5 toolchain and Python. There is no dependency on an AMD installation for the following step. If available, supply the exported `hardware.json` with `HARDWARE=/absolute/path/to/pynq/hardware.json` to compile the exact HWH clock into the firmware. Without it a software-only build uses the nominal clock unless a local platform supplies the frequency. The driver checks the live clock and requires agreement within 0.1%.
+On the laptop use the LEN5 toolchain and Python. There is no dependency on an AMD installation for the following step. Select the same processor and board settings as the server. If available, set `HARDWARE=/absolute/path/to/pynq/hardware.json` in the laptop's `fpga.config` to compile the exact HWH clock into the firmware. Leave `HARDWARE=` empty to use the local platform frequency or the nominal clock. The driver checks the live clock and requires agreement within 0.1%.
 
 ```bash
-source private/init.sh
-make -C fpga BOARD=kr260 RETIMING=1 export-benchmarks SUITE=all
+source scripts/init.sh
+make -C fpga export-benchmarks
 ```
 
-The target prints the location of `benchmarks.zip` under the selected software build. The archive contains `benchmarks/manifest.json` and `benchmarks/payload.bin`. It is reusable between compatible memory maps, clocks and LEN5 configurations. Use `BOARD=zcu104` to keep separate builds. The selectors below also work for `export-benchmarks`. Unsupported cases are listed and the export returns an error after preserving the runnable cases.
+The target prints the location of `benchmarks.zip` under the selected software build. The archive contains `benchmarks/manifest.json` and `benchmarks/payload.bin`. It is reusable between compatible memory maps, clocks and LEN5 configurations. The [software selections](#software-only-choices) also apply to `export-benchmarks`. Unsupported cases are listed and the export returns an error after preserving the runnable cases.
 
 Upload `pynq.zip` and `benchmarks.zip` using the existing Jupyter file browser. Create a Python notebook beside them and run these cells, or open the generated notebook after unpacking.
 
@@ -59,15 +123,15 @@ Program once per PL session. Only repeat the last cell for another run. For a ne
 
 ### Server to standalone laptop (KR260)
 
-Transfer `hardware.zip`, unpack it and use a matching source tree. The laptop needs Vitis, its embedded toolchains and XSDB for this path.
+Transfer `hardware.zip`, unpack it and use a matching source tree and hardware settings. In the laptop's `fpga.config`, set `HARDWARE=/absolute/path/to/hardware` to the unpacked directory containing `hardware.json`. Set `UART` to the board's serial device. The laptop needs Vitis, its embedded toolchains and XSDB for this path.
 
 ```bash
-source private/init.sh
-source private/init_fpga.sh
-make -C fpga BOARD=kr260 RETIMING=1 import-hardware HARDWARE="$PWD/hardware"
-make -C fpga BOARD=kr260 RETIMING=1 platform
-make -C fpga BOARD=kr260 RETIMING=1 program
-make -C fpga BOARD=kr260 RETIMING=1 run SUITE=all UART=/dev/ttyUSB1
+source scripts/init.sh
+source scripts/init_fpga.sh path "$HOME/Xilinx/2026.2/Vivado/bin" "$HOME/Xilinx/2026.2/Vitis/bin"
+make -C fpga import-hardware
+make -C fpga platform
+make -C fpga program
+make -C fpga run
 ```
 
 Import checks the hardware hashes, local source files and regenerated map before installing the files in the selected configuration. An imported XSA requires a matching local BSP. No project directory, server workspace, PYNQ, or Vivado invocation is needed on this path. Follow the exclusive JTAG setup below. The `platform`, `program`, `arm`, `launch` and `run` targets remain KR260-only.
@@ -76,47 +140,52 @@ Import checks the hardware hashes, local source files and regenerated map before
 
 One Cortex-A53 #0 application holds the test inventory and RISC-V images in PS DDR. It loads, verifies, starts, polls, validates and reports each case. LEN5 executes from PL RAM only. The host can leave after the single ARM download. The host UART reader is optional.
 
-**Verification status** — All five native memory configurations and the 24-case Verilator smoke session passed. Vivado 2026.2 validated the KR260 block design. A separate pre-implementation XSA enabled a Vitis standalone BSP and a full A53 application link. This development export has no bitstream. The programming flow requires the routed XSA and its matching bitstream. See [KR260 configuration and bring-up](boards/kr260/README.md) for tool checks, hardware results, boot sequence and limitations.
+**Verification status** — The previous 50 MHz configuration passed all five native memory tests and a 24-case Verilator smoke session. Vivado 2026.2 validated the KR260 block design. A separate pre-implementation XSA enabled a Vitis standalone BSP and a full A53 application link. This development export has no bitstream. The programming flow requires the routed XSA and its matching bitstream. Check timing again for the distributed FPGA pipeline. See [KR260 configuration and bring-up](boards/kr260/README.md) for tool checks, hardware results, boot sequence and limitations.
 
-Use the repository tool environment with FuseSoC, Edalize, Verilator, host GCC/G++, Python 3.8 or newer, Tcl and the RV64 bare-metal GCC toolchain with newlib-nano and LP64D support. For hardware add licensed Vivado with K26 support, Vitis embedded tools and XSDB from the same release. Development here used 2026.2, Verilator 5.040 and RISC-V GCC 15.2.0. The local tool initializer is private and shared across worktrees. Substitute your installation paths if different. Run these commands from the repository root.
+Use the repository tool environment with FuseSoC, Edalize, Verilator, host GCC/G++, Python 3.8 or newer, Tcl and the RV64 bare-metal GCC toolchain with newlib-nano and LP64D support. For the complete standalone flow add licensed Vivado with K26 support, Vitis embedded tools and XSDB from the same release. Development here used 2026.2, Verilator 5.040 and RISC-V GCC 15.2.0. Substitute your installation paths if different. Run these commands from the repository root.
 
 ```bash
-source private/init.sh
-source private/init_fpga.sh
+source scripts/init.sh
+source scripts/init_fpga.sh path "$HOME/Xilinx/2026.2/Vivado/bin" "$HOME/Xilinx/2026.2/Vitis/bin"
 make -C fpga help
 make -C fpga setup
-make -C fpga BOARD=kr260 FREQ_MHZ=50 IMEM_LATENCY=1 DMEM_LATENCY=1 VIVADO_THREADS=1 bitstream xsa
-make -C fpga BOARD=kr260 platform
+make -C fpga bitstream xsa
+make -C fpga platform
 ```
 
 Use an exclusively reserved board with the J4 FTDI cable, factory QSPI boot straps, debug enabled, no competing debugger, boot media or OS. Identify the UART1 serial device and close any existing reader. The **one-time** `program` step resets the system with a volatile JTAG boot override, configures the PL once and starts PMU firmware and the matching FSBL to initialize the PS. This overwrites volatile state. It leaves QSPI intact. A power-on reset restores the strapped boot mode. Read the [exact initialization and recovery steps](boards/kr260/README.md#one-time-initialization-and-one-application-launch) first.
 
 ```bash
-make -C fpga BOARD=kr260 program
-make -C fpga BOARD=kr260 run SUITE=all REPEAT=1 UART=/dev/ttyUSB1
+make -C fpga program
+make -C fpga run
 ```
 
 `run` builds the ARM application, opens capture at 115200 8N1, waits for the port to be ready and invokes `launch.tcl` once. `CAPTURE=0` leaves serial collection to another reader. After checking the live PL, XSDB resets **only A53 #0** for application startup, downloads one ARM ELF and continues that core. There are no XSDB commands between tests. `fpga -state` queries configuration. The command that writes the bitstream is confined to `program.tcl`. There is no board filesystem, network or shell requirement.
 
 ### Software-only choices
 
-```bash
-make -C fpga bundle SUITE=all             # RISC-V images and manifest, no BSP required
-make -C fpga arm SUITE=all                # link against the matching platform
-make -C fpga run SUITE=coremark
-make -C fpga run SUITE=embench
-make -C fpga run BENCHMARK=matmult-int
-make -C fpga run CASE=coremark/validation
-make -C fpga run SUITE=coremark SMOKE=1  # functional CRC check only
-```
+Edit the software settings in `fpga.config` before running `make -C fpga bundle` (RISC-V images only), `make -C fpga arm` (standalone application) or `make -C fpga run` (one build and launch). The default `SUITE=all`, `BENCHMARK=all`, `CASE=all`, `SMOKE=0` and `REPEAT=0` runs all 21 standard cases. Start each example below from those defaults.
 
-Each `run` above is an alternative application launch. To run everything in one launch, use only the full command above. The unfiltered default includes 21 standard cases. `REPEAT=1` appends three diagnostics on an all-suite run. `launch` does the ARM build and launch without capture. `capture` starts a standalone reader for an already prepared manifest. Set `TIMEOUT` in seconds for host capture, default 600. An offline replay command appears below.
+| Selection | Change in `fpga.config` |
+|---|---|
+| Full run with three additional diagnostics | `REPEAT=1` |
+| Both CoreMark cases | `SUITE=coremark` |
+| All Embench programs | `SUITE=embench` |
+| One Embench benchmark | `BENCHMARK=matmult-int` |
+| One CoreMark case | `CASE=coremark/validation` |
+| CoreMark functional CRC check | `SUITE=coremark` and `SMOKE=1` on separate lines |
 
-Builds live under `build/fpga/<board>/`. The hardware directory is `hw/<MHz>MHz-i<IMEM bytes>l<latency>-d<DMEM bytes>l<latency>/` with `-retimed` appended when `RETIMING=1`. It contains the map, Edalize project, reports, bitstream, XSA, Vitis workspace/platform and simulation models. The software directory `sw/<same configuration>/<suite>-<benchmark>-<case>-s<smoke>-r<repeat>/` holds ELF files, linker maps, logs, manifest, payload, ARM application and captures. Case slashes become hyphens. `clean` removes this board's generated tree including captures. Save evidence first.
+`launch` builds and launches the application without capture. `capture` starts a standalone reader for an already prepared manifest. Set `TIMEOUT` in seconds for host capture, default 600. An offline replay command appears below.
+
+Builds live under `build/fpga/<board>/`. The configuration name is `<MHz>MHz-i<IMEM bytes>l<latency>-d<DMEM bytes>l<latency>[-retimed]-cpu<12 hex digits>`. The optional `-retimed` marks `RETIMING=1`. The suffix identifies the selected LEN5 settings so different FPU configurations keep separate checkpoints. Changing thread count or software choices reuses the hardware directory.
+
+* `hw/<config>/` holds the map, Edalize project, reports, bitstream, XSA, Vitis platform and simulation models.
+* `sw/<config>/<suite>-<benchmark>-<case>-s<smoke>-r<repeat>/` holds ELF files, linker maps, logs, manifest, payload, ARM application and captures. Case slashes become hyphens.
+* `clean` removes this board's generated tree including captures. Save evidence first.
 
 ## Hardware boundaries and implementation
 
-`len5_fpga.core` resolves the existing processor filesets, packages and include paths through FuseSoC/Edalize. Both boards use `fpga/rtl/sram_1r1w.sv` for predictor storage. `len5_fpga.sv` instantiates the original `len5_top` with the source-selected `UserCfg`, builds its normal configuration and fixes the boot PC to the testbench link address. There is no fork, internal probe, AXI processor wrapper or DDR execution path. The Verilog module reference in `boards/kr260/` adapts this top to IP Integrator.
+`len5_fpga.core` resolves the existing processor filesets, packages and include paths through FuseSoC/Edalize. Both boards use `fpga/rtl/sram_1r1w.sv` for predictor storage. `len5_fpga.sv` uses the selected LEN5 configuration to instantiate `len5_top` and fixes the boot PC to the testbench link address. There is no fork, internal probe, AXI processor wrapper or DDR execution path. The Verilog module reference in `boards/kr260/` adapts this top to IP Integrator.
 
 * In **LOAD**, PS M_AXI_HPM0_FPD goes through SmartConnect to the 32-bit AXI4-Lite endpoint. A 32-bit access selects the appropriate word in a wide row. Strobes control individual byte lanes. Reads multiplex the selected bank and subword after synchronous RAM access. LEN5 stays in local reset.
 * In **RUN**, the loader loses RAM access. The native instruction address selects a full bundle of eight 32-bit instructions per cycle at the default width. Load and store requests use 64-bit DMEM through separate read and write ports. The same memory arrays serve both owners. The only connection from the loader to the native arrays is the ownership selection at their inputs. Control reads use the AXI endpoint independently.
@@ -126,7 +195,7 @@ The [K26 resources](https://docs.amd.com/r/en-US/ds987-k26-som/Programmable-Logi
 
 `IMEM_SIZE_BYTES` accepts powers of two from 32768 through 262144. `DMEM_SIZE_BYTES` accepts powers of two from 32768 through 1048576. Keep the current 256 KiB DMEM for these linker reservations. The default 64 KiB IMEM leaves room for compiler variation while using the same number of width lanes as a 32 KiB configuration.
 
-Use `elaborate`, `synth`, `impl`, `bitstream`, `xsa` or `reports` to drive hardware stages. `reports` may run synthesis or implementation if needed. The 50 MHz target has a nominal 20 ns constraint. Check `reports/` for synthesis and routed utilization, RAM primitive settings, timing, setup/hold paths, clock/CDC checks, routing, constraints, DRC and power. `metrics.tsv` records routed slack, period and primitive counts. Resolve warnings, unconstrained paths and CDC issues before using the design. Evaluate 100 MHz in a separate build with `FREQ_MHZ=100` after checking the default. Keep clock, capacities and latencies identical on all subsequent targets for a build. A changed hardware configuration, map, clock, constraint, memory organization or RTL needs a new implementation, XSA, platform and initial programming. Benchmark inputs, inventory, validation, repetitions and reports are software-only. Hardware setup does not read the bundle. `arm` and `run` check source, bitstream, XSA and platform identity and fail if missing or stale.
+Use `elaborate`, `synth`, `impl`, `bitstream`, `xsa` or `reports` to drive hardware stages. `reports` may run synthesis or implementation if needed. The 50 MHz target has a nominal 20 ns constraint. Check `reports/` for synthesis and routed utilization, RAM primitive settings, timing, setup/hold paths, clock/CDC checks, routing, constraints, DRC and power. `metrics.tsv` records routed slack, period and primitive counts. Resolve warnings, unconstrained paths and CDC issues before using the design. Keep the same hardware settings for all subsequent targets for a build. A changed hardware configuration, map, clock, constraint, memory organization or RTL needs a new implementation, XSA, platform and initial programming. Benchmark inputs, inventory, validation, repetitions and reports are software-only. Hardware setup does not read the bundle. `arm` and `run` check source, bitstream, XSA and platform identity and fail if missing or stale.
 
 ## Address map
 
@@ -248,24 +317,32 @@ A successful 21+3 session should end with these records.
 
 ### Local checks
 
+For full-system simulation, use the same flow file on all three simulation targets. The example creates a smoke profile from the default all-suite selection. Use the software path printed by `config` for the optional offline UART replay.
+
 ```bash
 make -C fpga test
-make -C fpga test-system SMOKE=1 REPEAT=1
-make -C fpga reference SMOKE=1 REPEAT=1
-make -C fpga compare SMOKE=1 REPEAT=1
+smoke=$(mktemp "$PWD/build/fpga/smoke.XXXXXXXX")
+sed -e 's/^SMOKE=.*/SMOKE=1/' -e 's/^REPEAT=.*/REPEAT=1/' fpga/fpga.config > "$smoke"
+make -C fpga FPGA_CONFIG="$smoke" config test-system reference compare
 make -j1 check-fetch-mem-if-drain JOBS=1 BUILD_DIR="$PWD/build/fpga/kr260/regression"
 
-sw=build/fpga/kr260/sw/50MHz-i65536l1-d262144l1/all-all-all-s1-r1
+sw=/path/printed/by/config/to/all-all-all-s1-r1
 python3 -B fpga/arm/uart.py --manifest "$sw/manifest.json" --input "$sw/system.log" --output "$sw/replay"
 ```
 
 * `test-software` exercises the inventory, malformed and oversized ELF images, compact segments, error injection, large-to-small replacement, timeout recovery, invalid validation and UART replay including a pseudo-terminal. `test-board` runs the board metadata, link and XSDB checks described in the board guide.
 * `test-memory` drives the real AXI endpoint and native pins in Verilator with all four pairs of latency 1 and 2, plus a deeper IMEM. It writes and checks the entire loader aperture for each RAM, tests partial writes, channel ordering, backpressure, collisions, resets, handoff, faults and overflow, and compares native traces with and without hostile PS traffic. All five configurations passed locally. Each accepted 96 simultaneous fetch/load/store triples in 96 clocks and returned each read at its selected latency under ready conditions.
 * `test-system` connects the portable ARM runner compiled for the host to the AXI pins of the full Verilated design. The same C loop drives all runs, with simulated PS time and no A53 instruction emulation. `reference` replays the same packed images in the repository testbench with TC_SRAM. `compare` checks identities, successful exits and all serial bytes including CSR counts. Use the same configuration, selection and `SMOKE=1` on all three targets. A separate reference tree can be selected with `FPGA_REF`.
-* `test-pynq` exercises the portable exports and imports with synthetic archives, a simulated PYNQ overlay and MMIO. Set `PYNQ_REPLAY` to an absolute path to a previous 24-case smoke software directory with simulation results for an additional UART replay comparison. No board or AMD tools are required. The two PYNQ board flows still require physical board validation, including Linux PS setup and the generated overlay on each board.
-* The host builds default to one job, allow up to two and run the matrix sequentially. Vivado runs use one job and up to four general threads. Reuse the generated project and model directories for incremental runs.
+* `test-pynq` exercises the portable exports and imports with synthetic archives, a simulated PYNQ overlay and MMIO. For an additional UART replay comparison set `PYNQ_REPLAY` in `fpga.config` to the absolute path of a previous 24-case smoke software directory with simulation results. No board or AMD tools are required. The two PYNQ board flows still require physical board validation, including Linux PS setup and the generated overlay on each board.
+* The host builds default to one job, allow up to two and run the matrix sequentially. Set `JOBS` for host compilation and `VIVADO_THREADS` for Vivado in `fpga.config`. Reuse the generated project and model directories for incremental runs.
 
-### Measured local results
+### Simulation with the DISTRIBUTED FPGA profile
+
+With the 50 MHz settings, one-cycle memories and the FPU input spill bypassed, the full Verilated design passed both one-iteration CoreMark smoke cases, all 19 Embench programs and three diagnostic repeats in one session. All 24 image identities, exits and printf bytes, including the cycle and instruction counts, matched TC_SRAM. The PYNQ driver also passed a replay of that session with simulated MMIO.
+
+With the 100 MHz settings and the input spill enabled, Embench `minver` passed in simulation with 1,891 timed cycles and 972 retired instructions. Neither configuration has been routed or tested on a board with this pipeline placement. The configured frequency alone gives no evidence of timing closure.
+
+### Measured local results with the previous BEFORE pipeline
 
 At nominal 50 MHz, latency 1/1, the host-compiled runner and full Verilated RTL passed 21 selected cases and three diagnostic runs in one session. This included **one-iteration CoreMark smoke cases** and the complete repository Embench workloads. All 24 image identities, exit checks and printf bytes, including CSR measurements, matched successful TC_SRAM executions. Session 1 remained constant as the start counter advanced from 1 through 24. The repeat sequence reproduced the same bytes, cycles and retired counts as the earlier instances. The simulation took 25,736,204 PL clocks including loading, readback and polling. The standard CoreMark images were cross-built but their calibrated runs have not been executed.
 
@@ -276,7 +353,7 @@ At nominal 50 MHz, latency 1/1, the host-compiled runner and full Verilated RTL 
 | matmult-int | 71170 | 63354 | 72 |
 | minver with the documented workaround | 1830 | 972 | 66 |
 
-The existing `check-fetch-mem-if-drain` passed. The separate `check-fetch-mem-if` cancellation suite passed 5 of 7 groups. All 100 seeds passed the C++ regression over 1,000,000 cycles with 93,423,213 checks and zero mismatches. Two checks in the existing framework failed. At cycle 7 the Python public-journal replay compared a non-taken lane's raw target with the bundle fall-through target. The mutation audit's literal `lost-error-response` pattern differs in whitespace from the current source. These tests live outside the FPGA target. The original test and core sources remain unchanged.
+The existing `check-fetch-mem-if-drain` passed. The separate `check-fetch-mem-if` cancellation suite passed 5 of 7 groups. All 100 seeds passed the C++ regression over 1,000,000 cycles with 93,423,213 checks and zero mismatches. Two checks in the existing framework failed. At cycle 7 the Python public-journal replay compared a non-taken lane's raw target with the bundle fall-through target. The mutation audit's literal `lost-error-response` pattern differs in whitespace from the current source. These tests live outside the FPGA target.
 
 ## Future work
 

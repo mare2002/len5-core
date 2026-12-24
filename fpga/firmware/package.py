@@ -301,10 +301,17 @@ def emit(out, cfg, cases, segments, payload):
 def main():
     out = Path(os.environ["FPGA_SW"]).resolve()
     cfg_dir = Path(os.environ["FPGA_HW"]).resolve() / "config"
+    # Synthesis experiments may disable facilities required by the benchmark ABI.
+    cpu = json.loads((cfg_dir / "len5.json").read_text())
+    for key, expected in dict(BOOT_VM_MODE=0, LEN5_M_EN=1, LEN5_DIV_EN=1, LEN5_F_EN=1,
+                              LEN5_D_EN=1, ONLY_DOUBLEWORD_MEM_ACCESSES=0).items():
+        if key in cpu:
+            require(cpu[key] == expected,
+                    f"RV64IMFD benchmark firmware requires {key}={expected} in the LEN5 profile")
     text = (cfg_dir / "runner_map.h").read_text()
     keys = ("IMEM_BASE_ADDR", "DMEM_BASE_ADDR", "IMEM_SIZE_BYTES", "DMEM_SIZE_BYTES",
             "SERIAL_ADDR", "EXIT_ADDR", "BOOT_PC", "FREQ_MHZ", "PL_CLOCK_HZ", "LOG_SIZE_BYTES",
-            "IMEM_LATENCY", "DMEM_LATENCY", "RAM_IMPL")
+            "IMEM_LATENCY", "DMEM_LATENCY", "RAM_IMPL", "LEN5_CONFIG_ID")
     cfg = {k: define(text, k) for k in keys}
 
     def enabled(key):

@@ -4,6 +4,11 @@ import os
 import re
 from pathlib import Path
 
+if __package__:
+    from .profiles import cpu_settings, sv_package
+else:
+    from profiles import cpu_settings, sv_package
+
 
 def write_changed(path, text):
     if not path.exists() or path.read_text() != text:
@@ -18,12 +23,16 @@ def generate():
         if not re.fullmatch('[1-9][0-9]*', os.environ[key]):
             raise ValueError(f'invalid {key}')
     dest = Path(os.environ['FPGA_HW']) / 'config'
+    values, digest = cpu_settings(os.getenv("LEN5_CONFIG", root / "len5.config"))
+    if os.getenv("LEN5_PROFILE", digest[:12]) != digest[:12]:
+        raise ValueError("Processor configuration changed during Make, retry the command")
     dest.mkdir(parents=True, exist_ok=True)
     rtl = (root / 'rtl/runner_pkg.sv').read_text()
     params = {key: int(value.replace("'h", "0x"), 0) for key, value in re.findall(
         r"localparam int unsigned (\w+)\s*=\s*([\w']+);", rtl)}
     if len(params) != rtl.count("localparam"):
         raise ValueError("unsupported register map expression")
+    params["LEN5_CONFIG_ID"] = int(digest[:8], 16)
     for key in ('FREQ_MHZ', 'IMEM_LATENCY', 'DMEM_LATENCY', 'IMEM_SIZE_BYTES', 'DMEM_SIZE_BYTES'):
         params[key] = int(os.environ[key])
     for port, limit in [('IMEM', 262144), ('DMEM', 1048576)]:
@@ -53,6 +62,9 @@ def generate():
         mhz = hz / 1_000_000
     if abs(mhz - params['FREQ_MHZ']) > params['FREQ_MHZ'] * 0.001:
         raise ValueError('platform clock mismatch')
+    write_changed(dest / 'len5_fpga_config_pkg.sv', sv_package(values))
+    numeric = {key: int(literal.split("'h")[1], 16) for key, literal in values.items()}
+    write_changed(dest / 'len5.json', json.dumps(numeric, indent=2) + "\n")
     write_changed(dest / 'runner_map.h', '#pragma once\n' +
                   ''.join(f'#define {k} {v}U\n' for k, v in params.items()) +
                   f'#define PL_CLOCK_HZ {hz}U\n')

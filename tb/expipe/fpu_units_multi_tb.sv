@@ -5,7 +5,8 @@ module fpu_units_multi_tb #(
   parameter int unsigned NUM_UNITS = 1,
   parameter bit RR = 1'b0,
   parameter bit DOUBLE_PRECISION = 1'b1,
-  parameter int unsigned PIPE_DEPTH = 4
+  parameter int unsigned PIPE_DEPTH = 4,
+  parameter int unsigned PIPE_CONFIG = 0
 );
   import len5_config_pkg::*;
   import len5_pkg::*;
@@ -25,6 +26,7 @@ module fpu_units_multi_tb #(
     cfg.FPU_NUM_UNITS  = NUM_UNITS;
     cfg.FPU_RR_ARBITER = RR;
     cfg.FPU_PIPE_DEPTH = PIPE_DEPTH;
+    cfg.FPU_PIPE_CONFIG = PIPE_CONFIG;
     cfg.FPU_SPILL_SKIP = 1'b1;
     cfg.LEN5_D_EN      = DOUBLE_PRECISION;
     return build_config(cfg);
@@ -88,6 +90,8 @@ module fpu_units_multi_tb #(
   );
 
   for (genvar u = 0; u < NUM_UNITS; u++) begin : gen_reference_tags
+    initial assert (int'(dut.gen_fpu_wrapper[u].u_fpu_wrapper.u_fpu.Implementation.PipeConfig) == PIPE_CONFIG)
+    else $fatal(1, "FPnew pipeline placement mismatch");
     assign request_rob_tag[u] = dut.u_fpu_rs.data[dut.rs_fpu_idx[u]].dest_rob_idx;
     assign completion_rob_tag[u] = dut.u_fpu_rs.data[dut.fpu_rs_idx[u]].dest_rob_idx;
   end
@@ -612,8 +616,8 @@ module fpu_units_multi_tb #(
       else $fatal(1, "no independent progress while another FPU stalled");
     end
     $display(
-        "PASS real FPU N=%0d RR=%0b D=%0b PIPE=%0d dispatch=%0d completion=%0d blocked=%0d independent=%0d dynamic=%0d ooo=%0b",
-        NUM_UNITS, RR, DOUBLE_PRECISION, PIPE_DEPTH, max_dispatch_count, max_completion_count,
+        "PASS real FPU N=%0d RR=%0b D=%0b PIPE=%0d CONFIG=%0d dispatch=%0d completion=%0d blocked=%0d independent=%0d dynamic=%0d ooo=%0b",
+        NUM_UNITS, RR, DOUBLE_PRECISION, PIPE_DEPTH, PIPE_CONFIG, max_dispatch_count, max_completion_count,
         backpressure_cycles, independent_accepts, dynamic_wait_changes, out_of_order);
     $finish;
   end

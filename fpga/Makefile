@@ -4,32 +4,35 @@ SHELL := /bin/bash
 .NOTPARALLEL:
 .DEFAULT_GOAL := help
 
-BOARD ?= kr260
-ifneq ($(BOARD),kr260)
-ifneq ($(BOARD),zcu104)
-$(error Supported BOARD values are kr260 and zcu104)
+# Only the two profile paths can be selected on the command line.
+FPGA_CONFIG ?= fpga.config
+LEN5_CONFIG ?= len5.config
+assignments := $(foreach name,$(.VARIABLES),$(if $(findstring command line,$(origin $(name))),$(name)))
+forbidden := $(filter-out FPGA_CONFIG LEN5_CONFIG,$(assignments))
+ifneq ($(strip $(forbidden)),)
+$(error Set $(forbidden) in fpga.config or len5.config. Only FPGA_CONFIG and LEN5_CONFIG paths are accepted)
 endif
+
+shell_quote = '$(subst ','"'"',$(1))'
+settings := $(shell python3 -B scripts/profiles.py $(call shell_quote,$(FPGA_CONFIG)) $(call shell_quote,$(LEN5_CONFIG)))
+ifneq ($(.SHELLSTATUS),0)
+$(error Cannot load FPGA profiles)
+endif
+space := $(subst ,, )
+$(foreach setting,$(settings),$(eval override export $(subst %20,$(space),$(setting))))
+export FPGA_CONFIG LEN5_CONFIG
+unexport FPGA_BENCHMARK_HW
+ifeq ($(VIVADO_THREADS),auto)
+unexport VIVADO_THREADS
+endif
+ifeq ($(FPGA_REF),)
+unexport FPGA_REF
+endif
+ifeq ($(BOARD),zcu104)
 ifneq ($(filter platform check-platform arm program launch run capture,$(MAKECMDGOALS)),)
-$(error The standalone Vitis and JTAG targets require BOARD=kr260. Use export-pynq for zcu104)
+$(error The standalone Vitis and JTAG targets require BOARD=kr260 in fpga.config. Use export-pynq for zcu104)
 endif
 endif
-FREQ_MHZ ?= 50
-export RETIMING ?= 0
-IMEM_LATENCY ?= 1
-DMEM_LATENCY ?= 1
-IMEM_SIZE_BYTES ?= 65536
-DMEM_SIZE_BYTES ?= 262144
-JOBS ?= 1
-SUITE ?= all
-BENCHMARK ?= all
-CASE ?= all
-SMOKE ?= 0
-REPEAT ?= 0
-UART ?= /dev/ttyUSB1
-CAPTURE ?= 1
-TIMEOUT ?= 600
-export FREQ_MHZ IMEM_LATENCY DMEM_LATENCY IMEM_SIZE_BYTES DMEM_SIZE_BYTES JOBS
-export SUITE BENCHMARK CASE SMOKE REPEAT UART TIMEOUT CAPTURE
 export PYTHONDONTWRITEBYTECODE := 1
 export FPGA_ROOT := $(CURDIR)
 export FPGA_BOARD_DIR := $(CURDIR)/boards/$(BOARD)
@@ -37,9 +40,8 @@ out := $(abspath ../build/fpga/$(BOARD))
 config := $(FREQ_MHZ)MHz-i$(IMEM_SIZE_BYTES)l$(IMEM_LATENCY)-d$(DMEM_SIZE_BYTES)l$(DMEM_LATENCY)
 ifeq ($(RETIMING),1)
 config := $(config)-retimed
-else ifneq ($(RETIMING),0)
-$(error RETIMING must be 0 or 1)
 endif
+config := $(config)-cpu$(LEN5_PROFILE)
 export FPGA_HW := $(out)/hw/$(config)
 export FPGA_EXPORT := $(out)/export/$(config)
 export FPGA_SW := $(out)/sw/$(config)/$(SUITE)-$(BENCHMARK)-$(subst /,-,$(CASE))-s$(SMOKE)-r$(REPEAT)
@@ -51,21 +53,23 @@ export XILINX_VITIS_DATA_DIR := $(FPGA_HW)/vitis_config
         export-hardware import-hardware export-benchmarks test-pynq
 help:
 	@echo 'Hardware     setup elaborate synth impl bitstream xsa reports platform program'
-	@echo 'Retiming     RETIMING=1 enables Vivado synthesis retiming (default 0)'
+	@echo 'Settings     edit fpga.config and len5.config. Only file paths can be passed to Make.'
+	@echo 'Profiles     make FPGA_CONFIG=/path/to/fpga.config LEN5_CONFIG=/path/to/len5.config config'
 	@echo 'Software     software/bundle arm launch run capture'
-	@echo 'Portable     export-hardware | import-hardware HARDWARE=/path/to/hardware'
-	@echo 'PYNQ         BOARD=kr260 or zcu104. pynq builds XSA + export, export-pynq packages existing hardware'
-	@echo 'Laptop       export-benchmarks [HARDWARE=/path/to/hardware.json] (no AMD tools)'
+	@echo 'Portable     export-hardware | import-hardware (set HARDWARE in fpga.config)'
+	@echo 'PYNQ         Select kr260 or zcu104 in fpga.config. pynq builds XSA + export, export-pynq packages existing hardware'
+	@echo 'Laptop       export-benchmarks (optional HARDWARE in fpga.config) (no AMD tools)'
 	@echo 'Python tests test-pynq (no board required)'
 	@echo 'Tests        test test-memory test-predictor test-software test-board test-system reference compare'
 	@echo 'One time     make bitstream xsa platform program'
-	@echo 'Full suite   make run UART=/dev/ttyUSB1 REPEAT=1    (CAPTURE=0 disables capture)'
-	@echo 'Selections   SUITE=coremark|embench|all BENCHMARK=matmult-int CASE=coremark/performance'
-	@echo 'Simulation   make test-system SMOKE=1 REPEAT=1'
+	@echo 'Full suite   make run (configure UART, REPEAT and CAPTURE in fpga.config)'
+	@echo 'fpga.config  SUITE=coremark|embench|all BENCHMARK=matmult-int CASE=coremark/performance'
+	@echo 'Simulation   make test-system (set SMOKE=1 in fpga.config)'
 	@echo 'Build under  $(out)     Hardware $(config)'
 
 config:
 	@python3 -B scripts/config.py
+	@printf 'Hardware %s\nSoftware %s\n' "$$FPGA_HW" "$$FPGA_SW"
 
 # Requesting both bitstream and XSA should route once.
 ifneq ($(filter xsa pynq,$(MAKECMDGOALS)),)
@@ -137,11 +141,8 @@ test-predictor: config
 		"$$out/Vpredictor_tb"; \
 	done
 
-test-memory:
-	@for i in 1 2; do for d in 1 2; do \
-		$(MAKE) memory IMEM_LATENCY=$$i DMEM_LATENCY=$$d; \
-	done; done
-	@$(MAKE) memory IMEM_SIZE_BYTES=262144 IMEM_LATENCY=1 DMEM_LATENCY=1
+test-memory: config
+	python3 -B scripts/test_memory.py
 
 memory: config
 	@ulimit -c 0; bash sim/model.sh memory >"$$FPGA_HW/memory-build.log" 2>&1 || \
@@ -149,7 +150,7 @@ memory: config
 	"$$FPGA_HW/model/memory-verilator/Vrunner_memory" | tee "$$FPGA_HW/memory-test.log"
 
 test-system: bundle
-	@test "$$SMOKE" = 1 || { echo 'Use make test-system SMOKE=1 for simulation'; exit 1; }
+	@test "$$SMOKE" = 1 || { echo 'Set SMOKE=1 in fpga.config for simulation'; exit 1; }
 	@bash sim/model.sh sim >"$$FPGA_HW/model-build.log" 2>&1 || \
 		{ tail -25 "$$FPGA_HW/model-build.log"; exit 1; }
 	@ulimit -c 0; status=0; "$$FPGA_HW/model/sim-verilator/Vlen5_fpga" \

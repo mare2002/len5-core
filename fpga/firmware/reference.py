@@ -46,6 +46,15 @@ def main():
         raise SystemExit("Prepare a SMOKE=1 bundle for TC_SRAM simulation")
     ref = Path(os.getenv("FPGA_REF", Path(os.environ["FPGA_HW"]) / "reference")).resolve()
     ref.mkdir(parents=True, exist_ok=True)
+    # Reuse exactly the same LEN5 overrides as the FPGA model, even when the
+    # parent shell has exported simulator-specific options.
+    cpu = json.loads((Path(os.environ["FPGA_HW"]) / "config/len5.json").read_text())
+    names = subprocess.check_output(["bash", "scripts/sim/config-args.sh", "all", "names"],
+                                    cwd=SW.parent, text=True).split()
+    env = dict(os.environ, MAKEFLAGS="-j1", MAKEOVERRIDES="", CCACHE_DISABLE="1")
+    for name in names + ["SUITE"]:
+        env.pop(name, None)
+    env.update({key: str(value) for key, value in cpu.items()})
     with (ref / "build.log").open("w") as log:
         overrides = [f"{key}={cfg[key]}" for key in (
             "BOOT_PC", "SERIAL_ADDR", "EXIT_ADDR", "IMEM_BASE_ADDR", "DMEM_BASE_ADDR",
@@ -53,7 +62,7 @@ def main():
         subprocess.run(["make", "-j1", "verilator-build", f"BUILD_DIR={ref}", "JOBS=1",
                         "MEMORY_BACKEND=TC_SRAM", *overrides],
                        cwd=SW.parent, check=True, stdout=log, stderr=subprocess.STDOUT,
-                       env=dict(os.environ, MAKEFLAGS="-j1", CCACHE_DISABLE="1"))
+                       env=env)
     payload = (out / "payload.bin").read_bytes()
     binary = ref / "normal/sim-verilator/Vtb_bare"
     passed = 0

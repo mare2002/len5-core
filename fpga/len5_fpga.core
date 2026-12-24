@@ -21,6 +21,7 @@ filesets:
       - polito:len5:datapath
     files:
       - rtl/sram_1r1w.sv
+      - ${FPGA_HW}/config/len5_fpga_config_pkg.sv
       - rtl/len5_fpga.sv
     file_type: systemVerilogSource
   bd:

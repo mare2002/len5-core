@@ -47,8 +47,17 @@ def check_flow(d):
     with patch.object(subprocess, "run", side_effect=execute):
         flow["build_runs"]("xsa")
         assert completed == ["synth_design", "route_design"]
-    for selection in ("SUITE=all", "SUITE=coremark", "BENCHMARK=matmult-int"):
-        commands = subprocess.check_output(["make", "-n", "-C", str(root), "run", "CAPTURE=1", selection], text=True)
+    profile = d / "run.config"
+    template = (root / "fpga.config").read_text()
+    env = dict(os.environ, MAKEFLAGS="", GNUMAKEFLAGS="", MAKEOVERRIDES="")
+    for suite, benchmark in (("all", "all"), ("coremark", "all"), ("all", "matmult-int")):
+        values = dict(BOARD="kr260", CAPTURE="1", SUITE=suite, BENCHMARK=benchmark, CASE="all", REPEAT="0")
+        text = template
+        for key, value in values.items():
+            text = re.sub(rf"^{key}\s*=.*$", f"{key}={value}", text, flags=re.M)
+        profile.write_text(text)
+        commands = subprocess.check_output(["make", "-n", "-C", str(root), "run", f"FPGA_CONFIG={profile}",
+                                            f"LEN5_CONFIG={root / 'len5.config'}"], env=env, text=True)
         assert "hardware.py check-platform" in commands and "capture.sh launch" in commands
         assert not re.search(r"\b(vivado|fusesoc|program\.tcl|hardware\.py (?!check-platform))", commands)
     # Changes to the bundle are independent of the hardware, changes to the XSA are not.

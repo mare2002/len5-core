@@ -61,7 +61,7 @@ module fpu_wrapper #(
           '{default: PARALLEL},  // NONCOMP
           '{default: MERGED}  // CONV
       },
-      PipeConfig: BEFORE
+      PipeConfig: pipe_config_t'(Len5Cfg.FPU_PIPE_CONFIG)
   };
   // Integer operands and results remain XLEN wide, including in RV64F mode.
   // NaN boxing is checked only when the architectural FP registers are 64 bits.

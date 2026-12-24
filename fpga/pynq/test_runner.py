@@ -45,7 +45,7 @@ def make_package(directory, cfg, cases):
             segments.append(segment)
             case["segments"].append(segment)
     keys = ("IMEM_BASE_ADDR DMEM_BASE_ADDR IMEM_SIZE_BYTES DMEM_SIZE_BYTES SERIAL_ADDR EXIT_ADDR "
-            "BOOT_PC FREQ_MHZ PL_CLOCK_HZ LOG_SIZE_BYTES IMEM_LATENCY DMEM_LATENCY RAM_IMPL").split()
+            "BOOT_PC FREQ_MHZ PL_CLOCK_HZ LOG_SIZE_BYTES IMEM_LATENCY DMEM_LATENCY RAM_IMPL LEN5_CONFIG_ID").split()
     package.emit(directory, {k: cfg[k] for k in keys}, cases, segments, payload)
 
 
@@ -274,6 +274,9 @@ class TestRunner(unittest.TestCase):
         manifest = json.loads((source / "manifest.json").read_text())
         # Archived runs from before portable export have no bundle digest.
         manifest.setdefault("payload_sha256", hashlib.sha256(payload).hexdigest())
+        # Old logs have no CPU identity. Bind the replay fixture to a placeholder
+        # on both sides without relaxing the live driver's profile check.
+        manifest["config"].setdefault("LEN5_CONFIG_ID", 0)
         rows, summary = [], dict(groups={}, diagnostics=[])
         uart.parse((source / "simulation/raw.log").read_bytes(), manifest, rows, summary)
         self.cfg.update(manifest["config"])
@@ -354,7 +357,7 @@ class TestRunner(unittest.TestCase):
     def test_bad_package(self):
         fpga = self.program()
         original = self.manifest.read_text()
-        for bad in ("duplicate", "count", "config", "payload"):
+        for bad in ("duplicate", "count", "config", "processor", "payload"):
             with self.subTest(bad=bad):
                 manifest = json.loads(original)
                 if bad == "duplicate":
@@ -363,6 +366,8 @@ class TestRunner(unittest.TestCase):
                     manifest["case_count"] -= 1
                 elif bad == "config":
                     manifest["config"]["BOOT_PC"] += 4
+                elif bad == "processor":
+                    manifest["config"]["LEN5_CONFIG_ID"] ^= 1
                 else:
                     manifest["payload_sha256"] = "0" * 64
                 self.manifest.write_text(json.dumps(manifest))

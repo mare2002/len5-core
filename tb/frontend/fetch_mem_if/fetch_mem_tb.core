@@ -102,6 +102,7 @@ targets:
     - FPU_RS_DEPTH
     - FPU_RR_ARBITER
     - FPU_PIPE_DEPTH
+    - FPU_PIPE_CONFIG
     - FPU_SPILL_SKIP
     - BU_RS_DEPTH
     - BU_SPILL_SKIP
@@ -179,6 +180,7 @@ targets:
     - FPU_RS_DEPTH
     - FPU_RR_ARBITER
     - FPU_PIPE_DEPTH
+    - FPU_PIPE_CONFIG
     - FPU_SPILL_SKIP
     - BU_RS_DEPTH
     - BU_SPILL_SKIP
@@ -383,6 +385,10 @@ parameters:
     datatype: int
     paramtype: vlogparam
     description: Elaboration override for FPU_PIPE_DEPTH.
+  FPU_PIPE_CONFIG:
+    datatype: int
+    paramtype: vlogparam
+    description: FPnew register placement (0 BEFORE, 1 AFTER, 2 INSIDE, 3 DISTRIBUTED).
   FPU_SPILL_SKIP:
     datatype: int
     paramtype: vlogparam

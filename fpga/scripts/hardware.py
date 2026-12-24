@@ -88,7 +88,7 @@ def prepare(stage):
 def check(platform):
     if not handoff.exists():
         raise SystemExit(f"No verified hardware in {hw}. Build with make xsa on the server "
-                         "or use make import-hardware HARDWARE=/path/to/hardware.")
+                         "or set HARDWARE in fpga.config and run make import-hardware.")
     for name, expected in json.loads(handoff.read_text()).items():
         if not Path(name).is_file() or digest(Path(name)) != expected:
             raise SystemExit(f"Changed or missing {name}. Rebuild bitstream xsa platform and program once.")

@@ -66,8 +66,9 @@ def _check_bundle(manifest, payload, cfg):
     config = manifest["config"]
     for name in ("IMEM_BASE_ADDR", "DMEM_BASE_ADDR", "IMEM_SIZE_BYTES", "DMEM_SIZE_BYTES",
                  "SERIAL_ADDR", "EXIT_ADDR", "BOOT_PC", "FREQ_MHZ", "LOG_SIZE_BYTES",
-                 "IMEM_LATENCY", "DMEM_LATENCY", "RAM_IMPL"):
-        _require(_uint(config[name]) == cfg[name], f"Benchmark configuration mismatch for {name}")
+                 "IMEM_LATENCY", "DMEM_LATENCY", "RAM_IMPL", "LEN5_CONFIG_ID"):
+        _require(name in config and name in cfg and _uint(config[name]) == cfg[name],
+                 f"Benchmark configuration mismatch for {name}")
     # A software-only build may know just the nominal clock. Use the actual
     # hardware frequency for the report and ten-second minimum on this board.
     _require(math.isclose(_uint(config["PL_CLOCK_HZ"]), cfg["PL_CLOCK_HZ"], rel_tol=0.001),

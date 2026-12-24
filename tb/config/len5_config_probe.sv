@@ -149,6 +149,7 @@ module len5_config_probe #(
     parameter int unsigned FPU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_RS_DEPTH,
     parameter bit FPU_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_RR_ARBITER,
     parameter int unsigned FPU_PIPE_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_PIPE_DEPTH,
+    parameter int unsigned FPU_PIPE_CONFIG = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_PIPE_CONFIG,
     parameter bit FPU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_SPILL_SKIP,
     parameter int unsigned BU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BU_RS_DEPTH,
     parameter bit BU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.BU_SPILL_SKIP,
@@ -245,6 +246,7 @@ module len5_config_probe #(
             FPU_RS_DEPTH: FPU_RS_DEPTH,
             FPU_RR_ARBITER: FPU_RR_ARBITER,
             FPU_PIPE_DEPTH: FPU_PIPE_DEPTH,
+            FPU_PIPE_CONFIG: FPU_PIPE_CONFIG,
             FPU_SPILL_SKIP: FPU_SPILL_SKIP,
             BU_RS_DEPTH: BU_RS_DEPTH,
             BU_SPILL_SKIP: BU_SPILL_SKIP,
@@ -366,6 +368,7 @@ module len5_config_probe #(
       $write(",\"FPU_RS_DEPTH\":%0d", Len5Cfg.FPU_RS_DEPTH);
       $write(",\"FPU_RR_ARBITER\":%0d", Len5Cfg.FPU_RR_ARBITER);
       $write(",\"FPU_PIPE_DEPTH\":%0d", Len5Cfg.FPU_PIPE_DEPTH);
+      $write(",\"FPU_PIPE_CONFIG\":%0d", Len5Cfg.FPU_PIPE_CONFIG);
       $write(",\"FPU_SPILL_SKIP\":%0d", Len5Cfg.FPU_SPILL_SKIP);
       $write(",\"BU_RS_DEPTH\":%0d", Len5Cfg.BU_RS_DEPTH);
       $write(",\"BU_SPILL_SKIP\":%0d", Len5Cfg.BU_SPILL_SKIP);
