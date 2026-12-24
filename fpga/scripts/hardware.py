@@ -13,10 +13,24 @@ common = root / "boards/kr260"
 flow = hw / "project" / (board.name + "-vivado")
 stamp = hw / "project.json"
 handoff = hw / "hardware.json"
+PRESETS = {"kr260": "kr260_som:part0:2.0", "zcu104": "zcu104:part0:1.1"}
 
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def board_inputs():
+    repo = os.environ.get("BOARD_REPO")
+    if not repo:
+        return {}
+    name, _, version = PRESETS[board.name].split(":")
+    folder = Path(repo) / name / version
+    for filename in ("board.xml", "preset.xml"):
+        if not (folder / filename).is_file():
+            raise SystemExit(f"Missing {folder / filename}. Set BOARD_REPO in fpga.config to the "
+                             f"directory containing {name}/{version}/ or leave it empty for Vivado defaults.")
+    return {str(path): digest(path) for path in folder.glob("*.xml")}
 
 
 def build_runs(stage):
@@ -43,6 +57,7 @@ def build_runs(stage):
 
 
 def prepare(stage):
+    preset = board_inputs()
     import yaml  # FuseSoC dependency, only needed during hardware setup
     params = ["FREQ_MHZ", "IMEM_SIZE_BYTES", "DMEM_SIZE_BYTES", "IMEM_LATENCY", "DMEM_LATENCY"]
     # --setup clears its work directory, including any existing Vivado project.
@@ -71,10 +86,12 @@ def prepare(stage):
         print(f"Resolved {len(design['files'])} files in {edam}")
         return
     xpr = flow / (design["name"] + ".xpr")
-    if not xpr.exists() or not stamp.exists() or json.loads(stamp.read_text()) != inputs:
+    # Board files affect the cached block design but stay local to the hardware host.
+    project_inputs = {**inputs, **preset}
+    if not xpr.exists() or not stamp.exists() or json.loads(stamp.read_text()) != project_inputs:
         stamp.unlink(missing_ok=True)
         subprocess.run(["make", "-j1", "-B", xpr.name], cwd=flow, check=True)
-        stamp.write_text(json.dumps(inputs, indent=2))
+        stamp.write_text(json.dumps(project_inputs, indent=2))
     os.environ["FPGA_XPR"] = str(xpr)
     if stage in ("bitstream", "xsa"):
         handoff.unlink(missing_ok=True)

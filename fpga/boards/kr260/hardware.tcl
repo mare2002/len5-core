@@ -9,9 +9,15 @@ source $hw/config/map.tcl
 source $common_dir/threads.tcl
 set stage [lindex $argv 0]
 if {$stage ni {elaborate synth impl bitstream xsa reports}} {error "Unknown hardware stage $stage"}
+source $board_dir/board.tcl
+# Vivado resolves BOARD_PART while reopening an existing project.
+if {[info exists ::env(BOARD_REPO)] && $::env(BOARD_REPO) ne ""} {
+    set repo $::env(BOARD_REPO)
+    set_param board.repoPaths [linsert [get_param board.repoPaths] 0 $repo]
+    if {![llength [get_board_parts -quiet $board]]} {error "Vivado cannot find $board in BOARD_REPO=$repo"}
+}
 open_project $::env(FPGA_XPR)
 if {![llength [get_files -quiet */system.bd]]} {
-    source $board_dir/board.tcl
     source $common_dir/../system.tcl
 }
 if {[get_property top [get_filesets sources_1]] ne "system_wrapper"} {

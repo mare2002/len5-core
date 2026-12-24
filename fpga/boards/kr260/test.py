@@ -226,7 +226,7 @@ def check_module():
         props = set(re.findall(r'<spirit:name>(\w+)</spirit:name>', ip.read_text()))
         for key in re.findall(r'CONFIG\.(PSU__\w+)', (board / "board.tcl").read_text()):
             assert key in props, key
-        parts = data / "xhub/boards/XilinxBoardStore/boards/Xilinx"
+        parts = Path(os.getenv("BOARD_REPO") or data / "xhub/boards/XilinxBoardStore/boards/Xilinx")
         assert 'xck26-sfvc784-2LV-c' in (parts / 'kr260_som/2.0/board.xml').read_text()
         assert 'MIO 36 .. 37' in (parts / 'kr260_carrier/2.0/preset.xml').read_text()
 

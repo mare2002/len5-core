@@ -71,6 +71,14 @@ make -C fpga impl
 | KR260 | `xilinx.com:kr260_som:part0:2.0` | `xck26-sfvc784-2LV-c` | PYNQ or standalone Vitis |
 | ZCU104 | `xilinx.com:zcu104:part0:1.1` | `xczu7ev-ffvc1156-2-e` | PYNQ |
 
+Leave `BOARD_REPO=` empty in `fpga.config` to use Vivado's installed definitions and Board Store. For an external [Vivado board repository](https://docs.amd.com/r/en-US/ug895-vivado-system-level-design-entry/Adding-User-Boards-to-a-Repository), set the directory containing the board folders. For example, if the file is `/opt/XilinxBoardStore/boards/Xilinx/zcu104/1.1/board.xml`, use
+
+```ini
+BOARD_REPO=/opt/XilinxBoardStore/boards/Xilinx
+```
+
+Relative paths start in `fpga/`. Use literal paths without quotes, including spaces. Run `make -C fpga test-board` to check the selected XML and presets without starting Vivado. For KR260 this test also checks `kr260_carrier/2.0/preset.xml`. Changing the repository or the selected board XML invalidates the cached Vivado project on the next hardware build. Software-only builds need no board files.
+
 The shared [block design](boards/system.tcl) uses one 32-bit HPM0 master and PL0. The [ZCU104 preset](boards/zcu104/board.tcl) retains the board's DDR4-2133P and UART routing. The [KR260 preset](boards/kr260/board.tcl) supplies its carrier UART route. These hardware definitions do not initialize a running Linux PS. Confirm that the PYNQ image on each board supports the PS configuration.
 
 ```bash

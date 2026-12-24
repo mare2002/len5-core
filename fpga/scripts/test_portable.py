@@ -220,10 +220,32 @@ class Portable(unittest.TestCase):
         for setting in ("BOARD=kr260", "FREQ_MHZ=100", "FPU_PIPE_CONFIG=3", "SUITE=all", "TYPO=1"):
             run(*make, "help", setting, env=env, fails=True)
 
+    def test_board_repo(self):
+        with patch.dict(os.environ, BOARD_REPO=""):
+            self.assertEqual(flow.hardware.board_inputs(), {})
+        repo = self.work / "board files"
+        with patch.dict(os.environ, BOARD_REPO=str(repo)):
+            for board, folder in (("zcu104", "zcu104/1.1"), ("kr260", "kr260_som/2.0")):
+                with patch.object(flow.hardware, "board", ROOT / "boards" / board):
+                    with self.assertRaisesRegex(SystemExit, "BOARD_REPO"):
+                        flow.hardware.board_inputs()
+                    files = repo / folder
+                    files.mkdir(parents=True)
+                    (files / "board.xml").touch()
+                    preset = files / "preset.xml"
+                    preset.touch()
+                    previous = flow.hardware.board_inputs()
+                    preset.write_text("changed")
+                    self.assertNotEqual(flow.hardware.board_inputs(), previous)
+
     def test_profile_selection(self):
         profile = self.work / "flow settings.config"
         cpu = self.work / "processor settings.config"
         settings = flow_settings(ROOT / "fpga.config")
+        settings.pop("BOARD_REPO")
+        profile.write_text("".join(f"{k}={v}\n" for k, v in settings.items()))
+        self.assertEqual(flow_settings(profile)["BOARD_REPO"], "")
+        settings["BOARD_REPO"] = "../build/board files"
         settings.update(BOARD="kr260", FREQ_MHZ="100", RETIMING="1", VIVADO_THREADS="8")
         env = dict(os.environ, MAKEFLAGS="", GNUMAKEFLAGS="", MAKEOVERRIDES="",
                    FREQ_MHZ="30", FPU_PIPE_CONFIG="AFTER")
@@ -235,6 +257,7 @@ class Portable(unittest.TestCase):
 
         cpu.write_text("FPU_PIPE_CONFIG=DISTRIBUTED\nFPU_SPILL_SKIP=0\n")
         original = selected()
+        self.assertEqual(flow_settings(profile)["BOARD_REPO"], str(ROOT.parent / "build/board files"))
         self.assertRegex(original, r"^100MHz-.*-retimed-cpu[0-9a-f]{12}$")
         values, digest = cpu_settings(cpu)
         self.assertTrue(original.endswith(digest[:12]))

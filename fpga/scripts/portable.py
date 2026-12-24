@@ -11,12 +11,12 @@ from xml.etree import ElementTree as ET
 import zipfile
 
 import hardware
+from hardware import PRESETS
 
 root, hw, board = hardware.root, hardware.hw, hardware.board.name
 sys.path.insert(0, str(root / "pynq"))
 from hardware_info import PARTS, digest, read_hardware
 
-PRESETS = {"kr260": "kr260_som:part0:2.0", "zcu104": "zcu104:part0:1.1"}
 MAP = hw / "config/map.tcl"
 
 

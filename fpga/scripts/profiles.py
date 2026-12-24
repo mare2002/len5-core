@@ -9,7 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 ARGS = ROOT.parent / "scripts/sim/config-args.sh"
-FLOW = set("""BOARD FREQ_MHZ RETIMING VIVADO_THREADS IMEM_SIZE_BYTES DMEM_SIZE_BYTES
+FLOW = set("""BOARD BOARD_REPO FREQ_MHZ RETIMING VIVADO_THREADS IMEM_SIZE_BYTES DMEM_SIZE_BYTES
               IMEM_LATENCY DMEM_LATENCY JOBS RISCV_EXE_PREFIX HARDWARE FPGA_REF PYNQ_REPLAY
               SUITE BENCHMARK CASE SMOKE REPEAT UART CAPTURE TIMEOUT""".split())
 
@@ -30,6 +30,9 @@ def read_settings(path, allowed):
 
 def flow_settings(path):
     settings = read_settings(path, FLOW)
+    # Older profiles use Vivado's installed board definitions.
+    if settings.setdefault("BOARD_REPO", ""):
+        settings["BOARD_REPO"] = os.path.abspath(ROOT / settings["BOARD_REPO"])
     missing = FLOW - settings.keys()
     if missing:
         raise ValueError(f"{path}: missing settings {', '.join(sorted(missing))}")
@@ -37,7 +40,7 @@ def flow_settings(path):
                     SUITE="all|coremark|embench", CASE="all|(?:coremark|embench)/[a-z0-9-]+",
                     BENCHMARK="[a-z0-9-]+", RETIMING="[01]", SMOKE="[01]", REPEAT="[01]", CAPTURE="[01]")
     for key, value in settings.items():
-        if key in ("HARDWARE", "FPGA_REF", "PYNQ_REPLAY", "UART", "RISCV_EXE_PREFIX"):
+        if key in ("BOARD_REPO", "HARDWARE", "FPGA_REF", "PYNQ_REPLAY", "UART", "RISCV_EXE_PREFIX"):
             valid = re.fullmatch(r"[-a-zA-Z0-9_./+ :@]*", value)
             if key in ("UART", "RISCV_EXE_PREFIX") and not value:
                 valid = False
