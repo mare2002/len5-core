@@ -919,6 +919,9 @@ def transport(spec,exit_mode):
     if "minimal" in spec:
         # The existing direction bit carries stop. Raw = winner == serviced slot.
         assert exit_mode
+        if "metadata" in spec:
+            from .metasc import widths
+            return widths(spec)[0],0
         return 0,0
     if "selector" in spec:
         from .selection import transport as selector_transport

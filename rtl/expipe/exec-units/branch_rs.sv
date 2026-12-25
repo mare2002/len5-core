@@ -17,15 +17,25 @@ module branch_rs #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam type branch_writeback_t = `LEN5_BRANCH_WRITEBACK_T(rob_idx_t),
   localparam int unsigned DEPTH = Len5Cfg.BU_RS_DEPTH,
   localparam int unsigned RsIdxLen = $clog2(DEPTH),
+  localparam type rs_idx_t = logic [RsIdxLen-1:0],
   localparam type cfi_id_t = `LEN5_CFI_ID_T(Len5Cfg)
 ) (
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
+
+  // Selective recovery and block association
+  input logic                              block_mode_i,
+  input bb_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0]    kill_i,
+  input logic                              merge_i,
+  input bb_idx_t                           absorbed_i,
+  input bb_idx_t                           survivor_i,
 
   // Issue Stage
   input  logic                [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_valid_i,
@@ -40,24 +50,25 @@ module branch_rs #(
   input  logic                [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_pred_taken_i,
 
   // Common Data Bus (CDB)
-  input  logic              cdb_ready_i,
-  input  logic              cdb_valid_i,  // to know if the CDB is carrying valid data
-  output logic              cdb_valid_o,
-  input  cdb_data_t         cdb_data_i,
-  output cdb_data_t         cdb_data_o,
-  output branch_writeback_t branch_writeback_o,
+  input  logic                            cdb_ready_i,
+  output logic                            cdb_valid_o,
+  output cdb_data_t                       cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0] cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0] cdb_data_i,
+  output branch_writeback_t               branch_writeback_o,
 
   // Branch unit
   input  logic                                         bu_valid_i,
   input  logic                                         bu_ready_i,
   output logic                                         bu_valid_o,
   output logic                                         bu_ready_o,
-  input  rob_idx_t                                     bu_rob_idx_i,
-  input  logic                                         bu_res_mis_i,        // mispredcition result
+  input  rs_idx_t                                      bu_rs_idx_i,
+  input  logic                                         bu_res_mis_i,        // misprediction result
   input  logic                    [len5_pkg::XLEN-1:0] bu_link_addr_i,      // computed link address
   input  logic                                         bu_except_raised_i,
   input  logic                    [len5_pkg::XLEN-1:0] bu_target_i,
   input  logic                                         bu_taken_i,
+  output rs_idx_t                                      bu_rs_idx_o,
   output rob_idx_t                                     bu_rob_idx_o,
   output cfi_id_t                                      bu_cfi_id_o,
   output logic                    [len5_pkg::XLEN-1:0] bu_rs1_o,
@@ -74,16 +85,16 @@ module branch_rs #(
   // Allocation buffering does not change reservation-station scheduling.
   localparam int unsigned IssueWidth = Len5Cfg.BU_ISSUE_WIDTH;
 
-  logic                    [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_valid;
-  logic                    [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_ready;
-  expipe_pkg::branch_ctl_t [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_branch_type;
-  op_data_t                [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_rs1;
-  op_data_t                [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_rs2;
-  logic                    [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] alloc_imm_value;
-  rob_idx_t                [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_dest_rob_idx;
-  cfi_id_t                 [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_cfi_id;
-  logic                    [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] alloc_curr_pc;
-  logic                    [Len5Cfg.ISSUE_WIDTH-1:0]                     alloc_pred_taken;
+  logic                    [IssueWidth-1:0]                     alloc_valid;
+  logic                    [IssueWidth-1:0]                     alloc_ready;
+  expipe_pkg::branch_ctl_t [IssueWidth-1:0]                     alloc_branch_type;
+  op_data_t                [IssueWidth-1:0]                     alloc_rs1;
+  op_data_t                [IssueWidth-1:0]                     alloc_rs2;
+  logic                    [IssueWidth-1:0][len5_pkg::XLEN-1:0] alloc_imm_value;
+  rob_idx_t                [IssueWidth-1:0]                     alloc_dest_rob_idx;
+  cfi_id_t                 [IssueWidth-1:0]                     alloc_cfi_id;
+  logic                    [IssueWidth-1:0][len5_pkg::XLEN-1:0] alloc_curr_pc;
+  logic                    [IssueWidth-1:0]                     alloc_pred_taken;
 
   typedef struct packed {
     expipe_pkg::branch_ctl_t   issue_branch_type;
@@ -94,6 +105,7 @@ module branch_rs #(
     logic                      issue_pred_taken;
   } alloc_payload_t;
 
+  bb_idx_t [IssueWidth-1:0] alloc_block;
   alloc_payload_t [IssueWidth-1:0] fifo_payload_in, fifo_payload_out;
   op_data_t [IssueWidth-1:0][2-1:0] fifo_operands_in, fifo_operands_out;
 
@@ -104,8 +116,8 @@ module branch_rs #(
     assign alloc_imm_value[k]                    = fifo_payload_out[k].issue_imm_value;
     assign fifo_payload_in[k].issue_dest_rob_idx = issue_dest_rob_idx_i[k];
     assign alloc_dest_rob_idx[k]                 = fifo_payload_out[k].issue_dest_rob_idx;
-    assign fifo_payload_in[k].cfi_id = issue_cfi_id_i[k];
-    assign alloc_cfi_id[k] = fifo_payload_out[k].cfi_id;
+    assign fifo_payload_in[k].cfi_id             = issue_cfi_id_i[k];
+    assign alloc_cfi_id[k]                       = fifo_payload_out[k].cfi_id;
     assign fifo_payload_in[k].issue_curr_pc      = issue_curr_pc_i[k];
     assign alloc_curr_pc[k]                      = fifo_payload_out[k].issue_curr_pc;
     assign fifo_payload_in[k].issue_pred_taken   = issue_pred_taken_i[k];
@@ -119,38 +131,36 @@ module branch_rs #(
   for (genvar k = IssueWidth; k < Len5Cfg.ISSUE_WIDTH; k++) begin : gen_unused_allocation
     logic unused_inputs;
 
-    assign unused_inputs = ^{issue_cfi_id_i[k], issue_eu_ctl_i[k], issue_curr_pc_i[k], issue_dest_rob_idx_i[k],
+    assign unused_inputs = ^{issue_block_i[k], issue_cfi_id_i[k], issue_eu_ctl_i[k], issue_curr_pc_i[k], issue_dest_rob_idx_i[k],
                               issue_imm_value_i[k], issue_pred_taken_i[k],
                               issue_rs1_i[k], issue_rs2_i[k], issue_valid_i[k]};
-    assign alloc_valid[k] = '0;
-    assign issue_ready_o[k] = '0;
-    assign alloc_branch_type[k] = expipe_pkg::branch_ctl_t'(0);
-    assign alloc_imm_value[k] = '0;
-    assign alloc_dest_rob_idx[k] = '0;
-    assign alloc_cfi_id[k] = '0;
-    assign alloc_curr_pc[k] = '0;
-    assign alloc_pred_taken[k] = '0;
-    assign alloc_rs1[k] = '0;
-    assign alloc_rs2[k] = '0;
+    assign issue_ready_o[k] = 1'b0;
   end
 
   rs_alloc_fifo #(
     .Len5Cfg(Len5Cfg),
     .EU     (expipe_pkg::EU_BRANCH_UNIT)
   ) u_alloc_fifo (
-    .clk_i      (clk_i),
-    .rst_ni     (rst_ni),
-    .flush_i    (flush_i),
-    .cdb_valid_i(cdb_valid_i),
-    .cdb_data_i (cdb_data_i),
-    .valid_i    (issue_valid_i[IssueWidth-1:0]),
-    .ready_o    (issue_ready_o[IssueWidth-1:0]),
-    .valid_o    (alloc_valid[IssueWidth-1:0]),
-    .ready_i    (alloc_ready[IssueWidth-1:0]),
-    .payload_i  (fifo_payload_in),
-    .payload_o  (fifo_payload_out),
-    .operands_i (fifo_operands_in),
-    .operands_o (fifo_operands_out)
+    .clk_i       (clk_i),
+    .rst_ni      (rst_ni),
+    .flush_i     (flush_i),
+    .block_mode_i(block_mode_i),
+    .kill_i      (kill_i),
+    .merge_i     (merge_i),
+    .absorbed_i  (absorbed_i),
+    .survivor_i  (survivor_i),
+    .block_i     (issue_block_i[IssueWidth-1:0]),
+    .block_o     (alloc_block),
+    .cdb_valid_i (cdb_valid_i),
+    .cdb_data_i  (cdb_data_i),
+    .valid_i     (issue_valid_i[IssueWidth-1:0]),
+    .ready_o     (issue_ready_o[IssueWidth-1:0]),
+    .valid_o     (alloc_valid),
+    .ready_i     (alloc_ready),
+    .payload_i   (fifo_payload_in),
+    .payload_o   (fifo_payload_out),
+    .operands_i  (fifo_operands_in),
+    .operands_o  (fifo_operands_out)
   );
 
   import len5_pkg::*;
@@ -168,9 +178,9 @@ module branch_rs #(
     BU_S_RS2_PENDING,   // waiting for rs2 forwarding
     BU_S_RS12_PENDING,  // waiting for rs1 and rs2 forwarding
     BU_S_EX_REQ,        // requesting execution to BU logic
-    BU_S_EX_WAIT,       // waiting for the BU result
+    BU_S_EX_WAIT,       // waiting for the execution result
     BU_S_COMPLETED,     // ready to write the result on the CDB
-    BU_S_HALT           // for debug
+    BU_S_DISCARD        // hold the slot until a canceled result drains
   } bu_state_t;
 
   // Branch unit reservation station data
@@ -207,84 +217,158 @@ module branch_rs #(
   // INTERNAL SIGNALS
   // ----------------
 
-  // Head, tail, and execution counters
-  // ----------------------------------
-  logic head_cnt_en, head_cnt_clr;
+  localparam int unsigned LaneWidth = IssueWidth > 1 ? $clog2(IssueWidth) : 1;
+  typedef logic [LaneWidth-1:0] lane_t;
 
-  logic ex_cnt_en, ex_cnt_clr;
-  logic [RsIdxLen-1:0] tail_idx, ex_idx, head_idx;
-
-  // Branch reservation station data
-  // -------------------------------
-  bu_data_t data[DEPTH];
+  bu_data_t  data[DEPTH];
   bu_state_t curr_state[DEPTH], next_state[DEPTH];
-// %TODO Rewrite when doing the branch predition
+  bu_op_t    bu_op[DEPTH];
 
-  // Reservation station control
-  // ---------------------------
-  logic pop, ex_accepted, save_res;
-  logic        [DEPTH-1:0] insert;
-  int unsigned             insert_lane[DEPTH];
-  int unsigned             push_count;
+  logic pop, save_res, block_mode;
+  logic [DEPTH-1:0] empty, killed, waiting, busy, insert;
+  logic [DEPTH-1:0] ex_request, cdb_request, dispatched, transferred;
+  logic [DEPTH-1:0] older_q[DEPTH], older_insert[DEPTH];
+  logic [IssueWidth-1:0] free_valid;
+  rs_idx_t [IssueWidth-1:0] free_idx;
+  lane_t   [DEPTH-1:0] insert_lane;
+  rs_idx_t ex_idx, cdb_idx;
+  logic fwd_rs1[DEPTH], fwd_rs2[DEPTH];
 
   // ---------------------------
   // RESERVATION STATION CONTROL
   // ---------------------------
 
+  assign block_mode = Len5Cfg.BB_COMMIT_EN && block_mode_i;
+  assign pop        = cdb_valid_o && cdb_ready_i;
+  assign save_res   = bu_valid_i && bu_ready_o;
+
   // Entry allocation
   // ----------------
-  always_comb begin : p_alloc_ready
-    alloc_ready = '0;
+  prio_enc_multi #(
+    .N          (DEPTH),
+    .NUM_RESULTS(IssueWidth)
+  ) u_new_sel (
+    .lines_i(empty),
+    .enc_o  (free_idx),
+    .valid_o(free_valid)
+  );
 
-    for (int k = 0; k < Len5Cfg.ISSUE_WIDTH; k++) begin
-      if (k < IssueWidth && k < DEPTH && !flush_i && curr_state[RsIdxLen'(tail_idx+k)] == BU_S_EMPTY)
-        alloc_ready[k] = k == 0 ? 1'b1 : alloc_ready[k-1];
-    end
-  end
+  assign alloc_ready = free_valid & {IssueWidth{!flush_i}};
 
-  always_comb begin : p_insert
+  always_comb begin : insert_demux
     insert      = '0;
-    insert_lane = '{default: '0};
-    push_count  = 0;
+    insert_lane = '0;
 
-    for (int k = 0; k < Len5Cfg.ISSUE_WIDTH; k++) begin
+    foreach (older_insert[i]) older_insert[i] = '0;
+
+    for (int k = 0; k < IssueWidth; k++) begin
       if (alloc_valid[k] && alloc_ready[k]) begin
-        insert[RsIdxLen'(tail_idx+push_count)]      = 1'b1;
-        insert_lane[RsIdxLen'(tail_idx+push_count)] = k;
-        push_count++;
+        older_insert[free_idx[k]] = insert;
+        insert_lane[free_idx[k]]  = lane_t'(k);
+        insert[free_idx[k]]       = 1'b1;
       end
     end
   end
 
-  always_ff @(posedge clk_i or negedge rst_ni) begin
-    if (!rst_ni) tail_idx <= '0;
-    else if (flush_i) tail_idx <= '0;
-    else tail_idx <= RsIdxLen'(tail_idx + push_count);
+  // Ordering and recovery
+  // ---------------------
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_entries
+    bb_idx_t incoming;
+
+    assign incoming   = alloc_block[insert_lane[i]];
+    assign empty[i]   = curr_state[i] == BU_S_EMPTY;
+    assign busy[i]    = !empty[i] && !killed[i] && (!Len5Cfg.BB_COMMIT_EN || curr_state[i] != BU_S_DISCARD);
+    assign waiting[i] = busy[i] && !(curr_state[i] inside {BU_S_EX_WAIT, BU_S_COMPLETED});
+
+    // The conventional predictor consumes resolutions and results in order.
+    // Each newly occupied slot remembers which other slots precede it.
+    always_ff @(posedge clk_i) begin : order_update
+      if (insert[i]) older_q[i] <= (busy | older_insert[i]) & ~transferred;
+      else if (pop) older_q[i] <= older_q[i] & ~transferred;
+    end
+
+    // The BU returns the slot index, so retagging also covers a buffered
+    // response without modifying a stalled transfer.
+    if (Len5Cfg.BB_COMMIT_EN) begin : gen_block_owner
+      bb_idx_t block_q;
+
+      assign killed[i] = block_mode && !empty[i] && curr_state[i] != BU_S_DISCARD && kill_i[block_q];
+
+      always_ff @(posedge clk_i) begin : block_update
+        if (insert[i]) begin
+          if (merge_i && incoming == absorbed_i) block_q <= survivor_i;
+          else block_q <= incoming;
+        end else if (merge_i && block_q == absorbed_i) block_q <= survivor_i;
+      end
+    end else begin : gen_ordered
+      logic unused_block;
+
+      assign unused_block = ^{kill_i, merge_i, absorbed_i, survivor_i, incoming};
+      assign killed[i]    = 1'b0;
+    end
+
+    assign ex_request[i] = !flush_i && !killed[i] && curr_state[i] == BU_S_EX_REQ &&
+        (block_mode || !(|(older_q[i] & waiting)));
+    assign cdb_request[i] = !flush_i && !killed[i] && curr_state[i] == BU_S_COMPLETED &&
+        (block_mode || !(|(older_q[i] & busy)));
   end
 
-  logic fwd_rs1[DEPTH], fwd_rs2[DEPTH];
-  bu_op_t bu_op[DEPTH];
+  // Independent execution and result grants
+  // ---------------------------------------
+  rr_arbiter #(
+    .N             (DEPTH),
+    .HOLD_GRANT    (1'b1),
+    .FIXED_PRIORITY(!Len5Cfg.BU_EX_RR_ARBITER)
+  ) u_ex_sel (
+    .clk_i   (clk_i),
+    .rst_ni  (rst_ni),
+    .flush_i (flush_i),
+    .valid_i (ex_request),
+    .ready_o (dispatched),
+    .valid_o (bu_valid_o),
+    .ready_i (bu_ready_i),
+    .served_o(ex_idx)
+  );
 
-  // Buffer control
-  // --------------
-  assign pop          = cdb_valid_o & cdb_ready_i;
-  assign ex_accepted  = bu_valid_o & bu_ready_i;
-  assign save_res     = bu_valid_i & bu_ready_o;
-
-  // Counter control
-  // ---------------
-  assign head_cnt_clr = flush_i;
-  assign ex_cnt_clr   = flush_i;
-  assign head_cnt_en  = pop;
-  assign ex_cnt_en    = ex_accepted;
+  rr_arbiter #(
+    .N             (DEPTH),
+    .HOLD_GRANT    (1'b1),
+    .FIXED_PRIORITY(!Len5Cfg.BU_CDB_RR_ARBITER)
+  ) u_cdb_sel (
+    .clk_i   (clk_i),
+    .rst_ni  (rst_ni),
+    .flush_i (flush_i),
+    .valid_i (cdb_request),
+    .ready_o (transferred),
+    .valid_o (cdb_valid_o),
+    .ready_i (cdb_ready_i),
+    .served_o(cdb_idx)
+  );
 
   // Operand forwarding control
   // --------------------------
-  always_comb begin : p_fwd_rs
-    foreach (data[i]) begin
-      fwd_rs1[i] = cdb_valid_i & (cdb_data_i.rob_idx == data[i].rs1_rob_idx);
-      fwd_rs2[i] = cdb_valid_i & (cdb_data_i.rob_idx == data[i].rs2_rob_idx);
-    end
+  logic [DEPTH-1:0][XLEN-1:0] cdb_rs1, cdb_rs2;
+
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_forward
+    cdb_operand #(
+      .Len5Cfg(Len5Cfg)
+    ) u_rs1 (
+      .cdb_valid_i(cdb_valid_i),
+      .cdb_data_i (cdb_data_i),
+      .rob_idx_i  (data[i].rs1_rob_idx),
+      .valid_o    (fwd_rs1[i]),
+      .value_o    (cdb_rs1[i])
+    );
+
+    cdb_operand #(
+      .Len5Cfg(Len5Cfg)
+    ) u_rs2 (
+      .cdb_valid_i(cdb_valid_i),
+      .cdb_data_i (cdb_data_i),
+      .rob_idx_i  (data[i].rs2_rob_idx),
+      .valid_o    (fwd_rs2[i]),
+      .value_o    (cdb_rs2[i])
+    );
   end
 
   // State progression
@@ -325,7 +409,7 @@ module branch_rs #(
             next_state[i] = BU_S_RS1_PENDING;
           end else next_state[i] = BU_S_RS12_PENDING;
         end
-        BU_S_RS1_PENDING: begin  // save rs2 value from CDB
+        BU_S_RS1_PENDING: begin  // save rs1 value from CDB
           if (fwd_rs1[i]) begin
             bu_op[i]      = BU_OP_SAVE_RS1;
             next_state[i] = BU_S_EX_REQ;
@@ -337,31 +421,44 @@ module branch_rs #(
             next_state[i] = BU_S_EX_REQ;
           end else next_state[i] = BU_S_RS2_PENDING;
         end
-        BU_S_EX_REQ: begin  // request branch resolution to branch logic
-          // The result can return on the execution edge when the spill is bypassed.
-          if (save_res && bu_rob_idx_i == data[i].dest_rob_idx && ex_accepted && ex_idx == i[RsIdxLen-1:0]) begin
-            bu_op[i]      = BU_OP_SAVE_EXEC_RES;
-            next_state[i] = BU_S_COMPLETED;
-          end else if (save_res && bu_rob_idx_i == data[i].dest_rob_idx) begin
-            bu_op[i]      = BU_OP_SAVE_RES;
-            next_state[i] = BU_S_COMPLETED;
-          end else if (ex_accepted && ex_idx == i[RsIdxLen-1:0]) begin
-            bu_op[i]      = BU_OP_SAVE_EXEC;
-            next_state[i] = BU_S_EX_WAIT;
-          end else next_state[i] = BU_S_EX_REQ;
+        BU_S_EX_REQ: begin
+          next_state[i] = BU_S_EX_REQ;
+
+          // With the BU spill bypassed the result returns on acceptance.
+          if (dispatched[i]) begin
+            if (save_res && bu_rs_idx_i == rs_idx_t'(i)) begin
+              bu_op[i]      = BU_OP_SAVE_EXEC_RES;
+              next_state[i] = BU_S_COMPLETED;
+            end else begin
+              bu_op[i]      = BU_OP_SAVE_EXEC;
+              next_state[i] = BU_S_EX_WAIT;
+            end
+          end
         end
-        BU_S_EX_WAIT: begin  // wait for execution completion
-          if (save_res && bu_rob_idx_i == data[i].dest_rob_idx) begin
+        BU_S_EX_WAIT: begin
+          if (save_res && bu_rs_idx_i == rs_idx_t'(i)) begin
             bu_op[i]      = BU_OP_SAVE_RES;
             next_state[i] = BU_S_COMPLETED;
           end else next_state[i] = BU_S_EX_WAIT;
         end
         BU_S_COMPLETED: begin
-          if (pop && head_idx == i[RsIdxLen-1:0]) next_state[i] = BU_S_EMPTY;
+          if (transferred[i]) next_state[i] = BU_S_EMPTY;
           else next_state[i] = BU_S_COMPLETED;
         end
-        default: next_state[i] = BU_S_HALT;
+        BU_S_DISCARD: begin
+          if (save_res && bu_rs_idx_i == rs_idx_t'(i)) next_state[i] = BU_S_EMPTY;
+          else next_state[i] = BU_S_DISCARD;
+        end
+        default: next_state[i] = BU_S_EMPTY;
       endcase
+
+      if (killed[i]) begin
+        bu_op[i] = BU_OP_NONE;
+
+        if (curr_state[i] == BU_S_EX_WAIT && !(save_res && bu_rs_idx_i == rs_idx_t'(i)))
+          next_state[i] = BU_S_DISCARD;
+        else next_state[i] = BU_S_EMPTY;
+      end
     end
   end
 
@@ -398,14 +495,14 @@ module branch_rs #(
             data[i].taken        <= alloc_pred_taken[insert_lane[i]];
           end
           BU_OP_SAVE_RS12: begin
-            data[i].rs1_value <= cdb_data_i.res_value;
-            data[i].rs2_value <= cdb_data_i.res_value;
+            data[i].rs1_value <= cdb_rs1[i];
+            data[i].rs2_value <= cdb_rs2[i];
           end
           BU_OP_SAVE_RS1: begin
-            data[i].rs1_value <= cdb_data_i.res_value;
+            data[i].rs1_value <= cdb_rs1[i];
           end
           BU_OP_SAVE_RS2: begin
-            data[i].rs2_value <= cdb_data_i.res_value;
+            data[i].rs2_value <= cdb_rs2[i];
           end
           BU_OP_SAVE_EXEC: begin
             data[i].rs1_value <= bu_target_i;
@@ -435,84 +532,66 @@ module branch_rs #(
 
   // CDB and branch writeback
   // ------------------------
-  assign cdb_valid_o = curr_state[head_idx] == BU_S_COMPLETED;
-  assign cdb_data_o.rob_idx = data[head_idx].dest_rob_idx;
-  assign cdb_data_o.res_value = data[head_idx].rs2_value;
-  assign cdb_data_o.except_raised = !Len5Cfg.LEN5_C_EN && data[head_idx].except_raised;
+  // A misaligned target takes priority over a prediction miss. The trap
+  // needs the target for mtval and suppresses the link write.
+  logic target_fault;
 
-  assign cdb_data_o.except_code = (data[head_idx].mispredicted) ? E_MISPREDICTION : E_I_ADDR_MISALIGNED;
-  assign cdb_data_o.flags.raw = '0;  // no flags set
+  assign target_fault             = !Len5Cfg.LEN5_C_EN && data[cdb_idx].except_raised;
+  assign cdb_data_o.rob_idx       = data[cdb_idx].dest_rob_idx;
+  assign cdb_data_o.res_value     = target_fault ? data[cdb_idx].rs1_value : data[cdb_idx].rs2_value;
+  assign cdb_data_o.except_raised = target_fault;
+  assign cdb_data_o.except_code   = data[cdb_idx].mispredicted && !target_fault ? E_MISPREDICTION : E_I_ADDR_MISALIGNED;
+  assign cdb_data_o.flags.raw     = '0;
 
   assign branch_writeback_o = '{
     valid: pop && !flush_i,
-    rob_idx: data[head_idx].dest_rob_idx,
-    pc: data[head_idx].curr_pc,
-    target: data[head_idx].rs1_value,
-    taken: data[head_idx].taken
+    rob_idx: data[cdb_idx].dest_rob_idx,
+    pc: data[cdb_idx].curr_pc,
+    target: data[cdb_idx].rs1_value,
+    taken: data[cdb_idx].taken
   };
 
 `ifndef SYNTHESIS
   cfi_id_t writeback_cfi_id;
 
-  assign writeback_cfi_id = data[head_idx].cfi_id;
+  assign writeback_cfi_id = data[cdb_idx].cfi_id;
 
   assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
-      cdb_valid_o && !cdb_ready_i |=> cdb_valid_o &&
+      cdb_valid_o && !cdb_ready_i |=> killed[$past(cdb_idx)] || (cdb_valid_o &&
       $stable({cdb_data_o, writeback_cfi_id, branch_writeback_o.rob_idx, branch_writeback_o.pc,
-               branch_writeback_o.target, branch_writeback_o.taken}));
+               branch_writeback_o.target, branch_writeback_o.taken})));
 `endif
 
   // Branch unit request
   // -------------------
-  assign bu_valid_o = curr_state[ex_idx] == BU_S_EX_REQ;
-  assign bu_ready_o = 1'b1;
-  assign bu_rs1_o = data[ex_idx].rs1_value;
-  assign bu_rs2_o = data[ex_idx].rs2_value;
-  assign bu_imm_o = data[ex_idx].imm_value;
-  assign bu_curr_pc_o = data[ex_idx].curr_pc;
-  assign bu_pred_taken_o = data[ex_idx].taken;
+  assign bu_rs_idx_o      = ex_idx;
+  assign bu_ready_o       = 1'b1;
+  assign bu_rs1_o         = data[ex_idx].rs1_value;
+  assign bu_rs2_o         = data[ex_idx].rs2_value;
+  assign bu_imm_o         = data[ex_idx].imm_value;
+  assign bu_curr_pc_o     = data[ex_idx].curr_pc;
+  assign bu_pred_taken_o  = data[ex_idx].taken;
   assign bu_branch_type_o = data[ex_idx].branch_type;
-  assign bu_rob_idx_o = data[ex_idx].dest_rob_idx;
-  assign bu_cfi_id_o = data[ex_idx].cfi_id;
-
-  // --------
-  // COUNTERS
-  // --------
-  // Head counter pointing to the oldest branch/jump instruction
-  modn_counter #(
-    .N(DEPTH)
-  ) u_head_counter (
-    .clk_i  (clk_i),
-    .rst_ni (rst_ni),
-    .en_i   (head_cnt_en),
-    .clr_i  (head_cnt_clr),
-    .count_o(head_idx),
-    .tc_o   ()               // not needed
-  );
-
-  // Execution counter pointing to the executing branch/jump instruction
-  modn_counter #(
-    .N(DEPTH)
-  ) u_addr_counter (
-    .clk_i  (clk_i),
-    .rst_ni (rst_ni),
-    .en_i   (ex_cnt_en),
-    .clr_i  (ex_cnt_clr),
-    .count_o(ex_idx),
-    .tc_o   ()             // not needed
-  );
+  assign bu_rob_idx_o     = data[ex_idx].dest_rob_idx;
+  assign bu_cfi_id_o      = data[ex_idx].cfi_id;
 
   // ----------
   // ASSERTIONS
   // ----------
 `ifndef SYNTHESIS
-`ifndef VERILATOR
-  always @(posedge clk_i) begin
-    foreach (curr_state[i]) begin
-      assert property (@(posedge clk_i) disable iff (!rst_ni) curr_state[i] == BU_S_HALT |->
-        ##1 curr_state[i] != BU_S_HALT);
+  assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+      bu_valid_o && !bu_ready_i |=> killed[$past(ex_idx)] ||
+      (bu_valid_o && $stable({ex_idx, bu_rob_idx_o, bu_cfi_id_o, bu_curr_pc_o, bu_rs1_o, bu_rs2_o, bu_imm_o})));
+
+  always @(posedge clk_i) begin : check_ownership
+    if (rst_ni && !flush_i) begin
+      assert ($countones(insert) == $countones(alloc_valid & alloc_ready));
+      assert (!(|(insert & ~empty)));
+      assert (!(bu_valid_o && bu_ready_i) || ex_request[ex_idx]);
+      assert (!pop || cdb_request[cdb_idx]);
+      assert (!save_res || curr_state[bu_rs_idx_i] inside {BU_S_EX_WAIT, BU_S_DISCARD} ||
+              dispatched[bu_rs_idx_i]);
     end
   end
-`endif  // VERILATOR
-`endif  // SYNTHESIS
+`endif
 endmodule

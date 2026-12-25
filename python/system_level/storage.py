@@ -1,8 +1,8 @@
 """Count modeled state bits under an explicit register and checkpoint layout."""
 
 
-from .config import (BLOCK_PRF, IDEAL_ARCHITECTURES, INTEGER_UNITS, UNLIMITED, WRAPPER_ARCHITECTURES, commit_architecture,
-                     variant_config)
+from .config import (BLOCK_PRF, IDEAL_ARCHITECTURES, INTEGER_UNITS, RTL_BLOCK, UNLIMITED,
+                     WRAPPER_ARCHITECTURES, commit_architecture, variant_config)
 from .unified import result_slots, station_capacity
 from .predictor_hardware import btq_target_layout_bits, geometry, ledger
 
@@ -40,7 +40,7 @@ def estimate(config: dict, architecture: str, threads: int | None = None) -> dic
     common = 2 + 2 + 1 + 5 + 5 + 3 + 2 + 2 + 5 + pc
     sizes = {"mapping_bits_per_block": 0, "ownership_bits_per_block": 0, "mapping_bits": 0,
              "ownership_bits": 0, "checkpoint_bits": 0}
-    if architecture == BLOCK_PRF:
+    if architecture in (BLOCK_PRF, RTL_BLOCK):
         block = config["basic_block"]
         count = block["max_active_blocks"]
         b_index = index_bits(count)

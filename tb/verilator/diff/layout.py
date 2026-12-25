@@ -69,14 +69,19 @@ def generate(source, target):
            'struct BitField { unsigned offset, width; };',
            'struct Layout { unsigned width, stride; int low, high; bool unpacked; std::map<std::string,BitField> fields; };',
            'inline const std::map<std::string,Layout> layouts = {']
-    selected = {'tb_bare','issue_stage','issue_queue','commit_stage','rob','int_rf','fp_rf','csrs',
+    selected = {'tb_bare','issue_stage','issue_queue','commit_stage','rob','csrs',
                 'arith_rs','arith_rs_fpu','branch_rs','load_buffer','store_buffer','branch_unit'}
+    register_state = {'backend': {'comm_rf_rd_value', 'bb_trace', 'bb_trace_count'},
+                      'rename_map': {'confirmed_q'}, 'physical_reg_file': {'rf_data'}}
     max_width = 0
     for cell in root.findall('cells//cell'):
         mod = modules[cell.attrib['submodname']]
-        if mod.attrib.get('origName',mod.attrib['name']) not in selected:
+        name = mod.attrib.get('origName', mod.attrib['name'])
+        if name not in selected and name not in register_state:
             continue
         for var in mod.findall('var'):
+            if name in register_state and var.attrib['name'] not in register_state[name]:
+                continue
             if var.attrib.get('param') or 'dtype_id' not in var.attrib:
                 continue
             t = unwrap(types[var.attrib['dtype_id']])

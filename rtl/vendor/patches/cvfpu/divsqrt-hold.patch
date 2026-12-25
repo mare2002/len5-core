@@ -1,0 +1,21 @@
+diff --git a/src/fpnew_divsqrt_multi.sv b/src/fpnew_divsqrt_multi.sv
+index 8d244f0..22ca1c4 100644
+--- a/src/fpnew_divsqrt_multi.sv
++++ b/src/fpnew_divsqrt_multi.sv
+@@ -324,9 +324,13 @@ module fpnew_divsqrt_multi #(
+   // --------------
+   logic [WIDTH-1:0]   result_d;
+   fpnew_pkg::status_t status_d;
+-  // Prioritize hold register data
+-  assign result_d = unit_done_q ? held_result_q : adjusted_result;
+-  assign status_d = unit_done_q ? held_status_q : unit_status;
++  // Scalar completion clears unit_done_q even when the output stalls.
++  // The divider's live rounding inputs can change after its done pulse.
++  logic use_held;
++
++  assign use_held = unit_done_q || state_q == HOLD;
++  assign result_d = use_held ? held_result_q : adjusted_result;
++  assign status_d = use_held ? held_status_q : unit_status;
+
+   // ----------------
+   // Output Pipeline

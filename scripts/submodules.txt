@@ -6,8 +6,9 @@ u_backend/u_csrs
 u_backend/u_exec_stage/u_alu_unit
 u_backend/u_exec_stage/u_branch_unit
 u_backend/u_exec_stage/u_load_store_unit
-u_backend/u_int_regstat 
-#u_backend/u_int_rf 
+u_backend/u_rename_map
+u_backend/u_physical_reg_status
+#u_backend/u_physical_reg_file
 u_backend/u_issue_stage
 u_fetch_stage
 #u_fetch_stage/u_bpu

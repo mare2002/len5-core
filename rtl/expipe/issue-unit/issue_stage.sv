@@ -46,44 +46,11 @@ module issue_stage #(
   input len5_pkg::except_code_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] fetch_except_code_i,
   output logic fetch_mis_flush_o,
 
-  // Integer register status register
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_valid_o,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_rs1_busy_i,  // rs1 value is in the ROB or has to be computed
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_rs1_rob_idx_i,  // the index of the ROB where the result is found
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_rs2_busy_i,  // rs1 value is in the ROB or has to be computed
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_rs2_rob_idx_i,  // the index of the ROB where the result is found
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] int_regstat_rd_idx_o,  // destination register of the issuing instruction
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] int_regstat_rob_idx_o,  // allocated ROB index
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] int_regstat_rs1_idx_o,  // first source register index
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] int_regstat_rs2_idx_o,  // second source register index
-
-  // Integer register file
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] intrf_rs1_value_i,  // value of the first operand
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] intrf_rs2_value_i,  // value of the second operand
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] intrf_rs1_idx_o,  // RF address of the first operand
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] intrf_rs2_idx_o,  // RF address of the second operand
-
-  // Floating-point register status register
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_valid_o,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs1_busy_i,  // rs1 value is in the ROB or has to be computed
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs1_rob_idx_i,  // the index of the ROB where the result is found
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs2_busy_i,  // rs2 value is in the ROB or has to be computed
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs2_rob_idx_i,  // the index of the ROB where the result is found
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs3_busy_i,  // rs3 value is in the ROB or has to be computed
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rs3_rob_idx_i,  // the index of the ROB where the result is found
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fp_regstat_rd_idx_o,  // destination register of the issuing instruction
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] fp_regstat_rob_idx_o,  // allocated ROB index
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fp_regstat_rs1_idx_o,  // first source register index
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fp_regstat_rs2_idx_o,  // second source register index
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fp_regstat_rs3_idx_o,  // third source register index
-
-  // Floating-point register file data
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] fprf_rs1_value_i,  // value of the first operand
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] fprf_rs2_value_i,  // value of the second operand
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] fprf_rs3_value_i,  // value of the third operand
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fprf_rs1_idx_o,  // RF address of the first operand
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fprf_rs2_idx_o,  // RF address of the second operand
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::REG_IDX_LEN-1:0] fprf_rs3_idx_o,  // RF address of the third operand
+  // Only a granted writer consumes a physical name.
+  output expipe_pkg::arch_idx_t [Len5Cfg.ISSUE_WIDTH-1:0][2:0] src_arch_o,
+  input  op_data_t              [Len5Cfg.ISSUE_WIDTH-1:0][2:0] src_i,
+  output logic                  [Len5Cfg.ISSUE_WIDTH-1:0]      issue_write_o,
+  output logic                  [len5_pkg::XLEN-1:0]           comm_operand_o,
 
   // Execution pipeline: candidate requests, per-lane readiness and granted payloads.
   input logic [Len5Cfg.ISSUE_WIDTH-1:0] ex_ready_i,
@@ -102,21 +69,20 @@ module issue_stage #(
   output logic [Len5Cfg.ISSUE_WIDTH-1:0] ex_pred_taken_o,
 
   // Commit stage
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_ready_i,  // the ROB has an empty entry available
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_valid_o,  // a new instruction can be issued
+  input  logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_ready_i,  // ROB, checkpoint and rename capacity
+  output logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_valid_o,  // final accepted prefix
   input logic comm_resume_i,  // resume after stall
   input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_tail_idx_i,  // the entry of the ROB allocated for the new instr
   output expipe_pkg::rob_entry_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_data_o,  // data to the ROB
-  // Operand forwarding after same-bundle dependency resolution
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs1_rob_idx_o,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs1_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] comm_rs1_value_i,
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs2_rob_idx_o,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs2_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] comm_rs2_value_i,
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs3_rob_idx_o,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] comm_rs3_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] comm_rs3_value_i,
+  output len5_pkg::instr_t       [Len5Cfg.ISSUE_WIDTH-1:0] comm_instr_o,  // serialized instruction and trace
+
+  // Shared CSR read port and ordered drains
+  output logic serial_o,
+  output logic csr_read_o,
+  output logic [csr_pkg::CSR_ADDR_LEN-1:0] read_addr_o,
+  input  logic [len5_pkg::XLEN-1:0] read_data_i,
+  input  expipe_pkg::retirement_pending_t pending_i,
+  input  logic csr_busy_i,
 
   // CSRs
   input csr_pkg::csr_priv_t csr_priv_mode_i,  // current privilege mode
@@ -150,20 +116,14 @@ module issue_stage #(
   iq_idx_t iq_head_idx;
   logic [Len5Cfg.ISSUE_WIDTH-1:0] iq_valid, iq_accepted;
   logic iq_flush, cu_mis_flush, cu_issue_enable, cu_issue_special, cu_stall_pop;
-  logic special_grant, cu_il_res_sel_rs1;
-  logic [Len5Cfg.ISSUE_WIDTH-1:0] operand_serializing, operand_skip_eu;
+  logic special_grant;
+  logic [Len5Cfg.ISSUE_WIDTH-1:0] csr_read, csr_hold;
+  logic [Len5Cfg.ISSUE_WIDTH-1:0] operand_serializing;
   // Operand fetch
   logic            [Len5Cfg.ISSUE_WIDTH-1:0]           issue_grant;
-  issue_dispatch_t [Len5Cfg.ISSUE_WIDTH-1:0]           operand_dispatch;
-  logic            [Len5Cfg.ISSUE_WIDTH-1:0][XLEN-1:0] direct_result;
   op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs1_base, rs2_base, rs3_base;
-  // Forwarding queries use resolved tags; bundle producers bypass the old tag contents.
-  op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs1_resolved, rs2_resolved, rs3_resolved;
   logic [Len5Cfg.ISSUE_WIDTH-1:0] rs1_bundle, rs2_bundle, rs3_bundle;
-  logic [Len5Cfg.ISSUE_WIDTH-1:0] rs1_fwd_en, rs2_fwd_en, rs3_fwd_en;
   op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs1_forwarded, rs2_forwarded, rs3_forwarded;
-  logic            rs1_ready;
-  logic [XLEN-1:0] rs1_value;
 
   // ----------------------
   // DECODE AND ISSUE QUEUE
@@ -242,6 +202,11 @@ module issue_stage #(
     assign rs3_dep[i] = iq_data_out[i].rs3_dep;
     assign fp_illegal = iq_data_out[i].data.requires_fp && !csr_fp_enabled_i;
 
+    // CSRRS/CSRRC and their immediate variants with zero source are
+    // ordinary ALU moves from the CSR read port. CSRRW always serializes.
+    assign csr_read[i] = iq_valid[i] && iq_data_out[i].data.issue_type == ISSUE_TYPE_CSR &&
+                         iq_data_out[i].data.instr.raw[13] && iq_data_out[i].data.instr.r.rs1 == '0;
+
     // U < S < M; the reserved encoding is never a legal privilege level.
     always_comb begin : privilege_check
       case (csr_priv_mode_i)
@@ -253,29 +218,78 @@ module issue_stage #(
     end
 
     always_comb begin : effective_instruction
-      // Apply shared exception controls; the legal path restores the queued instruction.
-      issue_data[i]               = iq_data_out[i].data;
-      issue_data[i].except_raised = 1'b1;
-      issue_data[i].issue_type    = ISSUE_TYPE_EXCEPT;
-      issue_data[i].dispatch      = '0;
-      issue_data[i].rd_upd        = 1'b0;
-      issue_data[i].skip_eu       = 1'b1;
-      issue_data[i].mem_crit      = 1'b1;
-      issue_data[i].order_crit    = 1'b1;
+      issue_data[i] = iq_data_out[i].data;
 
-      if (iq_data_out[i].data.except_raised && !iq_data_out[i].data.ecall) begin
-        issue_data[i].except_code = iq_data_out[i].data.except_code;
-      end else if (fp_illegal || privilege_illegal) begin
-        issue_data[i].except_code = E_ILLEGAL_INSTRUCTION;
-      end else if (iq_data_out[i].data.ecall) begin
-        case (csr_priv_mode_i)
-          csr_pkg::PRIV_MODE_U: issue_data[i].except_code = E_ENV_CALL_UMODE;
-          csr_pkg::PRIV_MODE_S: issue_data[i].except_code = E_ENV_CALL_SMODE;
-          default:              issue_data[i].except_code = E_ENV_CALL_MMODE;
-        endcase
-      end else begin
-        issue_data[i] = iq_data_out[i].data;
+      if (csr_read[i]) begin
+        issue_data[i].issue_type = ISSUE_TYPE_INT;
+        issue_data[i].eu_ctl.alu = ALU_ADD;
+        issue_data[i].rs1_sel    = RS1_SEL_NONE;
+      end else if (iq_data_out[i].data.issue_type == ISSUE_TYPE_STALL) begin
+        // FENCE and the platform's WFI hint retire as ordered instructions.
+        issue_data[i].issue_type = ISSUE_TYPE_CSR;
       end
+
+      // Fetch and decode faults take priority over runtime legality checks.
+      if (iq_data_out[i].data.except_raised || fp_illegal || privilege_illegal) begin
+        issue_data[i].except_raised = 1'b1;
+        issue_data[i].issue_type    = ISSUE_TYPE_EXCEPT;
+        issue_data[i].dispatch      = '0;
+
+        if (!iq_data_out[i].data.except_raised) begin
+          issue_data[i].except_code = E_ILLEGAL_INSTRUCTION;
+        end else if (iq_data_out[i].data.ecall) begin
+          case (csr_priv_mode_i)
+            csr_pkg::PRIV_MODE_U: issue_data[i].except_code = E_ENV_CALL_UMODE;
+            csr_pkg::PRIV_MODE_S: issue_data[i].except_code = E_ENV_CALL_SMODE;
+            csr_pkg::PRIV_MODE_M: issue_data[i].except_code = E_ENV_CALL_MMODE;
+            default:              issue_data[i].except_code = E_ILLEGAL_INSTRUCTION;
+          endcase
+        end
+      end
+    end
+  end
+
+  // One existing CSR read port serves the oldest requesting lane. Flag
+  // and event-counter reads depend on the effects of earlier instructions.
+  assign serial_o   = iq_valid[0] && issue_data[0].issue_type == ISSUE_TYPE_CSR;
+  assign csr_read_o = |csr_read;
+
+  always_comb begin : csr_port
+    read_addr_o = '0;
+
+    for (int i = Len5Cfg.ISSUE_WIDTH-1; i >= 0; i--) begin
+      if (csr_read[i]) read_addr_o = iq_data_out[i].data.instr.i.imm11;
+    end
+  end
+
+  always_comb begin : csr_interlock
+    csr_effects_t older;
+    logic selected, pending_value;
+
+    older    = pending_i.effects;
+    selected = 1'b0;
+
+    // Only older effects on this CSR block its read. Unrelated traffic can
+    // remain in flight, including earlier instructions of this issue bundle.
+    for (int i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin
+      unique case (iq_data_out[i].data.instr.i.imm11)
+        instr_pkg::CSR_FFLAGS, instr_pkg::CSR_FCSR: pending_value = older.fp;
+        instr_pkg::CSR_HPMCOUNTER3: pending_value = Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN && older.jumps;
+        instr_pkg::CSR_HPMCOUNTER4: pending_value = Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN && older.branches;
+        instr_pkg::CSR_HPMCOUNTER5: pending_value = Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN && older.loads;
+        instr_pkg::CSR_HPMCOUNTER6: pending_value = Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN && older.stores;
+        default: pending_value = 1'b0;
+      endcase
+
+      csr_hold[i] = csr_read[i] && (selected || csr_busy_i || pending_value);
+
+      older.fp       |= comm_data_o[i].comm_type == COMM_TYPE_FP;
+      older.jumps    |= comm_data_o[i].comm_type == COMM_TYPE_JUMP;
+      older.branches |= comm_data_o[i].comm_type == COMM_TYPE_BRANCH;
+      older.loads    |= comm_data_o[i].comm_type == COMM_TYPE_LOAD;
+      older.stores   |= comm_data_o[i].comm_type == COMM_TYPE_STORE;
+
+      selected |= csr_read[i];
     end
   end
 
@@ -290,11 +304,10 @@ module issue_stage #(
     .issue_type_i       (issue_data[0].issue_type),
     .issue_valid_i      (iq_valid[0]),
     .issue_accepted_i   (issue_grant[0]),
-    .issue_rs1_ready_i  (rs1_ready),
+    .issue_rs1_ready_i  (rs1_forwarded[0].ready),
     .issue_enable_o     (cu_issue_enable),
     .issue_special_o    (cu_issue_special),
     .issue_stall_pop_o  (cu_stall_pop),
-    .issue_res_sel_rs1_o(cu_il_res_sel_rs1),
     .ex_mis_i           (ex_mis_i),
     .comm_resume_i      (comm_resume_i)
   );
@@ -308,44 +321,27 @@ module issue_stage #(
   assign special_grant = cu_issue_special && iq_valid[0] && comm_ready_i[0];
 
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_grants
-    logic dispatch_allowed, eligible, older_accepted, lane_ready, granted;
+    logic older_accepted, offer, granted;
 
-    assign dispatch_allowed = iq_valid[i] && comm_ready_i[i] && !operand_serializing[i];
-    assign eligible = cu_issue_enable && dispatch_allowed;
-    assign lane_ready = cu_issue_enable && dispatch_allowed &&
-        (operand_dispatch[i].direct_result || operand_skip_eu[i] || ex_ready_i[i]);
-
-    // A blocked older lane prevents every younger grant.
+    // Each EU offer waits for all older grants, independently of its own ready.
     if (i == 0) begin : gen_head
       assign older_accepted = 1'b1;
-      assign granted        = lane_ready || special_grant;
+      assign granted        = (offer && ex_ready_i[i]) || special_grant;
     end else begin : gen_younger
       assign older_accepted = gen_grants[i-1].granted;
-      assign granted        = gen_grants[i-1].granted && lane_ready;
+      assign granted        = offer && ex_ready_i[i];
     end
 
+    assign offer          = cu_issue_enable && ex_req_o[i] && comm_ready_i[i] && older_accepted && !csr_hold[i];
+    assign ex_valid_o[i]  = offer;
     assign issue_grant[i] = granted;
-    // Offer only after older acceptance; own readiness determines the grant.
-    assign ex_valid_o[i] = eligible && older_accepted &&
-        !operand_dispatch[i].direct_result && !operand_skip_eu[i];
   end
 
   // -------------
   // OPERAND FETCH
   // -------------
-  // Operand selection order:
-  // 1) Special sources: PC or immediate (unused operands are ready/zero).
-  // 2) Youngest older granted writer in the bundle (issue_dependencies).
-  // 3) CDB.
-  // 4) ROB.
-  // 5) Commit input spill buffer (inreg_buff_data).
-  // 6) Commit input register (inreg_data_out).
-  // 7) Commit register (comm_reg_data).
-  // 8) Architectural register file, only when the source is not busy.
-  // Steps 3-7 are selected independently for each query in operand_forwarding.
-  // A busy source without an available result remains unresolved for RS wakeup.
-  // issue_dependencies selects step 2 before the remaining forwarding queries.
-
+  // The IQ selects the youngest earlier accepted producer in the bundle.
+  // Other sources use the pre-allocation map and both writeback bypasses.
   assign comm_valid_o = issue_grant;
 
   logic [Len5Cfg.ISSUE_WIDTH-1:0]           indirect_jump;
@@ -354,124 +350,47 @@ module issue_stage #(
   // Operand lookup
   // --------------
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_operand_lookup
-    logic rs1_busy, rs2_busy, rs3_busy;
-    op_data_t rs1_selected, rs2_selected, rs3_selected;
-
     assign indirect_jump[i] = issue_data[i].assigned_eu == EU_BRANCH_UNIT &&
         issue_data[i].eu_ctl.bu inside {BU_JALR, BU_RET};
     assign issue_imm[i] = indirect_jump[i] ? XLEN'(signed'(issue_data[i].instr.i.imm11)) :
         issue_data[i].imm_value;
 
-    assign operand_serializing[i] = issue_data[i].except_raised ||
-        (issue_data[i].issue_type inside {ISSUE_TYPE_CSR, ISSUE_TYPE_STALL, ISSUE_TYPE_WFI, ISSUE_TYPE_EXCEPT});
-    assign operand_skip_eu[i] = issue_data[i].skip_eu;
-    assign ex_req_o[i] = iq_valid[i] && !operand_serializing[i] &&
-        !operand_dispatch[i].direct_result && !operand_skip_eu[i];
-    assign direct_result[i] = issue_imm[i];
-    assign operand_dispatch[i].direct_result = issue_data[i].dispatch.direct_result;
-    assign operand_dispatch[i].int_rd_write = iq_valid[i] && !issue_data[i].except_raised &&
-        issue_data[i].dispatch.int_rd_write;
-    assign operand_dispatch[i].fp_rd_write = iq_valid[i] && !issue_data[i].except_raised &&
-        issue_data[i].dispatch.fp_rd_write;
-    assign int_regstat_valid_o[i] = issue_grant[i] && operand_dispatch[i].int_rd_write;
-    assign fp_regstat_valid_o[i] = issue_grant[i] && operand_dispatch[i].fp_rd_write;
-    assign int_regstat_rd_idx_o[i] = issue_data[i].rd_idx;
-    assign fp_regstat_rd_idx_o[i] = issue_data[i].rd_idx;
-    assign int_regstat_rob_idx_o[i] = comm_tail_idx_i[i];
-    assign fp_regstat_rob_idx_o[i] = comm_tail_idx_i[i];
-    assign int_regstat_rs1_idx_o[i] = issue_data[i].rs1_idx;
-    assign int_regstat_rs2_idx_o[i] = issue_data[i].rs2_idx;
-    assign intrf_rs1_idx_o[i] = issue_data[i].rs1_idx;
-    assign intrf_rs2_idx_o[i] = issue_data[i].rs2_idx;
-    assign fp_regstat_rs1_idx_o[i] = issue_data[i].rs1_idx;
-    assign fp_regstat_rs2_idx_o[i] = issue_data[i].rs2_idx;
-    assign fp_regstat_rs3_idx_o[i] = issue_data[i].rs3_idx;
-    assign fprf_rs1_idx_o[i] = issue_data[i].rs1_idx;
-    assign fprf_rs2_idx_o[i] = issue_data[i].rs2_idx;
-    assign fprf_rs3_idx_o[i] = issue_data[i].rs3_idx;
+    assign operand_serializing[i] = issue_data[i].issue_type inside
+        {ISSUE_TYPE_CSR, ISSUE_TYPE_STALL, ISSUE_TYPE_WFI, ISSUE_TYPE_EXCEPT};
+    assign ex_req_o[i]      = iq_valid[i] && !operand_serializing[i];
+    assign issue_write_o[i] = iq_valid[i] && (issue_data[i].dispatch.int_rd_write || issue_data[i].dispatch.fp_rd_write);
 
-    always_comb begin : lookup_rs1
-      rs1_busy = 1'b0;
-      rs1_selected = '0;
-      rs1_selected.ready = 1'b1;
-      rs1_selected.rob_idx = (issue_data[i].rs1_sel == RS1_SEL_FP) ?
-          fp_regstat_rs1_rob_idx_i[i] : int_regstat_rs1_rob_idx_i[i];
+    assign src_arch_o[i][0] = {issue_data[i].rs1_sel == RS1_SEL_FP, issue_data[i].instr.r.rs1};
+    assign src_arch_o[i][1] = {issue_data[i].rs2_sel == RS2_SEL_FP, issue_data[i].instr.r.rs2};
+    assign src_arch_o[i][2] = {1'b1, issue_data[i].instr.r4.rs3};
+
+    always_comb begin : select_sources
+      rs1_base[i] = '{ready: 1'b1, default: '0};
+      rs2_base[i] = '{ready: 1'b1, default: '0};
+      rs3_base[i] = '{ready: 1'b1, default: '0};
 
       case (issue_data[i].rs1_sel)
-        RS1_SEL_INT: begin
-          rs1_busy           = int_regstat_rs1_busy_i[i];
-          rs1_selected.value = intrf_rs1_value_i[i];
-        end
-        RS1_SEL_FP: begin
-          rs1_busy           = fp_regstat_rs1_busy_i[i];
-          rs1_selected.value = fprf_rs1_value_i[i];
-        end
-        RS1_SEL_PC: rs1_selected.value = issue_data[i].curr_pc;
-        default:    ;
-      endcase
-    end
-
-    always_comb begin : prepare_rs1
-      rs1_base[i] = rs1_selected;
-
-      if (rs1_busy) begin
-        rs1_base[i].ready = 1'b0;
-        rs1_base[i].value = '0;
-      end
-    end
-
-    always_comb begin : lookup_rs2
-      rs2_busy = 1'b0;
-      rs2_selected = '0;
-      rs2_selected.ready = 1'b1;
-      rs2_selected.rob_idx = (issue_data[i].rs2_sel == RS2_SEL_FP) ?
-          fp_regstat_rs2_rob_idx_i[i] : int_regstat_rs2_rob_idx_i[i];
-
-      case (issue_data[i].rs2_sel)
-        RS2_SEL_INT: begin
-          rs2_busy           = int_regstat_rs2_busy_i[i];
-          rs2_selected.value = intrf_rs2_value_i[i];
-        end
-        RS2_SEL_FP: begin
-          rs2_busy           = fp_regstat_rs2_busy_i[i];
-          rs2_selected.value = fprf_rs2_value_i[i];
-        end
-        RS2_SEL_IMM: rs2_selected.value = issue_imm[i];
-        default:     ;
-      endcase
-    end
-
-    always_comb begin : prepare_rs2
-      rs2_base[i] = rs2_selected;
-
-      if (rs2_busy) begin
-        rs2_base[i].ready = 1'b0;
-        rs2_base[i].value = '0;
-      end
-    end
-
-    always_comb begin : lookup_rs3
-      rs3_busy             = 1'b0;
-      rs3_selected         = '0;
-      rs3_selected.ready   = 1'b1;
-      rs3_selected.rob_idx = fp_regstat_rs3_rob_idx_i[i];
-
-      case (issue_data[i].rs3_sel)
-        RS3_SEL_FP: begin
-          rs3_busy           = fp_regstat_rs3_busy_i[i];
-          rs3_selected.value = fprf_rs3_value_i[i];
-        end
+        RS1_SEL_INT, RS1_SEL_FP: rs1_base[i] = src_i[i][0];
+        RS1_SEL_PC: rs1_base[i].value = issue_data[i].curr_pc;
         default: ;
       endcase
-    end
 
-    always_comb begin : prepare_rs3
-      rs3_base[i] = rs3_selected;
+      case (issue_data[i].rs2_sel)
+        RS2_SEL_INT, RS2_SEL_FP: rs2_base[i] = src_i[i][1];
+        RS2_SEL_IMM: rs2_base[i].value = issue_imm[i];
+        default: ;
+      endcase
 
-      if (rs3_busy) begin
-        rs3_base[i].ready = 1'b0;
-        rs3_base[i].value = '0;
+      if (csr_read[i]) begin
+        rs1_base[i].value = read_data_i;
+
+        // All earlier lanes of a granted read are accepted on this edge.
+        if (read_addr_o inside {instr_pkg::CSR_MINSTRET, instr_pkg::CSR_INSTRET}) begin
+          rs1_base[i].value = read_data_i + XLEN'(pending_i.total) + XLEN'(i);
+        end
       end
+
+      if (issue_data[i].rs3_sel == RS3_SEL_FP) rs3_base[i] = src_i[i][2];
     end
   end
 
@@ -486,62 +405,21 @@ module issue_stage #(
     .rs3_dep_i       (rs3_dep),
     .issue_valid_i   (iq_valid),
     .issue_grant_i   (issue_grant),
-    .issue_dispatch_i(operand_dispatch),
     .issue_rob_idx_i (comm_tail_idx_i),
-    .issue_result_i  (direct_result),
     .rs1_i           (rs1_base),
     .rs2_i           (rs2_base),
     .rs3_i           (rs3_base),
-    .rs1_o           (rs1_resolved),
-    .rs2_o           (rs2_resolved),
-    .rs3_o           (rs3_resolved),
+    .rs1_o           (rs1_forwarded),
+    .rs2_o           (rs2_forwarded),
+    .rs3_o           (rs3_forwarded),
     .rs1_bundle_o    (rs1_bundle),
     .rs2_bundle_o    (rs2_bundle),
     .rs3_bundle_o    (rs3_bundle)
   );
 
-  // %TODO check with Michele we don't need the value mux
-  for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_forwarding
-    // Same-bundle operands must not consume old ROB/CDB/buffer contents.
-    assign comm_rs1_rob_idx_o[i] = rs1_resolved[i].rob_idx;
-    assign rs1_fwd_en[i] = iq_valid[i] && !iq_flush && !rs1_resolved[i].ready && !rs1_bundle[i];
-
-    always_comb begin : forward_rs1
-      rs1_forwarded[i] = rs1_resolved[i];
-
-      if (rs1_fwd_en[i]) begin
-        rs1_forwarded[i].ready = comm_rs1_ready_i[i];
-        rs1_forwarded[i].value = comm_rs1_ready_i[i] ? comm_rs1_value_i[i] : '0;
-      end
-    end
-
-    assign comm_rs2_rob_idx_o[i] = rs2_resolved[i].rob_idx;
-    assign rs2_fwd_en[i] = iq_valid[i] && !iq_flush && !rs2_resolved[i].ready && !rs2_bundle[i];
-
-    always_comb begin : forward_rs2
-      rs2_forwarded[i] = rs2_resolved[i];
-
-      if (rs2_fwd_en[i]) begin
-        rs2_forwarded[i].ready = comm_rs2_ready_i[i];
-        rs2_forwarded[i].value = comm_rs2_ready_i[i] ? comm_rs2_value_i[i] : '0;
-      end
-    end
-
-    assign comm_rs3_rob_idx_o[i] = rs3_resolved[i].rob_idx;
-    assign rs3_fwd_en[i] = iq_valid[i] && !iq_flush && !rs3_resolved[i].ready && !rs3_bundle[i];
-
-    always_comb begin : forward_rs3
-      rs3_forwarded[i] = rs3_resolved[i];
-
-      if (rs3_fwd_en[i]) begin
-        rs3_forwarded[i].ready = comm_rs3_ready_i[i];
-        rs3_forwarded[i].value = comm_rs3_ready_i[i] ? comm_rs3_value_i[i] : '0;
-      end
-    end
-  end
-
-  assign rs1_ready         = rs1_forwarded[0].ready;
-  assign rs1_value         = rs1_forwarded[0].value;
+  // Only register CSR operations consume this operand. Immediate CSR operations
+  // use the rs1 field of the retiring instruction in the CSR file.
+  assign comm_operand_o = rs1_forwarded[0].value;
 
   // -----------------
   // OUTPUT EVALUATION
@@ -555,7 +433,7 @@ module issue_stage #(
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_dispatch_data
     assign ex_assigned_eu_o[i] = issue_data[i].assigned_eu;
     assign ex_eu_ctl_o[i]      = issue_data[i].eu_ctl;
-    assign ex_frm_o[i]         = issue_data[i].frm;
+    assign ex_frm_o[i]         = issue_data[i].instr.r4.funct3;
     assign ex_rs1_o[i]         = rs1_forwarded[i];
     // Indirect branches use only rs1 and the decoded immediate to compute the actual target.
     assign ex_rs2_o[i]         = indirect_jump[i] ?
@@ -569,25 +447,50 @@ module issue_stage #(
 
   // ROB allocation
   // --------------
-  // Each accepted lane initializes its own ROB entry. Only the head can be a CSR.
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_commit_data
-    assign comm_data_o[i].instruction = issue_data[i].instr;
+    comm_type_t comm_type;
+
+    // Integer destinations of FP comparisons and conversions also accrue flags.
+    // FCLASS and raw FP-to-integer moves retire as plain integer operations.
+    always_comb begin : retirement_class
+      unique case (issue_data[i].issue_type)
+        ISSUE_TYPE_INT, ISSUE_TYPE_LUI, ISSUE_TYPE_FP: begin
+          if (issue_data[i].assigned_eu == EU_LSU) comm_type = COMM_TYPE_LOAD;
+          else if (issue_data[i].assigned_eu == EU_FPU &&
+                   !(issue_data[i].eu_ctl.fpu inside {FPU_CLASS_S, FPU_CLASS_D, FPU_MV_X_W, FPU_MV_X_D}))
+            comm_type = COMM_TYPE_FP;
+          else comm_type = COMM_TYPE_INT_RF;
+        end
+        ISSUE_TYPE_STORE:  comm_type = COMM_TYPE_STORE;
+        ISSUE_TYPE_BRANCH: comm_type = COMM_TYPE_BRANCH;
+        ISSUE_TYPE_JUMP:   comm_type = COMM_TYPE_JUMP;
+        ISSUE_TYPE_CSR: begin
+          // MRET is the only serialized CSR operation with funct3 zero.
+          if (iq_data_out[i].data.issue_type == ISSUE_TYPE_STALL) comm_type = COMM_TYPE_FENCE;
+          else if (issue_data[i].instr.r.funct3 == '0) comm_type = COMM_TYPE_MRET;
+          else comm_type = COMM_TYPE_CSR;
+        end
+        ISSUE_TYPE_EXCEPT: comm_type = COMM_TYPE_EXCEPT;
+        default:           comm_type = COMM_TYPE_NONE;  // Non-allocating stall tokens.
+      endcase
+    end
+
+    assign comm_instr_o[i]          = issue_data[i].instr;
     assign comm_ras_checkpoint_o[i] = iq_data_out[i].ras_checkpoint;
-    assign comm_bp_meta_o[i] = iq_data_out[i].bp_meta;
-    assign comm_history_ptr_o[i] = iq_data_out[i].history_ptr;
-    assign comm_cfi_id_o[i] = iq_data_out[i].cfi_id;
-    assign comm_data_o[i].instr_pc = issue_data[i].curr_pc;
-    assign comm_data_o[i].res_ready     = operand_dispatch[i].direct_result || ((i == 0) && special_grant);
-    assign comm_data_o[i].res_value     = ((i == 0) && cu_il_res_sel_rs1) ? rs1_value : issue_imm[i];
-    assign comm_data_o[i].rd_idx = issue_data[i].rd_idx;
-    assign comm_data_o[i].rd_upd = issue_data[i].rd_upd;
-    assign comm_data_o[i].mem_crit = issue_data[i].mem_crit;
-    assign comm_data_o[i].order_crit = issue_data[i].order_crit;
-    assign comm_data_o[i].except_raised = issue_data[i].except_raised ||
-        (issue_data[i].issue_type == ISSUE_TYPE_EXCEPT);
-    assign comm_data_o[i].except_code = issue_data[i].except_code;
-    assign comm_data_o[i].mem_clear = 1'b0;
-    assign comm_data_o[i].flags.raw = '0;
+    assign comm_bp_meta_o[i]        = iq_data_out[i].bp_meta;
+    assign comm_history_ptr_o[i]    = iq_data_out[i].history_ptr;
+    assign comm_cfi_id_o[i]         = iq_data_out[i].cfi_id;
+
+    assign comm_data_o[i].instr_pc  = issue_data[i].curr_pc;
+    assign comm_data_o[i].rd_idx    = issue_data[i].instr.r.rd;
+    assign comm_data_o[i].comm_type = comm_type;
+    assign comm_data_o[i].res_ready = (i == 0) && cu_issue_special && iq_valid[0];
+    assign comm_data_o[i].rd_upd    = issue_write_o[i];
+    assign comm_data_o[i].rd_fp     = issue_data[i].dispatch.fp_rd_write;
+
+    // Only faults carry a cause at allocation. Execution supplies FP flags later.
+    assign comm_data_o[i].result.exception_or_redirect = issue_data[i].except_raised;
+    assign comm_data_o[i].result.payload = issue_data[i].except_raised ? issue_data[i].except_code : '0;
   end
 
   // ------------
@@ -605,7 +508,7 @@ module issue_stage #(
             (!rs2_dep[i].valid || rs2_bundle[i]) && (!rs3_dep[i].valid || rs3_bundle[i])))
         else $error("accepted queue dependency requires an older granted producer");
         assert ((ex_valid_o[i] && ex_ready_i[i]) ==
-                  (issue_grant[i] && cu_issue_enable && !operand_dispatch[i].direct_result && !operand_skip_eu[i]))
+                  (issue_grant[i] && cu_issue_enable))
         else $error("execution acceptance and ROB allocation disagree");
       end
     end

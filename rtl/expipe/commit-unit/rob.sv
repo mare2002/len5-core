@@ -16,294 +16,336 @@
 /**
  * @brief Reorder buffer
  *
- * @details Based on a simple FIFO queue and expanded to support
- *          updates from the CDB.
+ * @details Ordered issue and replay use circular indices. Block issue
+ *          allocates vacant slots and releases them on registered completion.
  */
 module rob #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
-  localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
+  localparam type slot_t = `LEN5_BB_IDX_T(Len5Cfg),
+  localparam type bb_event_t = `LEN5_BB_EVENT_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam type issue_count_t = `LEN5_ISSUE_COUNT_T(Len5Cfg),
-  localparam int DEPTH = Len5Cfg.ROB_DEPTH,
-  localparam type ras_checkpoint_t = `LEN5_RAS_CHECKPOINT_T(Len5Cfg)
+  localparam type phys_idx_t = logic [$clog2(Len5Cfg.PHYS_REGS)-1:0],
+  localparam int unsigned Channels = Len5Cfg.NUM_CDB,
+  localparam int unsigned Width = Len5Cfg.ISSUE_WIDTH,
+  localparam int unsigned Depth = Len5Cfg.ROB_DEPTH
 ) (
-  // Clock and reset
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
 
-  // Branch resolution and recovery
-  input  rob_idx_t                                              branch_slot_i,
-  input  ras_checkpoint_t             [Len5Cfg.ISSUE_WIDTH-1:0] issue_ras_checkpoint_i,
-  output ras_checkpoint_t                                       branch_ras_checkpoint_o,
-  output logic                                                  commit_ras_action_o,
-  output `LEN5_RAS_SP_T(Len5Cfg)                                commit_ras_sp_o,
-  output `LEN5_RAS_COUNT_T(Len5Cfg)                             commit_ras_count_o,
-  output logic [(Len5Cfg.BP.RAS_EN ? len5_pkg::ALEN : 1)-1:0]   commit_ras_top_o,
-  output logic                                                  commit_ras_top_valid_o,
+  // Block ownership. Ordered execution and replay share the same counters.
+  input  bb_event_t          bb_i,
+  input  slot_t [Width-1:0] issue_block_i,
+  output slot_t                  [Channels-1:0] lookup_block_o,
+  output expipe_pkg::retirement_pending_t pending_o,
 
   // Issue stage
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_valid_i,  // ordered request prefix
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_ready_o,  // available prefix, independent of requests
-  input expipe_pkg::rob_entry_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_data_i,
-  output rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_tail_idx_o,
-  // Parallel operand lookups
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_rs1_rob_idx_i,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs1_valid_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs1_ready_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] opfwd_rs1_value_o,
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_rs2_rob_idx_i,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs2_valid_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs2_ready_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] opfwd_rs2_value_o,
-  input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_rs3_rob_idx_i,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs3_valid_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0] opfwd_rs3_ready_o,
-  output logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] opfwd_rs3_value_o,
+  input  logic                   [Width-1:0] issue_accept_i,
+  output logic                   [Width-1:0] issue_ready_o,
+  input  expipe_pkg::rob_entry_t [Width-1:0] issue_data_i,
+  input  phys_idx_t              [Width-1:0] issue_phys_i,
+  output rob_idx_t               [Width-1:0] issue_tail_idx_o,
+
+  // Ordered access to the shared PC array
+  output logic [Depth-1:0]                     pc_we_o,
+  output logic [Depth-1:0][len5_pkg::XLEN-1:0] pc_write_o,
+  input  logic            [len5_pkg::XLEN-1:0] comm_pc_i,
+
+  // CDB lookup before the input register
+  input  rob_idx_t               [Channels-1:0] lookup_idx_i,
+  output logic                   [Channels-1:0] lookup_valid_o,
+  output logic                   [Channels-1:0] lookup_write_o,
+  output phys_idx_t              [Channels-1:0] lookup_phys_o,
+
+  // Registered completion
+  input  logic                   [Channels-1:0] complete_i,
+  input  rob_idx_t               [Channels-1:0] complete_idx_i,
+  input  logic                   [Channels-1:0] except_raised_i,
+  input  len5_pkg::except_code_t [Channels-1:0] except_code_i,
+  input  expipe_pkg::flags_t     [Channels-1:0] flags_i,
 
   // Store buffer
-  input  rob_idx_t sb_mem_idx_i,   // executing store ROB index
-  output logic     sb_mem_clear_o, // store is clear to execute
+  input  rob_idx_t sb_mem_idx_i,
+  output logic     sb_mem_clear_o,
 
-  // Commit stage
-  output logic                      comm_valid_o,  // to downstream hardware
-  input  logic                      comm_ready_i,  // from downstream hardware
+  // Ordered transfer to the commit pipeline
+  output logic                      comm_valid_o,
+  input  logic                      comm_ready_i,
   output expipe_pkg::commit_entry_t comm_data_o,
-  output rob_idx_t                  comm_idx_o,    // ROB head idx to update register status
-  output logic                      comm_selected_head_o,
+  output phys_idx_t                 comm_phys_o,
+  output rob_idx_t                  comm_idx_o,
 
-  // Common data bus (CDB)
-  input  logic      cdb_valid_i,
-  input  cdb_data_t cdb_data_i,
-  output logic      cdb_ready_o
+  // Architectural retirement
+  input  logic     retire_i,
+  output rob_idx_t head_idx_o
 );
-
-  //%TODO redo it later on when redoing the commit unit
   import expipe_pkg::*;
-  import len5_pkg::XLEN;
-  import len5_pkg::REG_IDX_LEN;
-  import len5_pkg::E_MISPREDICTION;
 
-  // ----------------
-  // INTERNAL SIGNALS
-  // ----------------
+  // Ordered slots name an architectural destination. Block slots instead
+  // name the block whose exit map supplies the architectural destinations.
+  localparam int unsigned DestBits = Len5Cfg.BB_COMMIT_EN && $bits(slot_t) > $bits(arch_idx_t) ?
+                                    $bits(slot_t) : $bits(arch_idx_t);
+  typedef logic [DestBits-1:0] destination_t;
 
-  // Head and tail counters
-  // ----------------------
-  logic [$clog2(DEPTH)-1:0] head_idx, tail_idx, clear_idx, work_idx, commit_idx;
-  logic head_reg_en, tail_cnt_en, clear_cnt_en, work_cnt_en;
-  logic head_reg_clr, tail_cnt_clr, clear_cnt_clr, work_cnt_clr;
+  typedef struct packed {
+    destination_t   destination;
+    comm_type_t     comm_type;
+    logic           res_ready;
+    logic           rd_upd;
+    commit_result_t result;
+`ifndef SYNTHESIS
+    // Reference PC for ownership and retirement checks in both modes.
+    logic [len5_pkg::XLEN-1:0] instr_pc;
+`endif
+  } entry_t;
 
-  // FIFO data
-  // ---------
-  logic       data_valid[DEPTH];
-  rob_entry_t data      [DEPTH];
-  ras_checkpoint_t checkpoint_write[DEPTH];
+  rob_idx_t head_idx, tail_idx, commit_idx;
+  logic     fifo_push, fifo_pop, completing;
+  logic     all_submitted, transfer_valid;
 
-  // RAS checkpoints
-  // ---------------
-  if (Len5Cfg.BP.RAS_EN) begin : gen_ras_checkpoints
-    ras_checkpoint_t checkpoint_q[DEPTH];
+  logic      data_valid[Depth];
+  entry_t    data[Depth];
+  phys_idx_t phys[Depth];
 
-    for (genvar slot = 0; slot < DEPTH; slot++) begin : gen_slot
-      always_ff @(posedge clk_i) begin
-        if (issue_write_en[slot]) checkpoint_q[slot] <= checkpoint_write[slot];
-      end
-    end
+  commit_result_t [Channels-1:0] completion;
+  logic [Depth-1:0]              done, fault;
+  commit_result_t [Depth-1:0]    slot_result;
 
-    assign branch_ras_checkpoint_o = checkpoint_q[branch_slot_i];
-    assign commit_ras_action_o     = checkpoint_q[commit_idx].action;
-    assign commit_ras_sp_o         = checkpoint_q[commit_idx].sp;
-    assign commit_ras_count_o      = checkpoint_q[commit_idx].count;
-    assign commit_ras_top_o        = checkpoint_q[commit_idx].top;
-    assign commit_ras_top_valid_o  = checkpoint_q[commit_idx].top_valid;
-  end else begin : gen_no_ras_checkpoints
-    logic unused_ras_checkpoint;
+  logic       [Width-1:0] alloc_available;
+  issue_count_t           alloc_count;
+  logic                   unused_alloc_empty;
+  logic unused_event;
 
-    assign unused_ras_checkpoint   = ^{branch_slot_i, issue_ras_checkpoint_i, checkpoint_write[0]};
-    assign branch_ras_checkpoint_o = '0;
-    assign commit_ras_action_o     = '0;
-    assign commit_ras_sp_o         = '0;
-    assign commit_ras_count_o      = '0;
-    assign commit_ras_top_o        = '0;
-    assign commit_ras_top_valid_o  = '0;
-  end
+  assign unused_event = ^{bb_i.publish, bb_i.head, bb_i.redirect, bb_i.restart, bb_i.reclaim, bb_i.released};
 
-  // FIFO control signals
-  // --------------------
-  logic fifo_push, fifo_pop, update_res;
-  logic rob_full;
-  logic [Len5Cfg.ISSUE_WIDTH-1:0] alloc_available, issue_accept;
-  issue_count_t             alloc_count;
-  logic                     unused_alloc_empty;
-  logic         [DEPTH-1:0] issue_write_en;
-  rob_entry_t   [DEPTH-1:0] issue_write_data;
-
-  // Clear store instruction
-  logic mem_instr_clear, entry_clear, cdb_clear;
-  logic [DEPTH-1:0] uncleared;
-
-  // Out of order commit
-  logic             instr_waw;
-  logic comm_valid_in_order, comm_valid_ooo, commit_valid;
+  logic      [Depth-1:0] issue_write_en;
+  entry_t    [Depth-1:0] issue_write_data;
+  phys_idx_t [Depth-1:0] issue_write_phys;
+  entry_t    [Width-1:0] issue_entry;
 
   // -----------------
   // FIFO CONTROL UNIT
   // -----------------
-
-  // Push, pop and update control
-  // ----------------------------
-  assign fifo_push     = |alloc_count;
-  assign fifo_pop      = commit_valid & comm_ready_i;
-  assign update_res    = cdb_valid_i;
-  assign rob_full      = data_valid[tail_idx];
-
-  // Counter control
-  // ---------------
-  assign head_reg_clr  = flush_i;
-  assign tail_cnt_clr  = flush_i;
-  assign clear_cnt_clr = flush_i;
-  assign work_cnt_clr  = flush_i;
-  assign head_reg_en   = comm_valid_in_order & comm_ready_i;  // in-order commit only
-  assign tail_cnt_en   = fifo_push;
-  assign clear_cnt_en  = mem_instr_clear;
-  assign work_cnt_en   = commit_valid & comm_ready_i;  // in- OR out-of-order commit
+  // The transfer cursor can run ahead of retirement by the commit pipeline
+  // capacity. Submitted entries retain ownership until the actual effect.
+  assign fifo_push = issue_accept_i[0] && !bb_i.active;
+  assign fifo_pop  = comm_valid_o && comm_ready_i;
 
   // ROB allocation
   // --------------
-  // DEPTH is a power of two and ISSUE_WIDTH < DEPTH; indices wrap by overflow.
-  for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_alloc
-    assign issue_tail_idx_o[i] = tail_idx + i[Len5Cfg.ROB_IDX_LEN-1:0];
-    assign alloc_available[i]  = !data_valid[issue_tail_idx_o[i]];
+  logic [Depth-1:0] occupied, invalidate, retag;
+  rob_idx_t [Width-1:0] free_idx;
+  logic [Width-1:0] free_valid;
+
+  for (genvar i = 0; i < Depth; i++) begin : gen_valid
+    assign occupied[i] = data_valid[i];
+  end
+
+  always_comb begin : pending_effects
+    pending_o       = '0;
+    pending_o.total = $countones(occupied);
+
+    for (int r = 0; r < Depth; r++) begin
+      if (occupied[r]) begin
+        // The bare testbench also checks for stores draining during replay.
+        pending_o.effects.fp     |= data[r].comm_type == COMM_TYPE_FP;
+        pending_o.effects.stores |= data[r].comm_type == COMM_TYPE_STORE;
+
+        if (Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN) begin
+          pending_o.effects.jumps    |= data[r].comm_type == COMM_TYPE_JUMP;
+          pending_o.effects.branches |= data[r].comm_type == COMM_TYPE_BRANCH;
+          pending_o.effects.loads    |= data[r].comm_type == COMM_TYPE_LOAD;
+        end
+      end
+    end
+  end
+
+  if (Len5Cfg.BB_COMMIT_EN) begin : gen_sparse
+    slot_t owner[Depth];
+
+    prio_enc_multi #(
+      .N          (Depth),
+      .NUM_RESULTS(Width),
+      .INV        (1'b1)
+    ) u_free (
+      .lines_i(~occupied),
+      .enc_o  (free_idx),
+      .valid_o(free_valid)
+    );
+
+    // A concurrent CDB transfer sees the survivor on its accepting edge.
+    for (genvar k = 0; k < Channels; k++) begin : gen_lookups
+      slot_t lookup_owner;
+
+      assign lookup_owner      = owner[lookup_idx_i[k]];
+      assign lookup_block_o[k] = bb_i.combine && lookup_owner == bb_i.absorbed ? bb_i.survivor : lookup_owner;
+    end
+
+    for (genvar r = 0; r < Depth; r++) begin : gen_owner
+      assign owner[r] = slot_t'(data[r].destination);
+      assign retag[r] = bb_i.combine && owner[r] == bb_i.absorbed;
+
+      // A fault cannot wake source operands. Keep its tag reserved until
+      // the group replays or is squashed by an older branch.
+      assign invalidate[r] = bb_i.active && data_valid[r] &&
+          (bb_i.kill[owner[r]] || (done[r] && !fault[r]));
+    end
+  end else begin : gen_ordered
+    logic unused_block;
+
+    assign unused_block   = ^{issue_block_i, bb_i};
+    assign free_idx       = '0;
+    assign free_valid     = '0;
+    assign lookup_block_o = '0;
+    assign invalidate     = '0;
+    assign retag          = '0;
+  end
+
+  // The ordered path wraps by overflow. Sparse grants use only registered
+  // free slots, so the registered completion never aliases a new occupant.
+  for (genvar i = 0; i < Width; i++) begin : gen_alloc
+    rob_idx_t sequential;
+
+    assign sequential          = tail_idx + rob_idx_t'(i);
+    assign issue_tail_idx_o[i] = bb_i.active ? free_idx[i] : sequential;
+    assign alloc_available[i]  = bb_i.active ? free_valid[i] : !data_valid[sequential];
     assign issue_ready_o[i]    = &alloc_available[i:0];
-    assign issue_accept[i]     = issue_ready_o[i] && issue_valid_i[i];
+
+    assign issue_entry[i].destination = Len5Cfg.BB_COMMIT_EN && bb_i.active ?
+                                        destination_t'(issue_block_i[i]) :
+                                        destination_t'({issue_data_i[i].rd_fp, issue_data_i[i].rd_idx});
+    assign issue_entry[i].comm_type   = issue_data_i[i].comm_type;
+    assign issue_entry[i].res_ready   = issue_data_i[i].res_ready;
+    assign issue_entry[i].rd_upd      = issue_data_i[i].rd_upd;
+    assign issue_entry[i].result      = issue_data_i[i].result;
+`ifndef SYNTHESIS
+    assign issue_entry[i].instr_pc    = issue_data_i[i].instr_pc;
+`endif
   end
 
   lzc #(
     .WIDTH(Len5Cfg.ISSUE_WIDTH + 1),
     .MODE (1'b0)
   ) u_alloc_count (
-    .in_i   ({1'b1, ~issue_accept}),
+    .in_i   ({1'b1, ~issue_accept_i}),
     .cnt_o  (alloc_count),
     .empty_o(unused_alloc_empty)
   );
 
+  // Block issue writes only the entry PC through the block table.
+  assign pc_we_o = bb_i.active ? '0 : issue_write_en;
+
   always_comb begin : alloc_demux
-    issue_write_en = '0;
-    checkpoint_write = '{default:'0};
-    foreach (issue_write_data[i]) issue_write_data[i] = '0;
+    issue_write_en   = '0;
+    issue_write_phys = '0;
+    issue_write_data = '0;
+    pc_write_o       = '0;
 
     for (int i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin
-      if (issue_accept[i]) begin
+      if (issue_accept_i[i]) begin
         issue_write_en[issue_tail_idx_o[i]]   = 1'b1;
-        issue_write_data[issue_tail_idx_o[i]] = issue_data_i[i];
-
-        if (Len5Cfg.BP.RAS_EN) checkpoint_write[issue_tail_idx_o[i]] = issue_ras_checkpoint_i[i];
+        issue_write_data[issue_tail_idx_o[i]] = issue_entry[i];
+        issue_write_phys[issue_tail_idx_o[i]] = issue_phys_i[i];
+        pc_write_o[issue_tail_idx_o[i]]       = issue_data_i[i].instr_pc;
       end
     end
   end
 
-  // Out-of-order memory access
-  // --------------------------
-  // NOTE: the instruction pointed by clear_idx may attempt memory access if
-  // al previous instructions are "clear", meaning that each of them:
-  // 1)  is valid
-  // 2a) it is not memory critical (does not alter the program flow) OR
-  // 2b) its result is ready AND no exception or misprediction has been raised
-  // This information is used by instructions committing to memory to know if
-  // they can be executed out-of-order. Instruction marked as non-critical allow
-  // out-of-order execution of subsequent memory instructions unconditionally.
-  // NOTE: exception detection for memory access instructions is assumed to be
-  // performed at address computation time, not at memory access time.
-  assign entry_clear = ~data[clear_idx].except_raised &
-                       (data[clear_idx].except_code != E_MISPREDICTION) &
-                       data[clear_idx].res_ready; // check conditions 2),3), 4)
-  assign cdb_clear   = cdb_valid_i &
-                       cdb_data_i.rob_idx == clear_idx &
-                       ~cdb_data_i.except_raised &
-                       (cdb_data_i.except_code != E_MISPREDICTION); // check cdb is writing at clear_idx and 2),3)
+  // -----------------------
+  // COMPLETION AND RECOVERY
+  // -----------------------
+  // The lookup and writeback sides of each channel refer to different
+  // cycles. Only registered completions can advance a slot.
+  for (genvar k = 0; k < Channels; k++) begin : gen_lookup
+    logic recovery;
 
-  for (genvar i = 0; i < DEPTH; i++) begin : gen_uncleared
-    assign uncleared[i] = data_valid[i] & ~data[i].mem_clear & (i[Len5Cfg.ROB_IDX_LEN-1:0] != clear_idx);
+    assign lookup_valid_o[k] = data_valid[lookup_idx_i[k]] && !data[lookup_idx_i[k]].res_ready;
+    assign lookup_write_o[k] = data[lookup_idx_i[k]].rd_upd;
+    assign lookup_phys_o[k]  = phys[lookup_idx_i[k]];
+
+    assign recovery                            = except_raised_i[k] || except_code_i[k] == len5_pkg::E_MISPREDICTION;
+    assign completion[k].exception_or_redirect = recovery;
+    assign completion[k].payload               = recovery ? except_code_i[k] : flags_i[k].raw;
   end
 
-  // Release an unfinished walk when its full-tail entry retires. A completed walk stays at the tail for reuse.
-  assign mem_instr_clear = data_valid[clear_idx] & (~data[clear_idx].mem_crit | entry_clear | cdb_clear) &
-                           ((clear_idx != tail_idx) | ~rob_full |
-                            (fifo_pop & (commit_idx == clear_idx) & (|uncleared)));
+  // At most one channel owns a tag. Share the one-hot selection between
+  // the result metadata write and ordered head bypass.
+  for (genvar r = 0; r < Depth; r++) begin : gen_completions
+    logic [Channels-1:0] hit;
 
-  // In-order commit slot
-  // --------------------
-  // The instruction at the head of the ROB can be committed if:
-  // 1) it is valid
-  // 2) its result is ready
-  assign comm_valid_in_order = data_valid[head_idx] & data[head_idx].res_ready;
+    for (genvar k = 0; k < Channels; k++) begin : gen_hit
+      assign hit[k] = complete_i[k] && complete_idx_i[k] == rob_idx_t'(r);
+    end
 
-  // Out-of-order commit slot
-  // ------------------------
-  // If the instruction at the head of the ROB cannot be committed, a second
-  // lookahead commit slot can attempt to commit an instruction if:
-  // 1) it is valid
-  // 2) it is not "order critical" (i.e., it cannot be committed out of order)
-  // 3) its result is ready
-  // 4) no exception has been raised (i.e., control flow is not altered)
-  // 5) no misprediction has been raised (i.e., control flow is not altered)
-  // 6) all previous instructions were marked as "clear" (see above)
-  // 7) it does not write the same rd as the head instruction (WAW hazard)
+    assign done[r]  = |hit;
+    assign fault[r] = |(hit & except_raised_i);
 
-  // WAW check for out of order commit
-  assign instr_waw = data[head_idx].rd_upd & (data[head_idx].rd_idx == data[work_idx].rd_idx);
+    always_comb begin : result_mux
+      slot_result[r] = '0;
 
-  // Commit valids
-  assign comm_valid_ooo = data_valid[work_idx] &
-                          ~data[work_idx].order_crit &
-                          data[work_idx].res_ready &
-                          ~data[work_idx].except_raised &
-                          (data[work_idx].except_code != E_MISPREDICTION) &
-                          data[work_idx].mem_clear &
-                          ~instr_waw;
+      for (int k = 0; k < Channels; k++) begin
+        slot_result[r] |= hit[k] ? completion[k] : '0;
+      end
+    end
 
-  // Committing instruction selection (head has priority)
-  assign commit_valid = comm_valid_in_order | comm_valid_ooo;
-  assign commit_idx = comm_valid_in_order ? head_idx : work_idx; // Give higher priority to in-order commit
+`ifndef SYNTHESIS
+    assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i) $onehot0(hit));
+`endif
+  end
+
+  // Only a two-entry ROB with the spill cell can fit entirely downstream.
+  // Remember a second transfer without retirement until the head advances.
+  if (Depth == 2 && !Len5Cfg.COMMIT_SPILL_SKIP) begin : gen_wrap
+    always_ff @(posedge clk_i or negedge rst_ni) begin : transfer_wrap
+      if (!rst_ni) all_submitted <= 1'b0;
+      else if (flush_i || retire_i) all_submitted <= 1'b0;
+      else if (fifo_pop && commit_idx != head_idx) all_submitted <= 1'b1;
+    end
+  end else begin : gen_no_wrap
+    assign all_submitted = 1'b0;
+  end
+
+  // Include the registered completion when the oldest waiting slot finishes.
+  // A stalled transfer sees the same metadata in the array on the next cycle.
+  assign transfer_valid = !bb_i.active && data_valid[commit_idx] && !all_submitted;
+  assign completing     = done[commit_idx];
+  assign comm_valid_o   = transfer_valid && (data[commit_idx].res_ready || completing);
+  assign comm_idx_o     = commit_idx;
+  assign comm_phys_o    = phys[commit_idx];
+  assign head_idx_o     = head_idx;
+
+  assign {comm_data_o.rd_fp, comm_data_o.rd_idx} = arch_idx_t'(data[commit_idx].destination);
+
+  assign comm_data_o.instr_pc  = comm_pc_i;
+  assign comm_data_o.comm_type = data[commit_idx].comm_type;
+  assign comm_data_o.rd_upd    = data[commit_idx].rd_upd;
+  assign comm_data_o.result    = completing ? slot_result[commit_idx] : data[commit_idx].result;
+
+  // The commit stage also checks older entries already in the spill and CU.
+  assign sb_mem_clear_o = transfer_valid && sb_mem_idx_i == commit_idx;
 
   // -----------
   // FIFO UPDATE
   // -----------
-  // NOTE: operations priority:
-  // 1) push (from issue stage)
-  // 2) pop in order
-  // 3) pop out of order
-  // 4) update result (from CDB)
-  always_ff @(posedge clk_i or negedge rst_ni) begin : p_fifo_update
-    if (!rst_ni) begin
-      foreach (data[i]) begin
-        data_valid[i] <= 1'b0;
-        data[i]       <= '0;
-      end
-    end else if (flush_i) begin
-      foreach (data[i]) begin
-        data_valid[i] <= 1'b0;  // clearing valid is enough
-      end
-    end else begin
-      foreach (data[i]) begin
-        if (issue_write_en[i]) begin
-          data_valid[i] <= 1'b1;
-          data[i]       <= issue_write_data[i];
-        end else if ((fifo_pop) && commit_idx == i[$clog2(DEPTH)-1:0]) begin
-          data_valid[i] <= 1'b0;
-        end else if (update_res && cdb_data_i.rob_idx == i[Len5Cfg.ROB_IDX_LEN-1:0]) begin
-          data[i].res_ready     <= 1'b1;
-          data[i].res_value     <= cdb_data_i.res_value;
-          data[i].except_raised <= cdb_data_i.except_raised;
-          data[i].except_code   <= cdb_data_i.except_code;
-          data[i].flags         <= cdb_data_i.flags;
-        end
-      end
+  for (genvar i = 0; i < Depth; i++) begin : gen_entry
+    always_ff @(posedge clk_i or negedge rst_ni) begin : validity
+      if (!rst_ni) data_valid[i] <= 1'b0;
+      else if (flush_i || invalidate[i] || (retire_i && head_idx == rob_idx_t'(i))) data_valid[i] <= 1'b0;
+      else if (issue_write_en[i]) data_valid[i] <= 1'b1;
+    end
 
-      // Clear status update
-      if (data_valid[clear_idx]) begin
-        data[clear_idx].mem_clear <= 1'b1;
+    always_ff @(posedge clk_i) begin : payload
+      if (issue_write_en[i]) begin
+        data[i] <= issue_write_data[i];
+        phys[i] <= issue_write_phys[i];
+      end else begin
+        if (retag[i]) data[i].destination <= destination_t'(bb_i.survivor);
+
+        if (done[i] && (!bb_i.active || fault[i])) begin
+          data[i].res_ready <= 1'b1;
+          data[i].result    <= slot_result[i];
+        end
       end
     end
   end
@@ -311,177 +353,64 @@ module rob #(
   // ------------
   // ROB COUNTERS
   // ------------
-
-  // Head register
-  // -------------
   always_ff @(posedge clk_i or negedge rst_ni) begin : head_index_register
-    if (!rst_ni) begin
-      head_idx <= 0;
-    end else if (head_reg_clr) begin
-      head_idx <= 0;
-    end else if (head_reg_en) begin
-      head_idx <= work_idx;
-    end
+    if (!rst_ni) head_idx <= '0;
+    else if (flush_i) head_idx <= '0;
+    else if (retire_i) head_idx <= head_idx + 1'b1;
   end
 
-  // Tail counter
-  // ------------
-  // Tracks the first available empty entry in the ROB
+  always_ff @(posedge clk_i or negedge rst_ni) begin : commit_cursor
+    if (!rst_ni) commit_idx <= '0;
+    else if (flush_i) commit_idx <= '0;
+    else if (fifo_pop) commit_idx <= commit_idx + 1'b1;
+  end
+
   modn_counter_special #(
-    .N(DEPTH),
-    .I($clog2(Len5Cfg.ISSUE_WIDTH))
+    .N(Depth),
+    .I($clog2(Width))
   ) u_tail_counter (
     .clk_i         (clk_i),
     .rst_ni        (rst_ni),
-    .en_i          (tail_cnt_en),
-    .clr_i         (tail_cnt_clr),
+    .en_i          (fifo_push),
+    .clr_i         (flush_i),
     .increase_val_i(alloc_count),
     .count_o       (tail_idx)
   );
-
-  // Clear counter for store instructions
-  // ------------------------------------
-  // Tracks the oldest instruction that is NOT "clear to commit"
-  modn_counter #(
-    .N(DEPTH)
-  ) u_clear_counter (
-    .clk_i  (clk_i),
-    .rst_ni (rst_ni),
-    .en_i   (clear_cnt_en),
-    .clr_i  (clear_cnt_clr),
-    .count_o(clear_idx),
-    .tc_o   ()                // not needed
-  );
-
-  // Work counter for out-of-order commit
-  // ------------------------------------
-  // Tracks the oldest instruction that is NOT "clear to commit"
-  modn_counter #(
-    .N   (DEPTH),
-    .INIT(1)
-  ) u_work_counter (
-    .clk_i  (clk_i),
-    .rst_ni (rst_ni),
-    .en_i   (work_cnt_en),
-    .clr_i  (work_cnt_clr),
-    .count_o(work_idx),
-    .tc_o   ()               // not needed
-  );
-
-  // --------------
-  // OUTPUT NETWORK
-  // --------------
-
-  // Common data bus (CDB)
-  // ---------------------
-  // NOTE: since the ROB entries are allocated at issue time, the ROB is
-  // always ready to get the results from the CDB.
-  assign cdb_ready_o = 1'b1;
-
-  // Store buffer
-  // ------------
-  // A write may fault in its memory response. Authorize only the ROB head,
-  // after every older instruction has retired, to keep such faults precise.
-  assign sb_mem_clear_o = data_valid[sb_mem_idx_i] && sb_mem_idx_i == head_idx;
-
-  // Commit stage
-  // ------------
-  // Only the retirement fields pass through the head/work data mux.
-  commit_entry_t retire_data[DEPTH];
-
-  for (genvar i = 0; i < DEPTH; i++) begin : gen_retire_data
-    assign retire_data[i] = '{
-      instruction: data[i].instruction,
-      instr_pc:    data[i].instr_pc,
-      res_ready:   data[i].res_ready,
-      rd_idx:      data[i].rd_idx,
-      flags:       data[i].flags,
-      result: '{
-        res_value:     data[i].res_value,
-        except_raised: data[i].except_raised,
-        except_code:   data[i].except_code
-      }
-    };
-  end
-
-  assign comm_valid_o         = commit_valid;
-  assign comm_data_o          = comm_valid_in_order ? retire_data[head_idx] : retire_data[work_idx];
-  assign comm_idx_o           = commit_idx;
-  assign comm_selected_head_o = comm_valid_in_order;
-
-  // Operand forwarding
-  // ------------------
-  // Power-of-two ROB depth makes every encoded tag a valid array index.
-  for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_lookup_lanes
-    assign opfwd_rs1_valid_o[i] = data_valid[issue_rs1_rob_idx_i[i]];
-    assign opfwd_rs1_ready_o[i] = data[issue_rs1_rob_idx_i[i]].res_ready;
-    assign opfwd_rs1_value_o[i] = data[issue_rs1_rob_idx_i[i]].res_value;
-
-    assign opfwd_rs2_valid_o[i] = data_valid[issue_rs2_rob_idx_i[i]];
-    assign opfwd_rs2_ready_o[i] = data[issue_rs2_rob_idx_i[i]].res_ready;
-    assign opfwd_rs2_value_o[i] = data[issue_rs2_rob_idx_i[i]].res_value;
-
-    assign opfwd_rs3_valid_o[i] = data_valid[issue_rs3_rob_idx_i[i]];
-    assign opfwd_rs3_ready_o[i] = data[issue_rs3_rob_idx_i[i]].res_ready;
-    assign opfwd_rs3_value_o[i] = data[issue_rs3_rob_idx_i[i]].res_value;
-  end
 
   // ----------
   // ASSERTIONS
   // ----------
 `ifndef SYNTHESIS
-`ifndef VERILATOR
-  for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_check_alloc
-    property p_fifo_push;
-      @(posedge clk_i) disable iff (!rst_ni) sync_accept_on (flush_i)
-        issue_accept[i] |-> ##1 data_valid[$past(
-          issue_tail_idx_o[i]
-      )] && data[$past(
-          issue_tail_idx_o[i]
-      )] == $past(
-          issue_data_i[i]
-      );
-    endproperty
-    a_fifo_push :
-    assert property (p_fifo_push)
-    else $error("%t: invalid ROB allocation in lane %0d", $time, i);
+  always @(posedge clk_i) begin
+    if (rst_ni && !flush_i) begin
+      assert ((issue_accept_i & (issue_accept_i + 1'b1)) == '0);
+      assert (!(|(issue_accept_i & ~issue_ready_o)));
+      assert (!retire_i || (!bb_i.active && data_valid[head_idx]));
+      assert (!bb_i.active || (!fifo_pop && !fifo_push && !comm_valid_o));
+      assert (!bb_i.active || !(|pc_we_o));
+      assert (!comm_valid_o || comm_data_o.instr_pc == data[commit_idx].instr_pc);
+      assert ($countones(issue_write_en) == $countones(issue_accept_i));
+      assert (!(|(issue_write_en & occupied)));
+      for (int k = 0; k < Channels; k++) begin
+        assert (!complete_i[k] || (data_valid[complete_idx_i[k]] && !data[complete_idx_i[k]].res_ready));
+      end
+      assert (!(fifo_push && retire_i) || head_idx != tail_idx);
+    end
   end
 
-  property p_fifo_pop;
-    @(posedge clk_i) disable iff (!rst_ni) sync_accept_on (flush_i)
-      comm_valid_o && comm_ready_i |-> ##1 issue_ready_o[0] == 1'b1 && data_valid[$past(
-        head_idx
-    )] == 1'b0;
-  endproperty
-  a_fifo_pop :
-  assert property (p_fifo_pop);
+  assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+      comm_valid_o && !comm_ready_i |=> comm_valid_o && $stable({comm_idx_o, comm_data_o, comm_phys_o}));
+  assert property (@(posedge clk_i) disable iff (!rst_ni)
+      flush_i |=> !comm_valid_o && issue_ready_o[0]);
 
-  property p_ready_n;
-    @(posedge clk_i) disable iff (!rst_ni) sync_accept_on (flush_i) !comm_ready_i && comm_valid_o |=> comm_valid_o;
-  endproperty
-  a_ready_n :
-  assert property (p_ready_n);
+  for (genvar i = 0; i < Depth; i++) begin : gen_check_update
+    wire valid = data_valid[i];
+    wire entry_t entry = data[i];
 
-  property p_push_pop;
-    @(posedge clk_i) disable iff (!rst_ni) fifo_push && fifo_pop |-> head_idx != tail_idx;
-  endproperty
-  a_push_pop :
-  assert property (p_push_pop);
-
-  property p_cdb_valid;
-    @(posedge clk_i) disable iff (!rst_ni) cdb_valid_i |-> data_valid[cdb_data_i.rob_idx];
-  endproperty
-  a_cdb_valid :
-  assert property (p_cdb_valid);
-
-  property p_flush;
-    @(posedge clk_i) disable iff (!rst_ni) $rose(
-        flush_i
-    ) |=> comm_valid_o == 1'b0 && issue_ready_o[0] == 1'b1;
-  endproperty
-  a_flush :
-  assert property (p_flush);
-`endif  /* VERILATOR */
-`endif  /* SYNTHESIS */
-
+    assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+        issue_write_en[i] |=> valid && entry == $past(issue_write_data[i]));
+    assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+        retire_i && head_idx == rob_idx_t'(i) |=> !valid);
+  end
+`endif
 endmodule

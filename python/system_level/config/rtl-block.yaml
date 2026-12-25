@@ -1,0 +1,51 @@
+# LEN5 four-wide Embench configuration (backward merging, ALU_RR enabled).
+architectures:
+  enabled: [basic_block_rtl@fe_tage_g1]
+simulation:
+  dispatch_width: 4
+  rob_size: 32
+  commit_width: 1
+  cdb_policy: static
+  cdb_rows: ["ALU,DIV", "LOAD,ALU[1]", "BR,STORE,ALU[2]", "FPU,MUL,ALU[3]"]
+basic_block:
+  max_active_blocks: 8
+  max_instructions: 8
+  max_stores_per_new_block: 1
+  registers: {unified_physical: 128}
+  merging: {rtl_direction: backward}
+execution:
+  units:
+    alu: {count: 4, latency: {type: fixed, value: 0}, rs_size: 8, rs_issue_width: 4, rtl_rr: true}
+    mul: {count: 1, latency: {type: fixed, value: 1}, rs_size: 4, rs_issue_width: 1}
+    div: {count: 1, rs_size: 4, rs_issue_width: 1}
+    fp: {count: 1, latency: {type: fixed, value: 4}, rs_size: 8, rs_issue_width: 1}
+    branch: {count: 1, latency: {type: fixed, value: 0}, rs_size: 4, rs_issue_width: 1}
+    lsu: {count: 2, latency: {type: fixed, value: 0}, rs_size: 24, rs_issue_width: 1}
+memory:
+  l1: {miss_probability: 0, latency: 1}
+  store_latency: {type: fixed, value: 1}
+  load_buffer_capacity: 8
+  store_buffer_capacity: 16
+  max_outstanding_loads: 8
+frontend:
+  fetch_width: 4
+  wrong_path: full
+  # Two cycles plus the frontend's five-cycle refill from redirect to issue.
+  redirect_delay: 2
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  btq: {capacity: 16, allocation_width: 1}
+  bim: {entries: 1024}
+  gshare: {entries: 2048, history_length: 64}
+  tage:
+    tables:
+      - {entries: 128, tag_bits: 7, history_length: 2}
+      - {entries: 128, tag_bits: 7, history_length: 4}
+      - {entries: 256, tag_bits: 8, history_length: 8}
+      - {entries: 256, tag_bits: 8, history_length: 16}
+      - {entries: 128, tag_bits: 9, history_length: 32}
+      - {entries: 128, tag_bits: 9, history_length: 64}
+workload: {region: benchmark}
+analysis: {seeds: [42]}

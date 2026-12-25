@@ -15,9 +15,7 @@ module issue_dependencies #(
   input iq_dep_t [Len5Cfg.ISSUE_WIDTH-1:0] rs3_dep_i,
   input logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_valid_i,
   input logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_grant_i,
-  input expipe_pkg::issue_dispatch_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_dispatch_i,
   input rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_rob_idx_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_result_i,
   input op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs1_i,
   input op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs2_i,
   input op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] rs3_i,
@@ -34,9 +32,7 @@ module issue_dependencies #(
   op_data_t [Len5Cfg.ISSUE_WIDTH-1:0] producer_data;
 
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_producers
-    assign producer_data[i].rob_idx = issue_rob_idx_i[i];
-    assign producer_data[i].ready   = issue_dispatch_i[i].direct_result;
-    assign producer_data[i].value   = issue_dispatch_i[i].direct_result ? issue_result_i[i] : '0;
+    assign producer_data[i] = '{rob_idx: issue_rob_idx_i[i], default: '0};
   end
 
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_lanes

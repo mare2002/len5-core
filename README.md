@@ -48,7 +48,7 @@ An application built using step 2. above can be also simulated using the Spike I
 make spike-sim
 ```
 This starts Spike in debug mode. You can progress one instruction at a time by pressing enter, or type `help` to get a list of all the other supported actions.
-> **NOTE:** platform-dependent features like the UART emulator will **NOT** work in Spike. So don't expect any output from `printf` or similar. The intended use is to help tracking down issues in the RTL by using Spike as a reference model to check the content of the register file and memory at a given point in the program execution. Remember that LEN5 is out-of-order, so don't expect its register file content to match Spike's one at any time.
+> **NOTE** Spike does not emulate platform features such as the UART. To compare architectural register state, read the physical registers selected by LEN5's confirmed map after the same number of retired instructions. The speculative map can already include younger results.
 
 It is possible to generate a full execution trace with:
 ```bash
@@ -64,7 +64,7 @@ The trace is saved in `build/sim-common/sim-trace.log`
 The `spike-check` target can be used to compare the trace logs from Spike and the RTL simulation and produce a summary of the differences (using `diff`). This target is also used by `make check` to verify that the simulation trace matches the one from the RTL simulation.
 
 An optional [C++ pipeline differential checker](tb/verilator/diff/README.md)
-links Spike directly, supports the modified out-of-order commit path, and
+links Spike directly, checks [physical register renaming and ordered retirement](doc/renaming.md), and
 produces an annotated FST with expected/actual values and an automatic GTKWave
 error marker. Spike sources are imported locally in `sw/vendor/riscv-isa-sim`,
 which is ignored by Git. Run `make vendor-update-spike` once on a fresh checkout.
@@ -77,8 +77,8 @@ annotated waveforms or `DUMP_WAVES=false` for checking with only a JSON report.
 Debug benchmark targets add `-DSPIKE_CHECK` automatically and build firmware under
 `build/embench_debug/run/<benchmark>/` for Embench.
 Simulation defaults to waves; optimized and benchmark runs default to no waves.
-The original program checks remain available through `make check`; the added
-verification test suite has been removed. Compiled Spike libraries live in
+The original program checks remain available through `make check`. Use
+`make check-renaming` for focused backend tests. Compiled Spike libraries live in
 `build/spike-build`. Use `make clean-keep-spike` to remove other build outputs
 while retaining that cache. See the guide for coverage and known RTL discrepancies.
 

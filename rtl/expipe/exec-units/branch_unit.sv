@@ -18,13 +18,23 @@ module branch_unit #(
   localparam type branch_exec_t = `LEN5_BRANCH_EXEC_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam type branch_writeback_t = `LEN5_BRANCH_WRITEBACK_T(rob_idx_t),
+  localparam type rs_idx_t = logic [$clog2(Len5Cfg.BU_RS_DEPTH)-1:0],
   localparam type cfi_id_t = `LEN5_CFI_ID_T(Len5Cfg)
 ) (
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
+
+  // Selective recovery and block association
+  input logic                              block_mode_i,
+  input bb_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0]    kill_i,
+  input logic                              merge_i,
+  input bb_idx_t                           absorbed_i,
+  input bb_idx_t                           survivor_i,
 
   // Frontend
   input  logic                                        fe_pcgen_ready_i,
@@ -52,11 +62,11 @@ module branch_unit #(
   output logic                                                              issue_mis_o,
 
   // CDB
-  input  logic      cdb_ready_i,
-  input  logic      cdb_valid_i,  // to know if the CDB is carrying valid data
-  output logic      cdb_valid_o,
-  input  cdb_data_t cdb_data_i,
-  output cdb_data_t cdb_data_o
+  input  logic                            cdb_ready_i,
+  output logic                            cdb_valid_o,
+  output cdb_data_t                       cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0] cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0] cdb_data_i
 );
 
   import len5_config_pkg::*;
@@ -85,6 +95,7 @@ module branch_unit #(
   logic                   rs_bu_valid;
   logic                   rs_bu_ready;
   rob_idx_t               rs_bu_rob_idx;
+  rs_idx_t                rs_bu_slot;
   cfi_id_t                rs_bu_cfi_id;
 
   // Branch logic
@@ -103,7 +114,7 @@ module branch_unit #(
   // Branch logic output register
   // ----------------------------
   typedef struct packed {
-    rob_idx_t        rob_idx;
+    rs_idx_t         slot;
     logic            res_mispredicted;
     logic [XLEN-1:0] link_addr;
     logic            except_raised;
@@ -188,7 +199,7 @@ module branch_unit #(
 
   // Branch logic output register
   // ----------------------------
-  assign bu_outreg_in.rob_idx          = rs_bu_rob_idx;
+  assign bu_outreg_in.slot             = rs_bu_slot;
   assign bu_outreg_in.res_mispredicted = res_mispredicted;
   assign bu_outreg_in.link_addr        = link_addr;
   assign bu_outreg_in.except_raised    = except_raised;
@@ -240,7 +251,7 @@ module branch_unit #(
     .clk_i           (clk_i),
     .rst_ni          (rst_ni),
     .flush_i         (flush_i),
-    .valid_i         (execute_accept),
+    .valid_i         (execute_accept && !(Len5Cfg.BB_COMMIT_EN && block_mode_i)),
     .misprediction_i (res_mispredicted),
     .fe_pcgen_ready_i(fe_pcgen_ready_i),
     .fe_bpu_valid_o  (fe_bpu_valid_o),
@@ -259,6 +270,12 @@ module branch_unit #(
     .clk_i               (clk_i),
     .rst_ni              (rst_ni),
     .flush_i             (flush_i),
+    .block_mode_i        (block_mode_i),
+    .issue_block_i       (issue_block_i),
+    .kill_i              (kill_i),
+    .merge_i             (merge_i),
+    .absorbed_i          (absorbed_i),
+    .survivor_i          (survivor_i),
     .issue_valid_i       (issue_valid_i),
     .issue_ready_o       (issue_ready_o),
     .issue_eu_ctl_i      (issue_eu_ctl_i),
@@ -279,7 +296,8 @@ module branch_unit #(
     .bu_ready_i          (bu_rs_ready),
     .bu_valid_o          (rs_bu_valid),
     .bu_ready_o          (rs_bu_ready),
-    .bu_rob_idx_i        (bu_outreg_out.rob_idx),
+    .bu_rs_idx_i         (bu_outreg_out.slot),
+    .bu_rs_idx_o         (rs_bu_slot),
     .bu_res_mis_i        (bu_outreg_out.res_mispredicted),
     .bu_link_addr_i      (bu_outreg_out.link_addr),
     .bu_except_raised_i  (bu_outreg_out.except_raised),

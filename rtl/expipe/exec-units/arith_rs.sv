@@ -18,6 +18,7 @@ module arith_rs #(
   parameter expipe_pkg::issue_eu_t EU = expipe_pkg::EU_INT_ALU,
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam int unsigned DEPTH = EU == expipe_pkg::EU_INT_ALU ? Len5Cfg.ALU_RS_DEPTH :
         EU == expipe_pkg::EU_INT_MULT ? Len5Cfg.MULT_RS_DEPTH : Len5Cfg.DIV_RS_DEPTH,
@@ -35,6 +36,13 @@ module arith_rs #(
   input logic rst_ni,
   input logic flush_i,
 
+  // Selective recovery and block association
+  input logic                              block_mode_i,
+  input bb_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0]    kill_i,
+  input logic                              merge_i,
+  input bb_idx_t                           absorbed_i,
+  input bb_idx_t                           survivor_i,
 
   // Ordered insertion prefix; readiness reports the available free-entry prefix.
   input  logic     [Len5Cfg.ISSUE_WIDTH-1:0]                 issue_valid_i,
@@ -45,11 +53,11 @@ module arith_rs #(
   input  rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0]                 issue_dest_rob_idx_i,
 
   // CDB
-  input  logic      cdb_ready_i,
-  input  logic      cdb_valid_i,  // to know if the CDB is carrying valid data
-  output logic      cdb_valid_o,
-  input  cdb_data_t cdb_data_i,
-  output cdb_data_t cdb_data_o,
+  input  logic      [Len5Cfg.CDB_PORTS-1:0] cdb_ready_i,
+  output logic      [Len5Cfg.CDB_PORTS-1:0] cdb_valid_o,
+  output cdb_data_t [Len5Cfg.CDB_PORTS-1:0] cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0]   cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0]   cdb_data_i,
 
   // Execution unit
   input  logic                   [NUM_UNITS-1:0]                     eu_ready_i,
@@ -79,8 +87,10 @@ module arith_rs #(
     logic [EU_CTL_LEN-1:0] issue_eu_ctl;
     rob_idx_t              issue_dest_rob_idx;
   } alloc_payload_t;
+  bb_idx_t [IssueWidth-1:0] alloc_block;
   alloc_payload_t [IssueWidth-1:0] fifo_payload_in, fifo_payload_out;
   op_data_t [IssueWidth-1:0][2-1:0] fifo_operands_in, fifo_operands_out;
+
   for (genvar k = 0; k < IssueWidth; k++) begin : gen_fifo_payload
     assign fifo_payload_in[k].issue_eu_ctl       = issue_eu_ctl_i[k];
     assign alloc_eu_ctl[k]                       = fifo_payload_out[k].issue_eu_ctl;
@@ -91,9 +101,11 @@ module arith_rs #(
     assign fifo_operands_in[k][1]                = issue_rs2_i[k];
     assign alloc_rs2[k]                          = fifo_operands_out[k][1];
   end
+
   for (genvar k = IssueWidth; k < Len5Cfg.ISSUE_WIDTH; k++) begin : gen_unused_allocation
     logic unused_inputs;
-    assign unused_inputs = ^{issue_dest_rob_idx_i[k], issue_eu_ctl_i[k], issue_rs1_i[k], issue_rs2_i[k], issue_valid_i[k]};
+
+    assign unused_inputs = ^{issue_block_i[k], issue_dest_rob_idx_i[k], issue_eu_ctl_i[k], issue_rs1_i[k], issue_rs2_i[k], issue_valid_i[k]};
     assign fifo_valid[k] = '0;
     assign issue_ready_o[k] = '0;
     assign alloc_eu_ctl[k] = '0;
@@ -101,23 +113,31 @@ module arith_rs #(
     assign alloc_rs1[k] = '0;
     assign alloc_rs2[k] = '0;
   end
+
   rs_alloc_fifo #(
     .Len5Cfg(Len5Cfg),
     .EU     (EU)
   ) u_alloc_fifo (
-    .clk_i,
-    .rst_ni,
-    .flush_i,
-    .cdb_valid_i,
-    .cdb_data_i,
-    .valid_i   (issue_valid_i[IssueWidth-1:0]),
-    .ready_o   (issue_ready_o[IssueWidth-1:0]),
-    .valid_o   (fifo_valid[IssueWidth-1:0]),
-    .ready_i   (alloc_ready[IssueWidth-1:0]),
-    .payload_i (fifo_payload_in),
-    .payload_o (fifo_payload_out),
-    .operands_i(fifo_operands_in),
-    .operands_o(fifo_operands_out)
+    .clk_i       (clk_i),
+    .rst_ni      (rst_ni),
+    .flush_i     (flush_i),
+    .block_mode_i(block_mode_i),
+    .kill_i      (kill_i),
+    .merge_i     (merge_i),
+    .absorbed_i  (absorbed_i),
+    .survivor_i  (survivor_i),
+    .block_i     (issue_block_i[IssueWidth-1:0]),
+    .block_o     (alloc_block),
+    .cdb_valid_i (cdb_valid_i),
+    .cdb_data_i  (cdb_data_i),
+    .valid_i     (issue_valid_i[IssueWidth-1:0]),
+    .ready_o     (issue_ready_o[IssueWidth-1:0]),
+    .valid_o     (fifo_valid[IssueWidth-1:0]),
+    .ready_i     (alloc_ready[IssueWidth-1:0]),
+    .payload_i   (fifo_payload_in),
+    .payload_o   (fifo_payload_out),
+    .operands_i  (fifo_operands_in),
+    .operands_o  (fifo_operands_out)
   );
 
   import len5_config_pkg::*;
@@ -136,21 +156,22 @@ module arith_rs #(
     rob_idx_t rs1_rob_idx;  // The entry of the rob that will contain the required operand.
     logic [XLEN-1:0] rs1_value;  // First operand until execution completes, then result
     rob_idx_t rs2_rob_idx;  // The entry of the rob that will contain the required operand.
-    logic [XLEN-1:0] rs2_value;  // The value of the second operand
+    logic [XLEN-1:0] rs2_value;  // Second operand, then the result group
     rob_idx_t dest_rob_idx;  // The entry of the ROB where the result will be stored
     logic except_raised;
     except_code_t except_code;
   } arith_rs_data_t;
 
   // Arithmetic unit state
-  typedef enum logic [2:0] {
+  typedef enum logic [3:0] {
     ARITH_S_EMPTY,         // empty
     ARITH_S_RS1_PENDING,   // waiting for rs1 forwarding
     ARITH_S_RS2_PENDING,   // waiting for rs2 forwarding
     ARITH_S_RS12_PENDING,  // waiting for rs1 and rs2 forwarding
     ARITH_S_EX_REQ,        // requesting execution to execution unit
-    ARITH_S_EX_WAIT,       // waiting for the BU result
+    ARITH_S_EX_WAIT,       // waiting for the execution result
     ARITH_S_COMPLETED,     // ready to write the result on the CDB
+    ARITH_S_DISCARD,       // consume a killed operation's late response
     ARITH_S_HALT           // for debug
   } arith_state_t;
 
@@ -166,8 +187,19 @@ module arith_rs #(
 
   // INTERNAL SIGNALS
   // ----------------
-  // New, execution, and CDB write pointers
-  logic [ RsIdxLen-1:0]               cdb_idx;
+  // Result output connections
+  localparam cdb_source_t MulDivStation = EU == EU_INT_MULT ? CDB_INT_MULT : CDB_INT_DIV;
+  localparam cdb_source_t Station = EU == EU_INT_ALU ? CDB_INT_ALU : MulDivStation;
+  localparam int unsigned MulDivPolicy = EU == EU_INT_MULT ? Len5Cfg.MULT_RESULT_POLICY : Len5Cfg.DIV_RESULT_POLICY;
+  localparam int unsigned ResultPolicy = EU == EU_INT_ALU ? Len5Cfg.ALU_RESULT_POLICY : MulDivPolicy;
+  localparam logic [7:0] Outputs = Len5Cfg.CDB_OUTPUTS[Station];
+  localparam int unsigned Groups = |Outputs ? $countones(Outputs) : 1;
+  localparam int unsigned GroupBits = Groups > 1 ? $clog2(Groups) : 1;
+
+  logic    [NUM_UNITS-1:0][GroupBits-1:0] unit_group;
+  logic    [DEPTH-1:0][GroupBits-1:0]     result_group;
+  rs_idx_t [Len5Cfg.CDB_PORTS-1:0]        cdb_idx;
+
   logic [NUM_UNITS-1:0][RsIdxLen-1:0] ex_idx;
   logic [NUM_UNITS-1:0]               ex_valid;
   logic [NUM_UNITS-1:0] selected_valid, selected_accepted;
@@ -179,17 +211,16 @@ module arith_rs #(
   op_data_t [DEPTH-1:0] insert_rs1;
   op_data_t [DEPTH-1:0] insert_rs2;
   rob_idx_t [DEPTH-1:0] insert_dest_rob_idx;
-  logic [DEPTH-1:0] empty, ready_ex, ready_cdb;
+  logic [DEPTH-1:0] empty, ready_ex, ready_cdb, killed;
+  bb_idx_t [DEPTH-1:0] insert_block;
 
   // Arithmetic reservation station data
   arith_rs_data_t [DEPTH-1:0] data;
   arith_state_t [DEPTH-1:0] curr_state, next_state;
 
-  logic             cdb_selected_valid;
-
   // Reservation station control
   logic [DEPTH-1:0] insert;
-  logic             remove;
+  logic [DEPTH-1:0] remove;
   logic [NUM_UNITS-1:0] ex_accepted, save_res, completion_valid;
   logic [DEPTH-1:0] dispatched, completed;
   logic     [    DEPTH-1:0][UnitIdxLen-1:0] completion_unit;
@@ -200,12 +231,29 @@ module arith_rs #(
   logic [DEPTH-1:0][UnitIdxLen-1:0] fwd_rs1_unit, fwd_rs2_unit;
   arith_op_t [DEPTH-1:0] arith_op;
 
-  // Ready signals for the selectors
-  always_comb begin : p_enc_signals
-    foreach (curr_state[i]) begin
-      empty[i]     = curr_state[i] == ARITH_S_EMPTY;
-      ready_ex[i]  = curr_state[i] == ARITH_S_EX_REQ;
-      ready_cdb[i] = curr_state[i] == ARITH_S_COMPLETED;
+  // The same slot owns the operation through execution and CDB acceptance.
+  // Retagging never changes readiness, captured data or execution state.
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_entries
+    assign empty[i]     = curr_state[i] == ARITH_S_EMPTY;
+    assign ready_ex[i]  = curr_state[i] == ARITH_S_EX_REQ && !killed[i];
+    assign ready_cdb[i] = curr_state[i] == ARITH_S_COMPLETED && !killed[i];
+
+    if (Len5Cfg.BB_COMMIT_EN) begin : gen_block_owner
+      bb_idx_t block_q;
+
+      assign killed[i] = block_mode_i && !empty[i] && curr_state[i] != ARITH_S_DISCARD && kill_i[block_q];
+
+      always_ff @(posedge clk_i) begin : block_update
+        if (insert[i]) begin
+          if (merge_i && insert_block[i] == absorbed_i) block_q <= survivor_i;
+          else block_q <= insert_block[i];
+        end else if (merge_i && block_q == absorbed_i) block_q <= survivor_i;
+      end
+    end else begin : gen_ordered
+      logic unused_block;
+
+      assign unused_block = ^{block_mode_i, kill_i, merge_i, absorbed_i, survivor_i, insert_block[i]};
+      assign killed[i]    = 1'b0;
     end
   end
 
@@ -239,15 +287,17 @@ module arith_rs #(
 
   always_comb begin : gen_insert
     insert              = '0;
+    insert_block        = '0;
     insert_eu_ctl       = '0;
     insert_rs1          = '0;
     insert_rs2          = '0;
     insert_dest_rob_idx = '0;
 
     // Unused encoder outputs may repeat a valid entry's index.
-    foreach (new_idx[k]) begin
+    for (int k = 0; k < IssueWidth; k++) begin
       if (alloc_valid[k]) begin
         insert[new_idx[k]]              = issue_accept[k];
+        insert_block[new_idx[k]]        = alloc_block[k];
         insert_eu_ctl[new_idx[k]]       = alloc_eu_ctl[k];
         insert_rs1[new_idx[k]]          = issue_rs1_fwd[k];
         insert_rs2[new_idx[k]]          = issue_rs2_fwd[k];
@@ -255,7 +305,6 @@ module arith_rs #(
       end
     end
   end
-  assign remove      = cdb_valid_o & cdb_ready_i;
   assign ex_accepted = eu_valid_o & eu_ready_i;
   assign save_res    = eu_valid_i & eu_ready_o;
 
@@ -276,7 +325,8 @@ module arith_rs #(
       if (save_res[u]) begin
         completed[eu_rs_idx_i[u]]       = 1'b1;
         completion_unit[eu_rs_idx_i[u]] = UnitIdxLen'(u);
-        completion_valid[u]             = 1'b1;
+        completion_valid[u]             = !Len5Cfg.BB_COMMIT_EN ||
+            (!killed[eu_rs_idx_i[u]] && curr_state[eu_rs_idx_i[u]] != ARITH_S_DISCARD);
         completion_rob_idx[u]           = data[eu_rs_idx_i[u]].dest_rob_idx;
       end
     end
@@ -302,11 +352,28 @@ module arith_rs #(
     end
   end
 
-  always_comb begin : p_fwd_rs_cdb
-    foreach (data[i]) begin
-      fwd_rs1_cdb[i] = cdb_valid_i && !flush_i && cdb_data_i.rob_idx == data[i].rs1_rob_idx;
-      fwd_rs2_cdb[i] = cdb_valid_i && !flush_i && cdb_data_i.rob_idx == data[i].rs2_rob_idx;
-    end
+  logic [DEPTH-1:0][XLEN-1:0] cdb_rs1, cdb_rs2;
+
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_forward
+    cdb_operand #(
+      .Len5Cfg(Len5Cfg)
+    ) u_rs1 (
+      .cdb_valid_i(cdb_valid_i),
+      .cdb_data_i (cdb_data_i),
+      .rob_idx_i  (data[i].rs1_rob_idx),
+      .valid_o    (fwd_rs1_cdb[i]),
+      .value_o    (cdb_rs1[i])
+    );
+
+    cdb_operand #(
+      .Len5Cfg(Len5Cfg)
+    ) u_rs2 (
+      .cdb_valid_i(cdb_valid_i),
+      .cdb_data_i (cdb_data_i),
+      .rob_idx_i  (data[i].rs2_rob_idx),
+      .valid_o    (fwd_rs2_cdb[i]),
+      .value_o    (cdb_rs2[i])
+    );
   end
 
   assign fwd_rs1 = fwd_rs1_eu | fwd_rs1_cdb;
@@ -371,11 +438,21 @@ module arith_rs #(
           end else next_state[i] = ARITH_S_EX_WAIT;
         end
         ARITH_S_COMPLETED: begin
-          if (remove && cdb_idx == i[RsIdxLen-1:0]) next_state[i] = ARITH_S_EMPTY;
+          if (remove[i]) next_state[i] = ARITH_S_EMPTY;
           else next_state[i] = ARITH_S_COMPLETED;
         end
+        ARITH_S_DISCARD: next_state[i] = completed[i] ? ARITH_S_EMPTY : ARITH_S_DISCARD;
         default: next_state[i] = ARITH_S_HALT;
       endcase
+
+      // The EU returns an RS index. Reserve just that slot until its
+      // response drains, even if the old ROB and block tags are reused.
+      if (killed[i]) begin
+        arith_op[i] = ARITH_OP_NONE;
+
+        if (curr_state[i] == ARITH_S_EX_WAIT && !completed[i]) next_state[i] = ARITH_S_DISCARD;
+        else next_state[i] = ARITH_S_EMPTY;
+      end
     end
   end
 
@@ -410,29 +487,35 @@ module arith_rs #(
             if (fwd_rs1_eu[i]) begin
               data[i].rs1_value <= eu_result_i[fwd_rs1_unit[i]];
             end else begin
-              data[i].rs1_value <= cdb_data_i.res_value;
+              data[i].rs1_value <= cdb_rs1[i];
             end
             if (fwd_rs2_eu[i]) begin
               data[i].rs2_value <= eu_result_i[fwd_rs2_unit[i]];
             end else begin
-              data[i].rs2_value <= cdb_data_i.res_value;
+              data[i].rs2_value <= cdb_rs2[i];
             end
           end
           ARITH_OP_SAVE_RS1: begin
             if (fwd_rs1_eu[i]) begin
               data[i].rs1_value <= eu_result_i[fwd_rs1_unit[i]];
             end else begin
-              data[i].rs1_value <= cdb_data_i.res_value;
+              data[i].rs1_value <= cdb_rs1[i];
             end
           end
           ARITH_OP_SAVE_RS2: begin
             if (fwd_rs2_eu[i]) begin
               data[i].rs2_value <= eu_result_i[fwd_rs2_unit[i]];
             end else begin
-              data[i].rs2_value <= cdb_data_i.res_value;
+              data[i].rs2_value <= cdb_rs2[i];
             end
           end
           ARITH_OP_SAVE_RES: begin
+            // Only unit-based routing needs to remember the returning unit's
+            // group. The second operand is dead after execution.
+            if (ResultPolicy == EU_STATIC && Groups > 1) begin
+              data[i].rs2_value[GroupBits-1:0] <= unit_group[completion_unit[i]];
+            end
+
             data[i].rs1_value     <= eu_result_i[completion_unit[i]];
             data[i].except_raised <= eu_except_raised_i[completion_unit[i]];
             data[i].except_code   <= eu_except_code_i[completion_unit[i]];
@@ -447,15 +530,53 @@ module arith_rs #(
   // OUTPUT EVALUATION
   // -----------------
 
-  // Issue Stage
+  // Only EU_STATIC uses the result group stored in the completed entry.
+  for (genvar u = 0; u < NUM_UNITS; u++) begin : gen_group
+    assign unit_group[u] = GroupBits'(u % Groups);
+  end
 
-  // CDB
-  assign cdb_valid_o              = cdb_selected_valid && !flush_i;
-  assign cdb_data_o.rob_idx       = data[cdb_idx].dest_rob_idx;
-  assign cdb_data_o.res_value     = data[cdb_idx].rs1_value;
-  assign cdb_data_o.except_raised = data[cdb_idx].except_raised;
-  assign cdb_data_o.except_code   = data[cdb_idx].except_code;
-  assign cdb_data_o.flags.raw     = '0;  // no flags set
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_result_group
+    assign result_group[i] = data[i].rs2_value[GroupBits-1:0];
+  end
+
+  arith_result #(
+    .DEPTH        (DEPTH),
+    .PORTS        (Len5Cfg.CDB_PORTS),
+    .OUTPUTS      (Outputs),
+    .RESULT_POLICY(ResultPolicy),
+    .RR_ARBITER   (RR_ARBITER)
+  ) u_result (
+    .clk_i      (clk_i),
+    .rst_ni     (rst_ni),
+    .flush_i    (flush_i),
+    .valid_i    (ready_cdb),
+    .group_i    (result_group),
+    .remove_o   (remove),
+    .cdb_ready_i(cdb_ready_i),
+    .cdb_valid_o(cdb_valid_o),
+    .cdb_idx_o  (cdb_idx)
+  );
+
+  for (genvar p = 0; p < Len5Cfg.CDB_PORTS; p++) begin : gen_cdb
+    if (Outputs[p]) begin : gen_connected
+      assign cdb_data_o[p].rob_idx       = data[cdb_idx[p]].dest_rob_idx;
+      assign cdb_data_o[p].res_value     = data[cdb_idx[p]].rs1_value;
+      assign cdb_data_o[p].except_raised = data[cdb_idx[p]].except_raised;
+      assign cdb_data_o[p].except_code   = data[cdb_idx[p]].except_code;
+      assign cdb_data_o[p].flags.raw     = '0;
+
+`ifndef SYNTHESIS
+      assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+          cdb_valid_o[p] && !cdb_ready_i[p] |=> killed[$past(cdb_idx[p])] ||
+          (cdb_valid_o[p] && $stable(cdb_data_o[p])));
+`endif
+    end else begin : gen_unused
+      logic unused_index;
+
+      assign unused_index  = ^cdb_idx[p];
+      assign cdb_data_o[p] = '0;
+    end
+  end
 
   // Execution unit request interfaces.
   assign eu_ready_o               = {NUM_UNITS{!flush_i && rst_ni}};
@@ -571,36 +692,43 @@ module arith_rs #(
       end
     end
 
-    if (RR_ARBITER) begin : gen_rr_arbiters
+    if (Len5Cfg.BB_COMMIT_EN && NUM_UNITS == 1) begin : gen_held_request
+      // A selective kill may withdraw a stalled request. All other grants
+      // remain stable through backpressure, including a merge.
+      rr_arbiter #(
+        .N             (DEPTH),
+        .HOLD_GRANT    (1'b1),
+        .FIXED_PRIORITY(!RR_ARBITER)
+      ) u_ex_sel (
+        .clk_i   (clk_i),
+        .rst_ni  (rst_ni),
+        .flush_i (flush_i),
+        .valid_i (ready_ex & {DEPTH{!flush_i}}),
+        .ready_o (),
+        .valid_o (selected_valid[0]),
+        .ready_i (selected_accepted[0]),
+        .served_o(selected_idx[0])
+      );
+    end else if (RR_ARBITER) begin : gen_rr_arbiters
       // The arbiter selects RS entries; this station assigns physical units.
       rr_arbiter_multi #(
         .N          (DEPTH),
         .NUM_OUTPUTS(NUM_UNITS)
       ) u_ex_sel (
-        .clk_i,
-        .rst_ni,
-        .flush_i,
+        .clk_i   (clk_i),
+        .rst_ni  (rst_ni),
+        .flush_i (flush_i),
         .valid_i (ready_ex),
         .ready_o (),
         .valid_o (selected_valid),
         .ready_i (selected_accepted),
         .served_o(selected_idx)
       );
-
-      // CDB access
-      rr_arbiter #(
-        .N(DEPTH)
-      ) u_cdb_sel (
-        .clk_i   (clk_i),
-        .rst_ni  (rst_ni),
-        .flush_i (flush_i),
-        .valid_i (ready_cdb & {DEPTH{!flush_i}}),
-        .ready_o (),                               // cdb_ready_i used instead
-        .valid_o (cdb_selected_valid),
-        .ready_i (cdb_ready_i),
-        .served_o(cdb_idx)
-      );
     end else begin : gen_prio_arbiters
+      logic unused_acceptance;
+
+      assign unused_acceptance = ^selected_accepted;
+
       prio_enc_multi #(
         .N          (DEPTH),
         .NUM_RESULTS(NUM_UNITS)
@@ -609,16 +737,6 @@ module arith_rs #(
         .enc_o  (selected_idx),
         .valid_o(selected_valid)
       );
-
-      // CDB access
-      prio_enc #(
-        .N(DEPTH)
-      ) u_cdb_sel (
-        .lines_i(ready_cdb),
-        .enc_o  (cdb_idx),
-        .valid_o()
-      );
-      assign cdb_selected_valid = curr_state[cdb_idx] == ARITH_S_COMPLETED && !flush_i;
     end
   endgenerate
 
@@ -649,7 +767,7 @@ module arith_rs #(
       save_res[u] |-> int'(eu_rs_idx_i[u]) < DEPTH);
     assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
       save_res[u] && int'(eu_rs_idx_i[u]) < DEPTH |->
-      curr_state[eu_rs_idx_i[u]] == ARITH_S_EX_WAIT ||
+      curr_state[eu_rs_idx_i[u]] inside {ARITH_S_EX_WAIT, ARITH_S_DISCARD} ||
       (curr_state[eu_rs_idx_i[u]] == ARITH_S_EX_REQ && dispatched[eu_rs_idx_i[u]]));
     for (genvar v = u + 1; v < NUM_UNITS; v++) begin : gen_distinct_completions
       assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)

@@ -23,71 +23,76 @@ module lsu_rob_precision_tb #(
   rob_entry_t [ISSUE_WIDTH-1:0] issue_data = '0;
   tag_t       [ISSUE_WIDTH-1:0] issue_tag;
   tag_t store_tag = '0, commit_tag;
-  logic store_clear, commit_valid, commit_ready = 1, cdb_valid = 0, cdb_ready;
+  logic [ROB_DEPTH-1:0]           pc_we;
+  logic [ROB_DEPTH-1:0][XLEN-1:0] pc_write, pc_q;
+  logic store_clear, commit_valid, commit_ready = 1, cdb_valid = 0, lookup_valid;
   commit_entry_t commit_data;
   cdb_t       cdb = '0;
   instr_t     instruction = '0;
   issue_eu_t  decoded_eu;
   eu_ctl_t decoded_ctl;
-  logic decoded_mem_crit, decoded_order_crit, decoded_rd_upd;
-  bit [ROB_DEPTH-1:0] live = '0, ready = '0, memory_critical = '0, faulted = '0;
-  except_code_t expected_code  [ROB_DEPTH];
+  issue_dispatch_t decoded_dispatch;
+  bit [ROB_DEPTH-1:0] live = '0, ready = '0;
+  commit_entry_t expected[ROB_DEPTH];
   int           sequence_number[ROB_DEPTH];
   int next_sequence = 0, next_tag = 0, retired[$], cycles = 0;
 
-  logic unused_commit_selected_head;
+  // Model the ordered port of the shared PC array independently of the scoreboard.
+  always_ff @(posedge clk) begin
+    for (int i = 0; i < ROB_DEPTH; i++) begin
+      if (pc_we[i]) pc_q[i] <= pc_write[i];
+    end
+  end
 
   rob #(
     .Len5Cfg(Cfg)
   ) u_rob (
+    .bb_i              ('0),
+    .issue_block_i     ('0),
+    .lookup_block_o    (),
+    .pending_o         (),
     .clk_i              (clk),
     .rst_ni             (rst_n),
     .flush_i            (flush),
-    .issue_valid_i      (issue_valid),
+    .issue_accept_i     (issue_valid & issue_ready),
     .issue_ready_o      (issue_ready),
     .issue_data_i       (issue_data),
     .issue_tail_idx_o   (issue_tag),
-    .issue_rs1_rob_idx_i('0),
-    .opfwd_rs1_valid_o  (),
-    .opfwd_rs1_ready_o  (),
-    .opfwd_rs1_value_o  (),
-    .issue_rs2_rob_idx_i('0),
-    .opfwd_rs2_valid_o  (),
-    .opfwd_rs2_ready_o  (),
-    .opfwd_rs2_value_o  (),
-    .issue_rs3_rob_idx_i('0),
-    .opfwd_rs3_valid_o  (),
-    .opfwd_rs3_ready_o  (),
-    .opfwd_rs3_value_o  (),
+    .issue_phys_i       ('0),
+    .pc_we_o            (pc_we),
+    .pc_write_o         (pc_write),
+    .comm_pc_i          (pc_q[commit_tag]),
+    .retire_i           (commit_valid && commit_ready),
+    .head_idx_o         (),
+    .comm_phys_o        (),
+    .lookup_idx_i       (cdb.rob_idx),
+    .lookup_valid_o     (lookup_valid),
+    .lookup_write_o     (),
+    .lookup_phys_o      (),
     .sb_mem_idx_i       (store_tag),
     .sb_mem_clear_o     (store_clear),
     .comm_valid_o       (commit_valid),
     .comm_ready_i       (commit_ready),
     .comm_data_o        (commit_data),
     .comm_idx_o         (commit_tag),
-    .branch_slot_i      ('0),
-    .issue_ras_checkpoint_i('0), .branch_ras_checkpoint_o(), .commit_ras_action_o(), .commit_ras_sp_o(),
-    .commit_ras_count_o(), .commit_ras_top_o(), .commit_ras_top_valid_o(),
-    .comm_selected_head_o(unused_commit_selected_head),
-    .cdb_valid_i        (cdb_valid),
-    .cdb_data_i         (cdb),
-    .cdb_ready_o        (cdb_ready)
+    .complete_i         (cdb_valid),
+    .complete_idx_i     (cdb.rob_idx),
+    .except_raised_i    (cdb.except_raised),
+    .except_code_i      (cdb.except_code),
+    .flags_i            (cdb.flags)
   );
+
   issue_decoder #(
     .Len5Cfg(Cfg)
   ) u_decoder (
     .instruction_i  (instruction),
     .assigned_eu_o  (decoded_eu),
-    .mem_crit_o     (decoded_mem_crit),
-    .order_crit_o   (decoded_order_crit),
-    .rd_upd_o       (decoded_rd_upd),
     .issue_type_o   (),
     .requires_fp_o  (),
     .required_priv_o(),
     .ecall_o        (),
-    .dispatch_o     (),
+    .dispatch_o     (decoded_dispatch),
     .except_code_o  (),
-    .skip_eu_o      (),
     .eu_ctl_o       (decoded_ctl),
     .rs1_sel_o      (),
     .rs2_sel_o      (),
@@ -100,8 +105,6 @@ module lsu_rob_precision_tb #(
     if (!rst_n || flush) begin
       live            = '0;
       ready           = '0;
-      memory_critical = '0;
-      faulted         = '0;
       next_tag        = 0;
     end else begin
       if (store_clear) begin
@@ -111,35 +114,44 @@ module lsu_rob_precision_tb #(
         assert (!live[i] || sequence_number[i] >= sequence_number[store_tag])
         else $fatal(1, "Store permission bypassed an older instruction");
       end
-      if (commit_valid && commit_ready) begin
+      if (cdb_valid) begin
+        assert (lookup_valid && live[cdb.rob_idx] && !ready[cdb.rob_idx])
+        else $fatal(1, "Completion names an empty or finished ROB entry");
+        ready[cdb.rob_idx] = 1;
+        if (cdb.except_raised || cdb.except_code == E_MISPREDICTION) begin
+          expected[cdb.rob_idx].result.exception_or_redirect = 1;
+          expected[cdb.rob_idx].result.payload.except_code   = cdb.except_code;
+        end else begin
+          expected[cdb.rob_idx].result.payload.flags = cdb.flags;
+        end
+      end
+      if (commit_valid) begin
         assert (live[commit_tag] && ready[commit_tag])
         else $fatal(1, "Unready or duplicate retirement");
-        assert (commit_data.result.except_raised == faulted[commit_tag] &&
-                (!faulted[commit_tag] || commit_data.result.except_code == expected_code[commit_tag]))
-        else $fatal(1, "Retirement changed exception identity");
+        assert (commit_data == expected[commit_tag])
+        else $fatal(1, "Retirement changed instruction metadata, exception, redirect or flags");
+      end
+      if (commit_valid && commit_ready) begin
         for (int i = 0; i < ROB_DEPTH; i++)
-        if (live[i] && sequence_number[i] < sequence_number[commit_tag] && memory_critical[i])
-          assert (ready[i] && !faulted[i])
-          else $fatal(1, "Younger retirement bypassed a pending/faulting memory operation");
+        assert (!live[i] || sequence_number[i] >= sequence_number[commit_tag])
+          else $fatal(1, "Younger retirement bypassed the ROB head");
         live[commit_tag] = 0;
         retired.push_back(int'(commit_tag));
-      end
-      if (cdb_valid && cdb_ready) begin
-        assert (live[cdb.rob_idx])
-        else $fatal(1, "Completion names an empty ROB entry");
-        ready[cdb.rob_idx]         = 1;
-        faulted[cdb.rob_idx]       = cdb.except_raised;
-        expected_code[cdb.rob_idx] = cdb.except_code;
       end
       for (int k = 0; k < ISSUE_WIDTH; k++)
       if (issue_valid[k] && issue_ready[k]) begin
         assert (int'(issue_tag[k]) == next_tag && !live[issue_tag[k]])
         else $fatal(1, "ROB allocation wrap/overwrite");
-        live[issue_tag[k]]            = 1;
-        ready[issue_tag[k]]           = issue_data[k].res_ready;
-        memory_critical[issue_tag[k]] = issue_data[k].mem_crit;
-        faulted[issue_tag[k]]         = issue_data[k].except_raised;
-        expected_code[issue_tag[k]]   = issue_data[k].except_code;
+        live[issue_tag[k]]          = 1;
+        ready[issue_tag[k]]         = issue_data[k].res_ready;
+        expected[issue_tag[k]]      = '{
+            instr_pc: issue_data[k].instr_pc,
+            rd_idx: issue_data[k].rd_idx,
+            comm_type: issue_data[k].comm_type,
+            rd_upd: issue_data[k].rd_upd,
+            rd_fp: issue_data[k].rd_fp,
+            result: issue_data[k].result
+        };
         sequence_number[issue_tag[k]] = next_sequence++;
         next_tag                      = next_tag + 1 == ROB_DEPTH ? 0 : next_tag + 1;
       end
@@ -152,11 +164,11 @@ module lsu_rob_precision_tb #(
 
   function automatic rob_entry_t alu_entry(bit result_ready, int destination);
     rob_entry_t entry = '0;
-    entry.instruction.raw = 32'h00100093;
-    entry.res_ready       = result_ready;
-    entry.rd_upd          = 1;
-    entry.rd_idx          = REG_IDX_LEN'(destination);
-    entry.except_code     = E_UNKNOWN;
+    entry.instr_pc  = 64'hfedc_ba98_0000_0000 + 64'(destination * 4);
+    entry.rd_idx    = REG_IDX_LEN'(destination);
+    entry.comm_type = COMM_TYPE_INT_RF;
+    entry.res_ready = result_ready;
+    entry.rd_upd    = 1;
     return entry;
   endfunction
 
@@ -184,15 +196,17 @@ module lsu_rob_precision_tb #(
     end
     instruction.raw = raw;
     #1;
-    assert (decoded_eu == EU_LSU && decoded_mem_crit && decoded_ctl.lsu == expected_operation)
-    else $fatal(1, "Decoder omitted memory exception barrier for %08x", raw);
-    entry             = '0;
-    entry.instruction = instruction;
-    entry.mem_crit    = decoded_mem_crit;
-    entry.order_crit  = decoded_order_crit;
-    entry.rd_upd      = decoded_rd_upd;
-    entry.rd_idx      = 1;
-    entry.except_code = E_UNKNOWN;
+    assert (decoded_eu == EU_LSU && decoded_ctl.lsu == expected_operation)
+    else $fatal(1, "Incorrect memory operation for %08x", raw);
+    assert (decoded_dispatch.int_rd_write == (!store && !raw[2] && |raw[11:7]) &&
+            decoded_dispatch.fp_rd_write == (!store && raw[2]))
+    else $fatal(1, "Incorrect memory destination for %08x", raw);
+    entry           = '0;
+    entry.instr_pc  = 64'h8000_aaaa_0000_1234;
+    entry.rd_idx    = instruction.r.rd;
+    entry.comm_type = store ? COMM_TYPE_STORE : COMM_TYPE_LOAD;
+    entry.rd_upd    = decoded_dispatch.int_rd_write || decoded_dispatch.fp_rd_write;
+    entry.rd_fp     = decoded_dispatch.fp_rd_write;
   endtask
 
   task automatic allocate(input rob_entry_t entry, output tag_t tag);
@@ -207,13 +221,14 @@ module lsu_rob_precision_tb #(
   endtask
 
   task automatic complete(input tag_t tag, input bit fault = 0,
-                          input except_code_t code = E_UNKNOWN);
+                          input except_code_t code = E_UNKNOWN, input logic [FLAGS_LEN-1:0] flags = '0);
     cdb_valid         = 1;
     cdb               = '0;
     cdb.rob_idx       = tag;
     cdb.res_value     = 64'h1234;
     cdb.except_raised = fault;
     cdb.except_code   = code;
+    cdb.flags.raw     = flags;
     tick();
     cdb_valid = 0;
   endtask
@@ -257,6 +272,9 @@ module lsu_rob_precision_tb #(
       decode_memory(32'h00310027 | (32'(width) << 12), 1, entry);
     end
 
+    decode_memory(32'h00013003, 0, entry);  // LD x0,0(x2)
+    decode_memory(32'h00013007, 0, entry);  // FLD f0,0(x2)
+
     for (int kind = 0; kind < 4; kind++) begin
       unique case (kind)
         0: decode_memory(32'h00013083, 0, memory_entry);  // LD
@@ -277,7 +295,7 @@ module lsu_rob_precision_tb #(
         if (fault != 0) begin
           repeat (ROB_DEPTH + 3) begin
             tick();
-            assert (retired.size() == 0 && commit_valid && commit_tag == memory_tag && commit_data.result.except_raised)
+            assert (retired.size() == 0 && commit_valid && commit_tag == memory_tag && commit_data.result.exception_or_redirect)
             else $fatal(1, "Memory fault lost precision under result backpressure");
           end
         end else begin
@@ -287,7 +305,27 @@ module lsu_rob_precision_tb #(
       end
     end
 
-    // Two out-of-order retirements leave holes between the head and a store.
+    // Identical payload bits can mean FP flags or a branch redirect. Check
+    // both the bypass at completion and the saved result under backpressure.
+    for (int redirect = 0; redirect < 2; redirect++) begin
+      clear_pipeline();
+      entry           = alu_entry(0, 6);
+      entry.comm_type = redirect == 0 ? COMM_TYPE_FP : COMM_TYPE_JUMP;
+      entry.rd_fp     = redirect == 0;
+      commit_ready    = 0;
+      allocate(entry, tag);
+      if (redirect == 0) complete(tag, 0, E_UNKNOWN, E_MISPREDICTION);
+      else complete(tag, 0, E_MISPREDICTION, '0);
+      repeat (3) begin
+        tick();
+        assert (commit_valid && commit_data.result.exception_or_redirect == (redirect != 0) &&
+                commit_data.result.payload == E_MISPREDICTION)
+        else $fatal(1, "Ambiguous flags/redirect payload");
+      end
+      drain(1);
+    end
+
+    // Two completed instructions wait between the stalled head and a store.
     clear_pipeline();
     allocate(alu_entry(0, 4), older_tag);
     allocate(alu_entry(1, 5), tag);
@@ -300,12 +338,12 @@ module lsu_rob_precision_tb #(
       assert (!store_clear)
       else $fatal(1, "Younger store authorized before head retired");
     end
-    assert (retired.size() == 2)
-    else $fatal(1, "Did not exercise out-of-order ROB holes");
+    assert (retired.size() == 0)
+    else $fatal(1, "Retirement bypassed a pending ALU");
     complete(older_tag);
     for (int tries = 0; tries < ROB_DEPTH && !store_clear; tries++) tick();
     assert (store_clear && retired.size() == 3)
-    else $fatal(1, "Head store permission stalled after ROB holes");
+    else $fatal(1, "Head store permission stalled after ordered retirement");
     complete(memory_tag);
     drain(4);
 

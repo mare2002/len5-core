@@ -15,7 +15,7 @@ from statistics import fmean, stdev
 from tempfile import NamedTemporaryFile
 
 from .config import (BLOCK_PRF, BRANCH_FORWARDING_ARCHITECTURES, BRANCH_FORWARDING_SUFFIX, DEFAULT_ARCHITECTURES,
-                     IDEAL, IDEAL_OOO, SEPARATE_ARCHITECTURES, UNIFIED_ARCHITECTURES,
+                     IDEAL, IDEAL_OOO, RTL_BLOCK, SEPARATE_ARCHITECTURES, UNIFIED_ARCHITECTURES,
                      UNIFIED_SUFFIX, VARIANT_SEPARATOR, backend_name, configure, fixed, frontend_variant, overlay,
                      variant_config)
 from .instruction import Instruction
@@ -32,6 +32,7 @@ SEPARATE_PAIRS = ((LEN5, NORMAL), (BLOCKS, LEN5), (BLOCKS, NORMAL),
 UNIFIED_PAIRS = tuple((name + UNIFIED_SUFFIX, name) for name in SEPARATE_ARCHITECTURES)
 BRANCH_FORWARDING_PAIRS = tuple(zip(BRANCH_FORWARDING_ARCHITECTURES, UNIFIED_ARCHITECTURES))
 PAIRS = (*SEPARATE_PAIRS, (BLOCK_PRF, BLOCKS), (BLOCK_PRF, LEN5), (BLOCK_PRF, NORMAL),
+         (RTL_BLOCK, BLOCK_PRF), (RTL_BLOCK, BLOCKS), (RTL_BLOCK, LEN5), (RTL_BLOCK, NORMAL),
          *((arch + UNIFIED_SUFFIX, baseline + UNIFIED_SUFFIX) for arch, baseline in SEPARATE_PAIRS),
          *UNIFIED_PAIRS,
          *((arch + BRANCH_FORWARDING_SUFFIX, baseline + BRANCH_FORWARDING_SUFFIX)

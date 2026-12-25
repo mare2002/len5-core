@@ -29,6 +29,11 @@ def main():
     common = [args.verilator, "--lint-only", "--timing", "--assert", "-Wno-fatal", "-Werror-IMPLICIT", "-Werror-LATCH",
               "-Werror-UNOPTFLAT", "-Werror-MULTIDRIVEN", "-f", str(manifest)]
     cases = [("default", {})]
+    cases.append(("minimum-prf", dict(PHYS_REGS=64)))
+    cases.append(("ordered-merge-disabled", dict(BB_MERGE_MODE=2)))
+    for mode in (0, 1, 2):
+        cases.append((f"blocks-{mode}", dict(BB_COMMIT_EN=1, BB_MERGE_MODE=mode, ISSUE_WIDTH=4,
+                                              BU_EX_RR_ARBITER=mode & 1, BU_CDB_RR_ARBITER=mode >> 1)))
     cases.append(("lsu-depth-one", dict(LDBUFF_DEPTH=1, STBUFF_DEPTH=1)))
     cases.append(("lsu-address-prio", dict(LDBUFF_RR_ARBITER=0)))
     cases.append(("lsu-address-rr", dict(LDBUFF_RR_ARBITER=1)))
@@ -115,17 +120,29 @@ def main():
                 raise SystemExit(f"FAIL validation {case}: see {log_path}")
             print(f"PASS rejected {case}", flush=True)
 
-    for field in ("LDBUFF_DEPTH", "STBUFF_DEPTH"):
-        for depth in (0, 3, 6):
+    for field, depths, diagnostic in (
+        ("LDBUFF_DEPTH", (0, 3, 6), "must be a positive power of two"),
+        ("STBUFF_DEPTH", (0, 3, 6), "must be a positive power of two"),
+        ("PHYS_REGS", (63,), "must be at least 64"),
+        ("BB_DEPTH", (0, 1), "must be at least two"),
+        ("BB_MAX_INSTR", (0,), "must be positive"),
+        ("BB_MAX_STORES", (0, 9), "must be in [1, BB_MAX_INSTR]"),
+        ("BB_MERGE_MODE", (3,), "must be 0, 1 or 2"),
+        ("CHECKPOINT_DEPTH", (0,), "must be positive"),
+        ("ROB_DEPTH", (1, 6), "must be a power of two greater than ISSUE_WIDTH"),
+    ):
+        for depth in depths:
             case = f"invalid-{field}-{depth}"
             cmd = [args.fusesoc, "--cores-root=.", "run", "--no-export", "--target=checkbuild",
                    "--setup", "--build", "--build-root", str(build / case), "polito:len5:len5",
                    f"--{field}={depth}"]
+            if field.startswith("BB_"):
+                cmd.append("--BB_COMMIT_EN=1")
             log_path = build / (case + ".log")
             with log_path.open("w") as log:
                 result = subprocess.run(["timeout", "-k", "5s", "60s", *cmd], cwd=ROOT, env=env,
                                         stdout=log, stderr=subprocess.STDOUT)
-            if result.returncode == 0 or f"{field} must be a positive power of two" not in log_path.read_text():
+            if result.returncode == 0 or f"{field} {diagnostic}" not in log_path.read_text():
                 raise SystemExit(f"FAIL validation {case}: see {log_path}")
             print(f"PASS rejected {field}={depth}", flush=True)
 

@@ -11,12 +11,10 @@ filesets:
     depend:
       - polito:len5:packages
     files:
-      - expipe/register-file/int_regstat.sv
-      - expipe/register-file/int_rf.sv
+      - expipe/register-file/physical_reg_file.sv
+      - expipe/register-file/physical_reg_status.sv
+      - expipe/register-file/rename_map.sv
       - expipe/register-file/csrs.sv
-      # floating point register file
-      - expipe/register-file/fp_regstat.sv
-      - expipe/register-file/fp_rf.sv
     file_type: systemVerilogSource
 
   cdb-rtl:
@@ -34,7 +32,9 @@ filesets:
     files:
       - expipe/commit-unit/commit_decoder.sv
       - expipe/commit-unit/operand_forwarding.sv
+      - expipe/commit-unit/block_table.sv
       - expipe/commit-unit/commit_stage.sv
+      - expipe/commit-unit/branch_checkpoints.sv
       - expipe/commit-unit/rob.sv
       - expipe/branch_training_queue.sv
       - expipe/commit-unit/commit_cu.sv
@@ -48,6 +48,7 @@ filesets:
     files:
       - expipe/exec-units/alu_unit.sv
       - expipe/exec-units/alu.sv
+      - expipe/exec-units/arith_result.sv
       - expipe/exec-units/arith_rs.sv
       - expipe/exec-units/branch_cu.sv
       - expipe/exec-units/branch_rs.sv
@@ -85,6 +86,7 @@ filesets:
       - expipe/load-store-unit/load_buffer.sv
       - expipe/load-store-unit/store_buffer.sv
       - expipe/load-store-unit/load_store_unit.sv
+      - expipe/commit-unit/bb_trace.svh: {is_include_file: true}
       - expipe/backend.sv
     file_type: systemVerilogSource
 

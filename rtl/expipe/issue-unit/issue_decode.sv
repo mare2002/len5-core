@@ -123,14 +123,11 @@ module issue_decode #(
   // ------------------
   for (genvar i = 0; i < Len5Cfg.LEN5_MULTIPLE_ISSUES; i++) begin : gen_decoders
     // Instruction data
-    logic [REG_IDX_LEN-1:0] instr_rs1_idx, instr_rs2_idx, instr_rs3_idx, instr_rd_idx;
-    logic         [FUNCT3_LEN-1:0] instr_frm;
     logic         [      XLEN-1:0] instr_imm_i_value;
     logic         [      XLEN-1:0] instr_imm_s_value;
     logic         [      XLEN-1:0] instr_imm_b_value;
     logic         [      XLEN-1:0] instr_imm_u_value;
     logic         [      XLEN-1:0] instr_imm_j_value;
-    logic         [      XLEN-1:0] instr_imm_rs1_value;  // for CSR immediate instr.
     logic         [      XLEN-1:0] imm_value;  // selected immediate
     logic         [      XLEN-1:0] curr_pc;
 
@@ -153,23 +150,16 @@ module issue_decode #(
       .issue_type_o   (id_issue_type),
       .dispatch_o     (decoded_data.instr[i].dispatch),
       .except_code_o  (id_except_code),
-      .skip_eu_o      (decoded_data.instr[i].skip_eu),
       .assigned_eu_o  (assigned_eu[i]),
       .eu_ctl_o       (id_eu_ctl),
-      .mem_crit_o     (decoded_data.instr[i].mem_crit),
-      .order_crit_o   (decoded_data.instr[i].order_crit),
       .rs1_sel_o      (decoded_data.instr[i].rs1_sel),
       .rs2_sel_o      (decoded_data.instr[i].rs2_sel),
       .rs3_sel_o      (decoded_data.instr[i].rs3_sel),
-      .rd_upd_o       (decoded_data.instr[i].rd_upd),
       .imm_format_o   (id_imm_format)
     );
 
     // Instruction field extraction
     // ----------------------------
-    assign instr_rs1_idx = input_data.instr[i].instruction.r.rs1;
-    assign instr_rs2_idx = input_data.instr[i].instruction.r.rs2;
-    assign instr_rd_idx = input_data.instr[i].instruction.r.rd;
     assign instr_imm_i_value = {
       {52{input_data.instr[i].instruction.i.imm11[31]}}, input_data.instr[i].instruction.i.imm11
     };
@@ -199,25 +189,16 @@ module issue_decode #(
       input_data.instr[i].instruction.j.imm10,
       1'b0
     };
-    assign instr_imm_rs1_value = {59'h0, input_data.instr[i].instruction.r.rs1};
-
-    // RV64F-RV64D
-    // rounding mode
-    assign instr_frm = input_data.instr[i].instruction.r4.funct3;
-
-    // rs3 idx, R4 format
-    assign instr_rs3_idx = input_data.instr[i].instruction.r4.rs3;
 
     // Immediate MUX
     // -------------
     always_comb begin : imm_mux
       unique case (id_imm_format)
-        IMM_TYPE_S:   imm_value = instr_imm_s_value;
-        IMM_TYPE_B:   imm_value = instr_imm_b_value;
-        IMM_TYPE_U:   imm_value = instr_imm_u_value;
-        IMM_TYPE_J:   imm_value = instr_imm_j_value;
-        IMM_TYPE_RS1: imm_value = instr_imm_rs1_value;
-        default:      imm_value = instr_imm_i_value;
+        IMM_TYPE_S: imm_value = instr_imm_s_value;
+        IMM_TYPE_B: imm_value = instr_imm_b_value;
+        IMM_TYPE_U: imm_value = instr_imm_u_value;
+        IMM_TYPE_J: imm_value = instr_imm_j_value;
+        default:    imm_value = instr_imm_i_value;
       endcase
     end
 
@@ -241,19 +222,14 @@ module issue_decode #(
 
     assign decoded_data.instr[i].curr_pc = curr_pc;
     assign decoded_data.instr[i].instr = input_data.instr[i].instruction;
-    assign decoded_data.instr[i].rs1_idx = instr_rs1_idx;
-    assign decoded_data.instr[i].rs2_idx = instr_rs2_idx;
-    assign decoded_data.instr[i].rs3_idx = instr_rs3_idx;
     assign decoded_data.instr[i].imm_value =
         assigned_eu[i] == EU_BRANCH_UNIT &&
         id_eu_ctl.bu inside {BU_JALR, BU_RET} ?
         {input_data.pred.indirect_target, {ILEN_BIT_SUFF{1'b0}}} : imm_value;
-    assign decoded_data.instr[i].rd_idx = instr_rd_idx;
     assign decoded_data.instr[i].pred_taken = input_data.pred.taken[i];
     assign decoded_data.instr[i].except_raised = input_data.instr[i].except_raised ||
         (id_issue_type == ISSUE_TYPE_EXCEPT);
     assign decoded_data.instr[i].except_code    = (input_data.instr[i].except_raised) ? input_data.instr[i].except_code : id_except_code;
-    assign decoded_data.instr[i].frm = instr_frm;
   end
 
   // ---------------------

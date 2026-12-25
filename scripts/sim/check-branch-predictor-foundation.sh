@@ -45,8 +45,8 @@ run fetch_path_tb -Wno-ALWCOMBORDER -Wno-UNOPTFLAT "${pkg[@]}" \
 run commit_effect_tb -Wno-PINMISSING rtl/vendor/pulp-common-cells/src/cf_math_pkg.sv \
   rtl/packages/util_pkg.sv "${pkg[@]}" rtl/packages/csr_pkg.sv rtl/packages/expipe_pkg.sv \
   rtl/vendor/pulp-common-cells/src/lzc.sv \
-  rtl/common/{modn_counter,modn_counter_special,spill_cell_ext_cu,spill_cell_ext}.sv \
-  rtl/expipe/commit-unit/{rob,commit_cu,commit_decoder,operand_forwarding,commit_stage}.sv \
+  rtl/common/{prio_enc,prio_enc_multi,modn_counter,modn_counter_special,spill_cell_ext_cu,spill_cell_ext}.sv \
+  rtl/expipe/commit-unit/{rob,commit_cu,commit_decoder,branch_checkpoints,commit_stage}.sv \
   rtl/expipe/branch_training_queue.sv \
   "$predictor"/{bp_history_ring,bp_ras}.sv "$tb/commit_effect_tb.sv"
 run branch_training_queue_tb "${pkg[@]}" rtl/vendor/pulp-common-cells/src/{cf_math_pkg,lzc}.sv \
@@ -76,5 +76,5 @@ run bp_direction_table_tb tb/memory/sram_1r1w.sv \
 run branch_result_ownership_tb rtl/vendor/pulp-common-cells/src/cf_math_pkg.sv \
   rtl/packages/util_pkg.sv "${pkg[@]}" rtl/packages/{csr_pkg,expipe_pkg}.sv \
   rtl/vendor/pulp-common-cells/src/lzc.sv \
-  rtl/common/{modn_counter,rs_alloc_fifo,spill_cell_flush_cu,spill_cell_flush}.sv \
+  rtl/common/{prio_enc,prio_enc_multi,rr_arbiter,cdb_operand,rs_alloc_fifo,spill_cell_flush_cu,spill_cell_flush}.sv \
   rtl/expipe/exec-units/{branch_cu,branch_rs,branch_unit}.sv "$tb/branch_result_ownership_tb.sv"

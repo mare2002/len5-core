@@ -1,205 +1,351 @@
 `include "len5_typedef.svh"
 // SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
 module cdb_sources_case #(
-  parameter int unsigned MAX_EU_N = 6
+  parameter int unsigned Scenario = 0
 ) (
-  output logic done = 0
+  output logic done_o = 1'b0
 );
   import len5_config_pkg::*;
-  import len5_pkg::*;
   import expipe_pkg::*;
 
-  function automatic len5_cfg configuration();
-    len5_user_cfg_t cfg = DEFAULT_LEN5_USER_CFG;
-    cfg.MAX_EU_N = MAX_EU_N;
-    return build_config(cfg);
+  // Independently specified rows, low byte first. The reference expands
+  // these bytes into flat producer indices before it sees any requests.
+  function automatic cdb_rows_t topology();
+    cdb_rows_t rows;
+
+    rows    = '0;
+    rows[0] = 64'h060504;
+    rows[1] = 64'h0c02;
+    rows[2] = 64'h011403;
+    rows[3] = 64'h1c07;
+
+    case (Scenario)
+      0, 1: rows = 512'h07060504030201;
+      2: rows = 512'h07010c02_00000000_03060504;
+      3: rows[0] = 64'h060504;
+      4: rows[0] = 64'h050406;
+      5: begin
+        rows[0] = 64'h0504;
+        rows[3] = 64'h1c0607;
+      end
+      6: begin
+        rows[1] = 64'h02;
+        rows[2] = 64'h010c03;
+        rows[3] = 64'h07;
+      end
+      7: begin
+        rows[0] = 64'h0605;
+        rows[1] = 64'h0402;
+        rows[2] = 64'h0103;
+        rows[3] = 64'h0c07;
+      end
+      8: begin
+        rows[0] = 64'h06050c;
+        rows[1] = 64'h02;
+        rows[2] = 64'h010403;
+        rows[3] = 64'h07;
+      end
+      9: begin
+        // A=ALU and B=MUL. The two local ports have opposite priority.
+        rows[0] = 64'h0504;
+        rows[1] = 64'h0c0d;
+        rows[2] = 64'h0706030201;
+        rows[3] = '0;
+      end
+      10: begin
+        // One local hole and two ALU ports competing for the same row.
+        rows[0] = 64'h06053c14;
+        rows[1] = 64'h02;
+        rows[2] = 64'h0103;
+        rows[3] = 64'h07;
+      end
+      11: begin
+        rows[4] = 64'h24;
+        rows[5] = 64'h2c;
+        rows[6] = 64'h34;
+        rows[7] = 64'h3c;
+      end
+      default: rows = '0;
+    endcase
+
+    return rows;
   endfunction
+
+  localparam cdb_rows_t Rows = topology();
+
+  function automatic len5_cfg configuration();
+    len5_user_cfg_t user_cfg;
+
+    user_cfg = DEFAULT_LEN5_USER_CFG;
+    user_cfg.MAX_EU_N = Scenario == 0 ? 6 : 8;
+    user_cfg.ISSUE_WIDTH = Scenario == 11 ? 8 : 4;
+    user_cfg.ALU_NUM_UNITS = Scenario == 11 ? 8 : 4;
+    user_cfg.MULT_NUM_UNITS = Scenario == 9 ? 2 : 1;
+    user_cfg.ROB_DEPTH = 64;
+
+    case (Scenario)
+      0, 1: user_cfg.NUM_CDB = 1;
+      2: user_cfg.NUM_CDB = 2;
+      11: user_cfg.NUM_CDB = 8;
+      default: user_cfg.NUM_CDB = 4;
+    endcase
+
+    if (Scenario >= 4 && Scenario <= 10) user_cfg.CDB_ROWS = Rows;
+
+    return build_config(user_cfg);
+  endfunction
+
   localparam len5_cfg Cfg = configuration();
+  localparam int unsigned Channels = Cfg.NUM_CDB;
+  localparam int unsigned Inputs = Cfg.CDB_PORTS * CDB_SOURCE_COUNT;
   typedef `LEN5_CDB_DATA_T(Cfg) result_t;
   typedef `LEN5_ROB_IDX_T(Cfg) tag_t;
 
-  logic clk = 0, rst_n = 0, flush = 0, rob_ready = 1;
-  logic [CDB_SOURCE_COUNT-1:0] valid = '0, ready;
-  result_t [CDB_SOURCE_COUNT-1:0] payload = '0;
-  logic result_valid;
-  result_t result;
-  int offered[CDB_SOURCE_COUNT] = '{default: 0};
-  int accepted[CDB_SOURCE_COUNT] = '{default: 0};
-  int cancelled[CDB_SOURCE_COUNT] = '{default: 0};
-  int next_serial = 1, cycles = 0, stalled_cycles = 0;
+  logic clk = 0, rst_n = 0, flush = 0;
+  logic [Inputs-1:0] request, accept, present;
+  result_t [Inputs-1:0] payload;
+  logic [Channels-1:0] valid, ready;
+  result_t [Channels-1:0] result;
 
-  cdb #(.Len5Cfg(Cfg)) dut (
-    .clk_i(clk), .rst_ni(rst_n), .flush_i(flush),
-    .max_prio_valid_i(valid[CDB_STORE_BUFFER]), .max_prio_ready_o(ready[CDB_STORE_BUFFER]),
-    .max_prio_data_i(payload[CDB_STORE_BUFFER]),
-    .rs_valid_i(valid[CDB_SOURCE_COUNT-1:1]), .rs_ready_o(ready[CDB_SOURCE_COUNT-1:1]),
-    .rs_data_i(payload[CDB_SOURCE_COUNT-1:1]),
-    .rob_ready_i(rob_ready), .valid_o(result_valid), .data_o(result)
+  cdb #(
+    .Len5Cfg(Cfg)
+  ) dut (
+    .clk_i      (clk),
+    .rst_ni     (rst_n),
+    .flush_i    (flush),
+    .rs_valid_i (request),
+    .rs_ready_o (accept),
+    .rs_data_i  (payload),
+    .rob_ready_i(ready),
+    .valid_o    (valid),
+    .data_o     (result)
   );
 
-  task automatic offer(input cdb_source_t source);
-    assert (!valid[source]) else $fatal(1, "Test replaced an unserved CDB source");
-    payload[source] = '0;
-    payload[source].rob_idx = tag_t'(next_serial);
-    payload[source].res_value = 64'hcdb0000000000000 | (64'(next_serial) << 8) | 64'(source);
-    payload[source].except_raised = next_serial[0];
-    payload[source].except_code = next_serial[0] ? E_ST_ACCESS_FAULT : E_UNKNOWN;
-    payload[source].flags.raw = next_serial[0] ? '1 : '0;
-    valid[source] = 1;
-    offered[source]++;
-    next_serial++;
-  endtask
-
-  task automatic tick;
-    logic [CDB_SOURCE_COUNT-1:0] transfer;
-    int selected;
-    #5;
-    transfer = '0;
-    selected = -1;
-    if (rst_n && !flush) begin
-      // The existing maximum-priority input is always ready; use it only with a ready ROB.
-      assert (!valid[CDB_STORE_BUFFER] || rob_ready) else $fatal(1, "Invalid store backpressure fixture");
-      assert ($onehot0(ready[CDB_SOURCE_COUNT-1:1])) else $fatal(1, "Multiple low-priority sources notified");
-      assert (result_valid == (|valid)) else $fatal(1, "Pending CDB result disappeared or became phantom");
-      if (result_valid) begin
-        for (int source = 0; source < CDB_SOURCE_COUNT; source++)
-          if (valid[source] && result === payload[source]) begin
-            assert (selected == -1) else $fatal(1, "Ambiguous result fixture");
-            selected = source;
-          end
-        assert (selected >= 0) else $fatal(1, "CDB result data/tag/exception/flags do not match a pending source");
-        if (valid[CDB_STORE_BUFFER]) begin
-          assert (selected == int'(CDB_STORE_BUFFER) && ready[CDB_SOURCE_COUNT-1:1] == '0)
-          else $fatal(1, "Store did not preempt low-priority sources");
+  for (genvar k = 0; k < Channels; k++) begin : gen_channel
+    for (genvar r = 0; r < CDB_RANKS; r++) begin : gen_rank
+      if (Rows[k][r] == 0) begin : gen_padding
+        always @(posedge clk) begin
+          assert (!dut.gen_channel[k].request[r] && !dut.gen_channel[k].accept[r]);
+          assert (dut.gen_channel[k].payload[r] == '0);
         end
       end
-      if (rob_ready) begin
-        transfer = valid & ready;
-        assert ($countones(transfer) == int'(result_valid)) else $fatal(1, "CDB acceptance was duplicated or dropped");
-        if (result_valid)
-          assert (transfer == (CDB_SOURCE_COUNT'(1) << selected)) else $fatal(1, "CDB notified a different source than its output");
-      end else begin
-        assert ((valid & ready) == '0 && ready[CDB_SOURCE_COUNT-1:1] == '0)
-        else $fatal(1, "Low-priority source consumed while ROB was stalled");
-        if (|valid) stalled_cycles++;
-      end
     end
-    clk = 1;
-    #1;
-    if (!rst_n || flush) begin
-      for (int source = 0; source < CDB_SOURCE_COUNT; source++)
-        if (valid[source]) cancelled[source]++;
-      valid = '0;
-    end else begin
-      for (int source = 0; source < CDB_SOURCE_COUNT; source++)
-        if (transfer[source]) accepted[source]++;
-      valid &= ~transfer;
-    end
-    #4;
-    clk = 0;
-    cycles++;
-  endtask
+  end
 
-  task automatic drain;
-    rob_ready = 1;
-    for (int tries = 0; tries < 3 * CDB_SOURCE_COUNT && valid != '0; tries++) tick();
-    assert (valid == '0) else $fatal(1, "Held CDB source never accepted");
-    tick();
-    assert (!result_valid && ready[CDB_SOURCE_COUNT-1:1] == '0)
-    else $fatal(1, "Drained CDB retained a stale source");
-  endtask
+  initial begin : scoreboard
+    cdb_masks_t outputs, destinations;
+    int source[Channels][CDB_RANKS];
+    int held[Channels], selected[Channels];
+    result_t previous[Channels];
+    int accepted[Inputs], cancelled[Inputs], offered[Inputs];
+    int n, trials, sequence_no, stalls, replacements, independent, four_wide, denied;
+    logic [Inputs-1:0] expected, pending;
+    logic [31:0] random_state;
+    int in_row[Inputs];
 
-  initial begin
-    int before_load;
     assert (CDB_SOURCE_COUNT == 7 && int'(CDB_STORE_BUFFER) == 0 && int'(CDB_LOAD_BUFFER) == 1 &&
             int'(CDB_BRANCH_UNIT) == 2 && int'(CDB_INT_ALU) == 3 && int'(CDB_INT_MULT) == 4 &&
-            int'(CDB_INT_DIV) == 5 && int'(CDB_FPU) == 6)
-    else $fatal(1, "CDB source identities changed");
-    assert ($bits(dut.rs_valid_i) == CDB_SOURCE_COUNT - 1 &&
-            $bits(dut.u_cdb_arbiter.valid_i) == CDB_SOURCE_COUNT - 1)
-    else $fatal(1, "CDB source dimension depends on dispatch-unit rows");
-    repeat (2) tick();
-    rst_n = 1;
-    tick();
+            int'(CDB_INT_DIV) == 5 && int'(CDB_FPU) == 6);
+    assert (Cfg.CDB_ROWS == Rows) else $fatal(1, "Topology %0d did not elaborate correctly", Scenario);
 
-    // Every source travels through its actual port, including the highest source index.
-    for (int source = 0; source < CDB_SOURCE_COUNT; source++) begin
-      offer(cdb_source_t'(source));
-      tick();
-      assert (!valid[source] && accepted[source] == 1) else $fatal(1, "Single-source identity was not accepted");
-      drain();
+    outputs = '0;
+    destinations = '0;
+    present = '0;
+    n = 0;
+    held = '{default: -1};
+    accepted = '{default: 0};
+    cancelled = '{default: 0};
+    offered = '{default: 0};
+
+    for (int k = 0; k < Channels; k++) begin
+      for (int r = 0; r < CDB_RANKS; r++) begin
+        int code, station, port_idx;
+        code = int'(Rows[k][r]);
+        station = (code % 8) - 1;
+        port_idx = code / 8;
+        source[k][r] = station + 7 * port_idx;
+
+        if (code != 0) begin
+          outputs[station][port_idx] = 1;
+          destinations[station][k] = 1;
+          present[source[k][r]] = 1;
+          in_row[n] = source[k][r];
+          n++;
+        end
+      end
     end
 
-    // Simultaneously pending stores and loads use separate source identities.
-    before_load = accepted[CDB_LOAD_BUFFER];
-    offer(CDB_LOAD_BUFFER);
-    offer(CDB_STORE_BUFFER);
-    tick();
-    assert (!valid[CDB_STORE_BUFFER] && valid[CDB_LOAD_BUFFER] && accepted[CDB_LOAD_BUFFER] == before_load)
-    else $fatal(1, "Store acceptance lost the simultaneously pending load");
-    tick();
-    assert (!valid[CDB_LOAD_BUFFER] && accepted[CDB_LOAD_BUFFER] == before_load + 1);
-    drain();
+    assert (outputs == Cfg.CDB_OUTPUTS && destinations == Cfg.CDB_MASK);
+    trials = 1 << n;
+    random_state = 32'h6c656e35 + Scenario;
+    stalls = 0;
+    independent = 0;
+    replacements = 0;
+    four_wide = 0;
+    sequence_no = 0;
+    denied = 0;
+    pending = '0;
+    payload = '0;
 
-    // A renewed load waits behind the remainder of the current low-priority batch.
-    for (int source = 1; source < CDB_SOURCE_COUNT; source++) offer(cdb_source_t'(source));
-    tick();
-    assert (!valid[CDB_LOAD_BUFFER]) else $fatal(1, "Load is not in the low-priority source group");
-    offer(CDB_LOAD_BUFFER);
-    before_load = accepted[CDB_LOAD_BUFFER];
-    for (int source = 2; source < CDB_SOURCE_COUNT; source++) begin
-      tick();
-      assert (!valid[source] && valid[CDB_LOAD_BUFFER] && accepted[CDB_LOAD_BUFFER] == before_load)
-      else $fatal(1, "New load bypassed an unserved source in the current batch");
+    // Enumerate all active request combinations. During the second pass,
+    // sources hold all losing transactions through randomized stalls.
+    for (int cycle = -1; cycle < trials + 1032; cycle++) begin
+      rst_n = cycle != -1 && cycle != trials + 256;
+      flush = cycle == trials + 640;
+      ready = '1;
+      request = ~present;
+
+      if (cycle < trials) begin
+        for (int p = 0; p < n; p++) request[in_row[p]] = cycle[p];
+      end else begin
+        request |= pending;
+        random_state = {random_state[30:0], random_state[31] ^ random_state[21] ^ random_state[1] ^ random_state[0]};
+
+        if (cycle < trials + 1024) begin
+          ready = Channels'(random_state);
+          for (int p = 0; p < n; p++) request[in_row[p]] |= random_state[p+8];
+
+          // Hold rank one, offer rank zero, then kill and immediately
+          // replace the held request while rank zero is still requesting.
+          case (cycle - trials)
+            0, 3: begin
+              request = '0;
+              request[source[0][1]] = 1;
+              ready[0] = 0;
+            end
+            1, 4: begin
+              request = '0;
+              request[source[0][1]] = 1;
+              request[source[0][0]] = 1;
+              ready[0] = 0;
+            end
+            2, 5: begin
+              request = pending;
+              ready = '1;
+              if (cycle == trials + 5) begin
+                pending[source[0][1]] = 0;
+                cancelled[source[0][1]]++;
+              end
+            end
+            default: begin end
+          endcase
+
+          // A renewed rank zero can deny rank one indefinitely. Adjacent
+          // idle channels cannot rescue the lower-priority transaction.
+          if (cycle >= trials + 6 && cycle < trials + 39) begin
+            request = '0;
+            request[source[0][1]] = 1;
+            request[source[0][0]] = cycle != trials + 38;
+            ready = '1;
+          end
+        end
+      end
+
+      for (int p = 0; p < Inputs; p++) begin
+        if (pending[p] && !request[p]) cancelled[p]++;
+        if (request[p] && !pending[p]) begin
+          sequence_no++;
+          payload[p].rob_idx = tag_t'(p + sequence_no);
+          payload[p].res_value = (cycle < trials && $countones(request & present) == 1) ?
+                                 '0 : {32'(p), sequence_no};
+          payload[p].except_raised = sequence_no[0];
+          payload[p].except_code = sequence_no[0] ? len5_pkg::E_ST_ACCESS_FAULT : len5_pkg::E_UNKNOWN;
+          payload[p].flags.raw = sequence_no[4:0];
+          if (present[p]) offered[p]++;
+        end
+      end
+
+      #1;
+      expected = '0;
+
+      for (int k = 0; k < Channels; k++) begin
+        selected[k] = -1;
+
+        if (rst_n && !flush) begin
+          for (int r = CDB_RANKS - 1; r >= 0; r--) begin
+            if (source[k][r] >= 0 && request[source[k][r]]) selected[k] = source[k][r];
+          end
+
+          if (held[k] >= 0) begin
+            if (request[held[k]] && payload[held[k]] == previous[k]) selected[k] = held[k];
+            else replacements++;
+          end
+        end
+
+        assert (valid[k] == (selected[k] >= 0))
+        else $fatal(1, "Wrong valid in scenario %0d cycle %0d row %0d", Scenario, cycle, k);
+
+        held[k] = -1;
+
+        if (selected[k] >= 0) begin
+          assert (result[k] === payload[selected[k]])
+          else $fatal(1, "Wrong data in scenario %0d cycle %0d row %0d rank source %0d", Scenario, cycle, k, selected[k]);
+
+          if (ready[k]) begin
+            assert (!expected[selected[k]]);
+            expected[selected[k]] = 1;
+          end else begin
+            held[k] = selected[k];
+            previous[k] = payload[selected[k]];
+            stalls++;
+          end
+        end else assert (result[k] == '0);
+      end
+
+      assert (accept == expected) else $fatal(1, "Wrong return grant in scenario %0d cycle %0d", Scenario, cycle);
+      if (cycle >= trials + 6 && cycle < trials + 39) begin
+        assert (valid == Channels'(1));
+        if (!accept[source[0][1]]) denied++;
+        else assert (cycle == trials + 38);
+      end
+
+      if (|(valid & ~ready) && |accept) independent++;
+      if ($countones(accept) >= 4) four_wide++;
+
+      clk = 1;
+      #1;
+      pending = request & present & ~expected;
+
+      for (int p = 0; p < Inputs; p++) begin
+        if (expected[p]) accepted[p]++;
+        if ((cycle < trials || !rst_n || flush) && pending[p]) cancelled[p]++;
+      end
+
+      if (cycle < trials || !rst_n || flush) pending = '0;
+      clk = 0;
     end
-    drain();
 
-    // Low-priority producers retain valid and payload until their own ready handshake.
-    for (int source = 1; source < CDB_SOURCE_COUNT; source++) offer(cdb_source_t'(source));
-    rob_ready = 0;
-    repeat (3 * CDB_SOURCE_COUNT) tick();
-    assert (&valid[CDB_SOURCE_COUNT-1:1]) else $fatal(1, "ROB backpressure consumed a source");
-    drain();
+    assert (pending == '0 && stalls > 0 && replacements > 0 && denied == 32);
+    if (Channels > 1) assert (independent > 0);
+    if (Channels >= 4 && Scenario != 9) assert (four_wide > 0);
 
-    // A new store preempts a partially served low-priority batch without losing it.
-    offer(CDB_LOAD_BUFFER);
-    offer(CDB_BRANCH_UNIT);
-    offer(CDB_FPU);
-    tick();
-    offer(CDB_STORE_BUFFER);
-    tick();
-    assert (!valid[CDB_STORE_BUFFER] && valid[CDB_BRANCH_UNIT] && valid[CDB_FPU]);
-    drain();
+    for (int p = 0; p < Inputs; p++) begin
+      assert (offered[p] == accepted[p] + cancelled[p]);
+      assert ((accepted[p] != 0) == present[p]);
+    end
 
-    // Flush forgets the arbiter's old batch before accepting new source identities.
-    offer(CDB_LOAD_BUFFER);
-    offer(CDB_FPU);
-    rob_ready = 0;
-    tick();
-    flush = 1;
-    tick();
-    flush = 0;
-    rob_ready = 1;
-    offer(CDB_INT_ALU);
-    drain();
-
-    for (int source = 0; source < CDB_SOURCE_COUNT; source++)
-      assert (offered[source] == accepted[source] + cancelled[source])
-      else $fatal(1, "CDB source %0d lost or duplicated a transaction", source);
-    assert (stalled_cycles >= 3 * CDB_SOURCE_COUNT);
-    $display("PASS CDB sources MAX_EU_N=%0d CDB_SOURCE_COUNT=%0d cycles=%0d", MAX_EU_N, CDB_SOURCE_COUNT, cycles);
-    done = 1;
+    $display("PASS CDB scenario=%0d channels=%0d combinations=%0d stalls=%0d independent=%0d denied=%0d",
+             Scenario, Channels, trials, stalls, independent, denied);
+    done_o = 1;
   end
 endmodule
 
 module cdb_sources_tb;
-  logic [1:0] done;
-  cdb_sources_case #(.MAX_EU_N(6)) six_dispatch_rows (.done(done[0]));
-  cdb_sources_case #(.MAX_EU_N(8)) eight_dispatch_rows (.done(done[1]));
+  logic [11:0] done;
+
+  for (genvar i = 0; i < 12; i++) begin : gen_case
+    cdb_sources_case #(
+      .Scenario(i)
+    ) dut (
+      .done_o(done[i])
+    );
+  end
+
   initial begin
     wait (&done);
     $finish;
   end
+
   initial begin
     #50000;
     $fatal(1, "CDB source test timed out");

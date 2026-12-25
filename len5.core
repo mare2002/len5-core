@@ -21,6 +21,7 @@ description: "LEN5: out-of-order superscalar CPU"
 filesets:
   configuration:
     files:
+    - rtl/packages/len5_cdb_params.svh: {is_include_file: true, include_path: rtl/packages}
     - rtl/packages/len5_config_pkg.sv
     - rtl/packages/len5_pkg.sv
     - tb/packages/tb_config_pkg.sv
@@ -208,6 +209,27 @@ targets:
     - STBUFF_DEPTH
     - LSU_SPILL_SKIP
     - LDBUFF_RR_ARBITER
+    - ALU_RESULT_POLICY
+    - MULT_RESULT_POLICY
+    - DIV_RESULT_POLICY
+    - FPU_RESULT_POLICY
+    - NUM_CDB
+    - CDB_ROW0_HI
+    - CDB_ROW0_LO
+    - CDB_ROW1_HI
+    - CDB_ROW1_LO
+    - CDB_ROW2_HI
+    - CDB_ROW2_LO
+    - CDB_ROW3_HI
+    - CDB_ROW3_LO
+    - CDB_ROW4_HI
+    - CDB_ROW4_LO
+    - CDB_ROW5_HI
+    - CDB_ROW5_LO
+    - CDB_ROW6_HI
+    - CDB_ROW6_LO
+    - CDB_ROW7_HI
+    - CDB_ROW7_LO
     - ALU_NUM_UNITS
     - ALU_USE_FIFO
     - ALU_FIFO_DEPTH
@@ -247,6 +269,15 @@ targets:
     - FPU_SPILL_SKIP
     - BU_RS_DEPTH
     - BU_SPILL_SKIP
+    - BU_EX_RR_ARBITER
+    - BU_CDB_RR_ARBITER
+    - BB_COMMIT_EN
+    - BB_MERGE_MODE
+    - BB_DEPTH
+    - BB_MAX_INSTR
+    - BB_MAX_STORES
+    - PHYS_REGS
+    - CHECKPOINT_DEPTH
     - ROB_DEPTH
     - COMMIT_SPILL_SKIP
     - BPU_INIT_C2B
@@ -647,6 +678,90 @@ parameters:
     datatype: int
     paramtype: vlogparam
     description: Elaboration override for LDBUFF_RR_ARBITER.
+  ALU_RESULT_POLICY:
+    datatype: int
+    paramtype: vlogparam
+    description: ALU result grouping (0 EU_STATIC, 1 RS_STATIC, 2 RS_SHARED, 3 automatic).
+  MULT_RESULT_POLICY:
+    datatype: int
+    paramtype: vlogparam
+    description: MULT result grouping (0 EU_STATIC, 1 RS_STATIC, 2 RS_SHARED, 3 automatic).
+  DIV_RESULT_POLICY:
+    datatype: int
+    paramtype: vlogparam
+    description: DIV result grouping (0 EU_STATIC, 1 RS_STATIC, 2 RS_SHARED, 3 automatic).
+  FPU_RESULT_POLICY:
+    datatype: int
+    paramtype: vlogparam
+    description: FPU result grouping (0 EU_STATIC, 1 RS_STATIC, 2 RS_SHARED, 3 automatic).
+  NUM_CDB:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for NUM_CDB.
+  CDB_ROW0_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW0_HI.
+  CDB_ROW0_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW0_LO.
+  CDB_ROW1_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW1_HI.
+  CDB_ROW1_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW1_LO.
+  CDB_ROW2_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW2_HI.
+  CDB_ROW2_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW2_LO.
+  CDB_ROW3_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW3_HI.
+  CDB_ROW3_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW3_LO.
+  CDB_ROW4_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW4_HI.
+  CDB_ROW4_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW4_LO.
+  CDB_ROW5_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW5_HI.
+  CDB_ROW5_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW5_LO.
+  CDB_ROW6_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW6_HI.
+  CDB_ROW6_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW6_LO.
+  CDB_ROW7_HI:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW7_HI.
+  CDB_ROW7_LO:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CDB_ROW7_LO.
   ALU_NUM_UNITS:
     datatype: int
     default: 1
@@ -727,6 +842,42 @@ parameters:
     datatype: int
     paramtype: vlogparam
     description: Elaboration override for BU_SPILL_SKIP.
+  BU_EX_RR_ARBITER:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BU_EX_RR_ARBITER.
+  BU_CDB_RR_ARBITER:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BU_CDB_RR_ARBITER.
+  BB_COMMIT_EN:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BB_COMMIT_EN.
+  BB_MERGE_MODE:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BB_MERGE_MODE.
+  BB_DEPTH:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BB_DEPTH.
+  BB_MAX_INSTR:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BB_MAX_INSTR.
+  BB_MAX_STORES:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for BB_MAX_STORES.
+  PHYS_REGS:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for PHYS_REGS.
+  CHECKPOINT_DEPTH:
+    datatype: int
+    paramtype: vlogparam
+    description: Elaboration override for CHECKPOINT_DEPTH.
   ROB_DEPTH:
     datatype: int
     paramtype: vlogparam

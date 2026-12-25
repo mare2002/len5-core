@@ -4,111 +4,54 @@
 
 module operand_forwarding #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam int unsigned Channels = Len5Cfg.NUM_CDB,
+  localparam int unsigned Width = Len5Cfg.ISSUE_WIDTH,
+  localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg)
 ) (
-  // Issue-stage operand requests and results
-  input  rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs1_rob_idx_i,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs1_ready_o,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_rs1_value_o,
-  input  rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs2_rob_idx_i,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs2_ready_o,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_rs2_value_o,
-  input  rob_idx_t [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs3_rob_idx_i,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0]                     issue_rs3_ready_o,
-  output logic     [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] issue_rs3_value_o,
+  input logic     [Width-1:0][2:0]                     mapped_i,
+  input logic     [Width-1:0][2:0]                     pending_i,
+  input rob_idx_t [Width-1:0][2:0]                     rob_idx_i,
+  input logic     [Width-1:0][2:0][len5_pkg::XLEN-1:0] data_i,
 
-  // ROB operand lookups
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs1_valid_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs1_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] rob_opfwd_rs1_value_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs2_valid_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs2_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] rob_opfwd_rs2_value_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs3_valid_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0]                     rob_opfwd_rs3_ready_i,
-  input logic [Len5Cfg.ISSUE_WIDTH-1:0][len5_pkg::XLEN-1:0] rob_opfwd_rs3_value_i,
+  input logic     [Channels-1:0]                      cdb_valid_i,
+  input rob_idx_t [Channels-1:0]                      cdb_rob_idx_i,
+  input logic     [Channels-1:0][len5_pkg::XLEN-1:0]  cdb_value_i,
 
-  input logic                          cdb_valid_i,
-  input rob_idx_t                      cdb_rob_idx_i,
-  input logic     [len5_pkg::XLEN-1:0] cdb_value_i,
-  input logic                          inreg_buff_full_i,
-  input rob_idx_t                      inreg_buff_rob_idx_i,
-  input logic     [len5_pkg::XLEN-1:0] inreg_buff_value_i,
-  input logic                          inreg_cu_valid_i,
-  input rob_idx_t                      inreg_rob_idx_i,
-  input logic     [len5_pkg::XLEN-1:0] inreg_value_i,
-  input logic                          comm_reg_valid_i,
-  input rob_idx_t                      comm_reg_rob_idx_i,
-  input logic     [len5_pkg::XLEN-1:0] comm_reg_value_i
+  input logic     [Channels-1:0]                      wb_valid_i,
+  input rob_idx_t [Channels-1:0]                      wb_rob_idx_i,
+  input logic     [Channels-1:0][len5_pkg::XLEN-1:0]  wb_value_i,
+
+  output op_data_t [Width-1:0][2:0] src_o
 );
+  for (genvar i = 0; i < Width; i++) begin : gen_lanes
+    for (genvar j = 0; j < 3; j++) begin : gen_source
+      logic [Channels-1:0] live_match, registered_match;
+      logic [len5_pkg::XLEN-1:0] forwarded;
 
-  // Operands are searched for in the following priority order:
-  // 1) Current CDB result.
-  // 2) ROB entry (a valid unresolved entry blocks older buffer values).
-  // 3) Commit input spill buffer (inreg_buff_data).
-  // 4) Commit input register (inreg_data_out).
-  // 5) Commit register (comm_reg_data).
-  for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_lanes
-    always_comb begin : rs1_forwarding
-      issue_rs1_ready_o[i] = 1'b0;
-      issue_rs1_value_o[i] = '0;
-      if (cdb_valid_i && cdb_rob_idx_i == issue_rs1_rob_idx_i[i]) begin
-        issue_rs1_ready_o[i] = 1'b1;
-        issue_rs1_value_o[i] = cdb_value_i;
-      end else if (rob_opfwd_rs1_valid_i[i]) begin
-        issue_rs1_ready_o[i] = rob_opfwd_rs1_ready_i[i];
-        issue_rs1_value_o[i] = rob_opfwd_rs1_value_i[i];
-      end else if (inreg_buff_full_i && inreg_buff_rob_idx_i == issue_rs1_rob_idx_i[i]) begin
-        issue_rs1_ready_o[i] = 1'b1;
-        issue_rs1_value_o[i] = inreg_buff_value_i;
-      end else if (inreg_cu_valid_i && inreg_rob_idx_i == issue_rs1_rob_idx_i[i]) begin
-        issue_rs1_ready_o[i] = 1'b1;
-        issue_rs1_value_o[i] = inreg_value_i;
-      end else if (comm_reg_valid_i && comm_reg_rob_idx_i == issue_rs1_rob_idx_i[i]) begin
-        issue_rs1_ready_o[i] = 1'b1;
-        issue_rs1_value_o[i] = comm_reg_value_i;
+      // A newly inserted consumer can miss the live broadcast by one cycle.
+      // Each source has one exact producer across both sets of channels.
+      for (genvar k = 0; k < Channels; k++) begin : gen_match
+        assign live_match[k]       = cdb_valid_i[k] && cdb_rob_idx_i[k] == rob_idx_i[i][j];
+        assign registered_match[k] = wb_valid_i[k] && wb_rob_idx_i[k] == rob_idx_i[i][j];
       end
-    end
 
-    always_comb begin : rs2_forwarding
-      issue_rs2_ready_o[i] = 1'b0;
-      issue_rs2_value_o[i] = '0;
-      if (cdb_valid_i && cdb_rob_idx_i == issue_rs2_rob_idx_i[i]) begin
-        issue_rs2_ready_o[i] = 1'b1;
-        issue_rs2_value_o[i] = cdb_value_i;
-      end else if (rob_opfwd_rs2_valid_i[i]) begin
-        issue_rs2_ready_o[i] = rob_opfwd_rs2_ready_i[i];
-        issue_rs2_value_o[i] = rob_opfwd_rs2_value_i[i];
-      end else if (inreg_buff_full_i && inreg_buff_rob_idx_i == issue_rs2_rob_idx_i[i]) begin
-        issue_rs2_ready_o[i] = 1'b1;
-        issue_rs2_value_o[i] = inreg_buff_value_i;
-      end else if (inreg_cu_valid_i && inreg_rob_idx_i == issue_rs2_rob_idx_i[i]) begin
-        issue_rs2_ready_o[i] = 1'b1;
-        issue_rs2_value_o[i] = inreg_value_i;
-      end else if (comm_reg_valid_i && comm_reg_rob_idx_i == issue_rs2_rob_idx_i[i]) begin
-        issue_rs2_ready_o[i] = 1'b1;
-        issue_rs2_value_o[i] = comm_reg_value_i;
+      always_comb begin : bypass
+        forwarded = '0;
+
+        for (int k = 0; k < Channels; k++) begin
+          forwarded |= live_match[k] ? cdb_value_i[k] : '0;
+          forwarded |= registered_match[k] ? wb_value_i[k] : '0;
+        end
       end
-    end
 
-    always_comb begin : rs3_forwarding
-      issue_rs3_ready_o[i] = 1'b0;
-      issue_rs3_value_o[i] = '0;
-      if (cdb_valid_i && cdb_rob_idx_i == issue_rs3_rob_idx_i[i]) begin
-        issue_rs3_ready_o[i] = 1'b1;
-        issue_rs3_value_o[i] = cdb_value_i;
-      end else if (rob_opfwd_rs3_valid_i[i]) begin
-        issue_rs3_ready_o[i] = rob_opfwd_rs3_ready_i[i];
-        issue_rs3_value_o[i] = rob_opfwd_rs3_value_i[i];
-      end else if (inreg_buff_full_i && inreg_buff_rob_idx_i == issue_rs3_rob_idx_i[i]) begin
-        issue_rs3_ready_o[i] = 1'b1;
-        issue_rs3_value_o[i] = inreg_buff_value_i;
-      end else if (inreg_cu_valid_i && inreg_rob_idx_i == issue_rs3_rob_idx_i[i]) begin
-        issue_rs3_ready_o[i] = 1'b1;
-        issue_rs3_value_o[i] = inreg_value_i;
-      end else if (comm_reg_valid_i && comm_reg_rob_idx_i == issue_rs3_rob_idx_i[i]) begin
-        issue_rs3_ready_o[i] = 1'b1;
-        issue_rs3_value_o[i] = comm_reg_value_i;
+      assign src_o[i][j].rob_idx = rob_idx_i[i][j];
+      assign src_o[i][j].ready   = !mapped_i[i][j] || !pending_i[i][j] || |live_match || |registered_match;
+
+      always_comb begin : operand_mux
+        if (!mapped_i[i][j]) src_o[i][j].value = '0;
+        else if (!pending_i[i][j]) src_o[i][j].value = data_i[i][j];
+        else src_o[i][j].value = forwarded;
       end
     end
   end

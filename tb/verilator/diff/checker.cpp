@@ -153,13 +153,18 @@ Decode decode(uint32_t i) {
         d.use_rs1 = d.write = d.jump = true;
         break;
     case 0x73: {
+        // LEN5 retires WFI as a hint. Let Spike check its architectural effects.
+        if (i == 0x10500073)
+            break;
         d.csr = true;
         auto csr = i >> 20;
         auto f = (i >> 12) & 7;
         d.supported = (f == 1 || f == 2 || f == 3 || f == 5 || f == 6 || f == 7) &&
                       (csr == 0x300 || csr == 0x305 || (csr >= 1 && csr <= 3) ||
                        (csr >= 0x340 && csr <= 0x343));
-        d.use_rs1 = f && f < 4;
+        // Zero-mask CSRRS/CSRRC and their immediate forms use the ALU.
+        d.csr_read = (f & 2) && !d.rs1;
+        d.use_rs1 = (f && f < 4) || d.csr_read;
         d.write = f;
         break;
     }
@@ -175,8 +180,8 @@ Decode decode(uint32_t i) {
 Checker::Checker(Reference &s, const std::string &dir, Config c)
     : spike_(s), config_(c), directory_(dir) {
     std::filesystem::create_directories(dir);
-    // A reused run directory must not present annotations from an earlier run.
-    for (const auto *file : {"events.bin", "annotated.fst", "annotated.gtkw", "fields.json"})
+    // A reused run directory must not present results from an earlier run.
+    for (const auto *file : {"events.bin", "annotated.fst", "annotated.gtkw", "fields.json", "report.json"})
         std::filesystem::remove(std::filesystem::path(dir) / file);
     if (config_.record_events) {
         journal_.open(dir + "/events.bin", std::ios::binary);
@@ -187,7 +192,7 @@ Checker::Checker(Reference &s, const std::string &dir, Config c)
 std::shared_ptr<ReferenceRecord> Checker::reference(uint64_t order) {
     // Keep checking older instructions while an unsupported reference instruction
     // is only in the frontend. In particular, crt0's exit store must reach the
-    // testbench before the following WFI can terminate verification.
+    // testbench before a later unsupported instruction terminates verification.
     if (reference_boundary_ && order > *reference_boundary_)
         return {};
     while (next_reference_ <= order) {
@@ -297,7 +302,8 @@ void Checker::dispatch(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rs1, ui
     p->rd = rd;
     compare(p, Stage::dispatch, Field::pc, p->pc, pc, t);
     compare(p, Stage::dispatch, Field::instruction, p->instruction, insn, t);
-    if (active_rob_.count(rob)) {
+    if (active_rob_.count(rob) || std::any_of(commit_pending_.begin(), commit_pending_.end(),
+                                            [rob](const Ptr &q) { return q->rob_idx == rob; })) {
         compare(p, Stage::dispatch, Field::rob_unique, 0, 1, t, true);
         return;
     }
@@ -309,8 +315,7 @@ void Checker::dispatch(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rs1, ui
             compare(p, Stage::dispatch, Field::rs2, r->decoded.rs2, rs2, t);
         if (r->decoded.use_rs3)
             compare(p, Stage::dispatch, Field::rs3, r->decoded.rs3, rs3, t);
-        compare(p, Stage::dispatch, Field::write_enable, r->decoded.write,
-                write && (r->decoded.fp_rd || rd != 0), t);
+        compare(p, Stage::dispatch, Field::write_enable, r->decoded.write, write, t);
         if (r->decoded.write)
             compare(p, Stage::dispatch, Field::rd, r->decoded.rd, rd, t);
     }
@@ -458,15 +463,34 @@ void Checker::external_store(uint32_t index, uint64_t addr, uint8_t mask, uint64
         compare(p, Stage::memory, Field::store_order, 1, disjoint, t, true);
     }
     p->external_write = true;
-    if (auto r = p->reference; r && r->unsupported.empty()) {
-        compare(p, Stage::memory, Field::address, r->address, addr, t, true);
-        compare(p, Stage::memory, Field::mask, r->byte_mask, mask, t, true);
-        compare(p, Stage::memory, Field::raw_data, r->raw_data, value & data_mask(r->decoded.size),
-                t, true);
-    }
+    compare_store(p, {addr, mask, value}, t);
     confirm(p, t);
     event(p, Stage::memory, Field::external_write, 1, 1, t, false, true);
 }
+void Checker::compare_store(const Ptr &p, const StoreWrite &actual, Stamp t) {
+    if (auto r = p->reference; r && r->unsupported.empty()) {
+        compare(p, Stage::memory, Field::address, r->address, actual.address, t, true);
+        compare(p, Stage::memory, Field::mask, r->byte_mask, actual.mask, t, true);
+        compare(p, Stage::memory, Field::raw_data, r->raw_data,
+                actual.value & data_mask(r->decoded.size), t, true);
+    }
+}
+
+void Checker::drain_store(bool prepared, uint64_t addr, uint8_t mask, uint64_t value, Stamp t) {
+    // Prepared stores drain after publication. Precise replay writes before
+    // retirement, so retain that transaction until its reference is available.
+    if (!prepared && published_stores_.empty()) {
+        event({}, Stage::memory, Field::external_write, 1, 1, t, false, true);
+        replay_writes_.push_back({addr, mask, value});
+    } else if (prepared && !published_stores_.empty()) {
+        event(published_stores_.front(), Stage::memory, Field::external_write, 1, 1, t, false, true);
+        compare_store(published_stores_.front(), {addr, mask, value}, t);
+        published_stores_.pop_front();
+    } else {
+        compare({}, Stage::memory, Field::unauthorized_store, 1, 0, t, true);
+    }
+}
+
 void Checker::store_response(uint32_t index, bool exception, Stamp t) {
     auto it = stores_.find(index);
     if (it == stores_.end()) {
@@ -511,9 +535,12 @@ void Checker::load_response(uint32_t index, uint64_t data, bool exception, Stamp
     if (it->second.empty())
         load_transactions_.erase(it);
     auto p = transaction.instruction;
-    // Squashed reads retain tombstones until their tagged responses arrive.
-    if (p->squashed)
+    // Distinguish a delayed response from a collision on the flush edge.
+    if (p->squashed) {
+        if (t.cycle > flush_cycle_)
+            ++late_load_responses_;
         return;
+    }
     capture_load(p, data, exception, t);
 }
 void Checker::load_capture(uint32_t index, uint64_t data, bool exception, Stamp t) {
@@ -550,8 +577,37 @@ void Checker::transfer_to_commit(uint32_t rob, Stamp t) {
     active_rob_.erase(rob);
 }
 
+void Checker::publish(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rd, bool write,
+                      uint64_t value, bool exception, Stamp t, bool fp_rd, bool block) {
+    // Advance Spike exactly once per published instruction. Several instructions
+    // at this edge can have used the same physical ROB slot at different times.
+    auto p = std::make_shared<TrackedInstruction>();
+    p->instruction_id = next_id_++;
+    p->rob_idx = rob;
+    p->pc = pc;
+    p->instruction = insn;
+    p->reference = reference(prefix_);
+    instructions_[p->instruction_id] = p;
+    architectural_[prefix_] = p;
+    commit_pending_.push_back(p);
+    commit(rob, pc, insn, rd, write, value, exception, t, fp_rd);
+    if (stopped() || !p->reference->decoded.store)
+        return;
+    if (block) {
+        compare(p, Stage::commit, Field::address, p->reference->address, value, t, true);
+        published_stores_.push_back(p);
+    } else if (replay_writes_.empty()) {
+        compare(p, Stage::memory, Field::external_write, 1, 0, t, true);
+    } else {
+        // This comparison first becomes possible at replay retirement. The
+        // earlier bus transaction already has a timestamp in the journal.
+        compare_store(p, replay_writes_.front(), t);
+        replay_writes_.pop_front();
+    }
+}
+
 void Checker::commit(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rd, bool write,
-                     uint64_t value, bool exception, Stamp t, bool fp_write) {
+                     uint64_t value, bool exception, Stamp t, bool fp_rd) {
     if (commit_pending_.empty()) {
         compare({}, Stage::commit, Field::identity, 1, 0, t, true);
         return;
@@ -578,16 +634,15 @@ void Checker::commit(uint32_t rob, uint64_t pc, uint32_t insn, uint8_t rd, bool 
         return;
     }
     confirm(p, t);
-    if (r->order != prefix_)
+    if (r->order != prefix_) {
         ++out_of_order_commits_;
+        compare(p, Stage::commit, Field::identity, prefix_, r->order, t, true);
+    }
     compare(p, Stage::commit, Field::pc, r->pc, pc, t, true);
     compare(p, Stage::commit, Field::instruction, r->instruction, insn, t, true);
-    compare(p, Stage::commit, Field::write_enable, r->decoded.write,
-            fp_write || (write && rd != 0), t, true);
+    compare(p, Stage::commit, Field::write_enable, r->decoded.write, write, t, true);
     compare(p, Stage::commit, Field::register_bank, r->decoded.write && r->decoded.fp_rd,
-            fp_write, t, true);
-    if (fp_write && write)
-        compare(p, Stage::commit, Field::write_enable, 0, 1, t, true);
+            write && fp_rd, t, true);
     if (r->decoded.write) {
         compare(p, Stage::commit, Field::rd, r->decoded.rd, rd, t, true);
         compare(p, Stage::commit, Field::result, r->result, value, t, true);
@@ -674,7 +729,9 @@ void Checker::flush_frontend(Stamp t) {
         divergence_start_ = t;
     prune();
 }
-void Checker::flush_backend(Stamp t) {
+void Checker::flush_backend(Stamp t, unsigned waiting_divides) {
+    flushed_divides_ += waiting_divides;
+    flush_cycle_ = t.cycle;
     std::vector<Ptr> victims(commit_pending_.begin(), commit_pending_.end());
     commit_pending_.clear();
     for (auto &[rob, p] : active_rob_)
@@ -785,6 +842,8 @@ void Checker::finish(bool normal, Stamp t) {
         stop("simulation exited without checked commits", t);
     if (normal && !stopped() && prefix_ != newest_commit_)
         stop("simulation exited with an incomplete architectural checkpoint", t);
+    if (normal && !stopped() && (!published_stores_.empty() || !replay_writes_.empty()))
+        stop("publication and external store counts differ at exit", t);
     for (const auto &[idx, p] : stores_)
         if (p->committed && !p->store_done && !stopped())
             stop("committed store has no external completion", t);
@@ -807,8 +866,10 @@ void Checker::report() {
       << ",\n  \"checkpoints\": " << checkpoint_count_
       << ",\n  \"active_at_exit\": " << active_count()
       << ",\n  \"deferred_next_pc_pending\": " << pending_next_pc
-      << ",\n  \"pending_stores\": " << stores_.size()
+      << ",\n  \"pending_stores\": " << (stores_.size() + published_stores_.size() + replay_writes_.size())
       << ",\n  \"out_of_order_commits\": " << out_of_order_commits_
+      << ",\n  \"flushed_divides\": " << flushed_divides_
+      << ",\n  \"late_load_responses\": " << late_load_responses_
       << ",\n  \"squashed\": " << squashed_count_ << ",\n  \"frontend_recoveries\": " << recoveries_
       << ",\n  \"timestamp_unit\": \"original FST tick\",\n  \"discrepancies\": [";
     bool first = true;

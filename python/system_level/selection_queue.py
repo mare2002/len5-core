@@ -47,7 +47,8 @@ def frozen(root,label,workers):
             del args[args.index("--workers"):args.index("--seed")]
             del args[args.index("--mode"):args.index("--work")]
             batch.write_text(shlex.join(args)+"\n")
-            command=[sys.executable,"-m","system_level.minsc_study",str(root.resolve()),str(batch),
+            module = "metasc_study" if "metasc_study.py" in code else "minsc_study"
+            command=[sys.executable,"-m","system_level."+module,str(root.resolve()),str(batch),
                      "--workers",str(workers)]
         subprocess.run(command,cwd=sandbox,env=dict(os.environ,PYTHONPATH=str(target.parent)),check=True)
 

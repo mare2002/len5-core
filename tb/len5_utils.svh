@@ -40,105 +40,78 @@ typedef struct packed {
 // ----------------
 // GLOBAL VARIABLES
 // ----------------
-// Instruction reordering
-expipe_pkg::commit_entry_t [Len5Cfg.ROB_DEPTH-1:0] commit_buffer;
-bit [Len5Cfg.ROB_DEPTH-1:0] rf_valid;
-bit [Len5Cfg.ROB_DEPTH-1:0] buffer_valid;
-rob_idx_t commit_idx = 0;
-logic flush_q, commit_check;
+rob_idx_t commit_idx;
 
 // ---------
 // FUNCTIONS
 // ---------
 // Check if an instruction is committing
-function bit tb_len5_get_committing();
-  return `TOP.u_backend.u_commit_stage.csr_comm_insn_o != expipe_pkg::COMM_CSR_INSTR_TYPE_NONE;
+function static bit tb_len5_get_committing();
+  return `TOP.u_backend.u_commit_stage.retire_valid_o;
 endfunction : tb_len5_get_committing
 
-// Check if the instruction is writing back to RF
-function bit tb_len5_get_rf_valid();
-  return `TOP.u_backend.u_commit_stage.int_rf_valid_o;
-endfunction : tb_len5_get_rf_valid
+// The text trace includes integer writes only.
+function static bit tb_len5_get_int_write();
+  return `TOP.u_backend.u_commit_stage.rd_valid_o && !`TOP.u_backend.u_commit_stage.rd_fp_o;
+endfunction : tb_len5_get_int_write
 
 // Get CPU ID (hart ID)
-function logic [len5_pkg::XLEN-1:0] tb_len5_get_cpu_id();
+function static logic [len5_pkg::XLEN-1:0] tb_len5_get_cpu_id();
   return `TOP.u_backend.u_csrs.mhartid;
 endfunction : tb_len5_get_cpu_id
 
-// Get committing instruction data
-function expipe_pkg::commit_entry_t tb_len5_get_commit_entry();
-  return `TOP.u_backend.u_commit_stage.comm_reg_data.data;
-endfunction : tb_len5_get_commit_entry
-
 // Get committing instruction program counter
-function logic [len5_pkg::XLEN-1:0] tb_len5_get_commit_pc();
+function static logic [len5_pkg::XLEN-1:0] tb_len5_get_commit_pc();
   return `TOP.u_backend.u_commit_stage.comm_reg_data.data.instr_pc;
 endfunction : tb_len5_get_commit_pc
 
 // Get committing instruction ROB index
-function rob_idx_t tb_len5_get_commit_idx();
-  return `TOP.u_backend.u_commit_stage.comm_reg_data.rob_idx;
+function static rob_idx_t tb_len5_get_commit_idx();
+  return `TOP.u_backend.u_commit_stage.rd_rob_idx_o;
 endfunction : tb_len5_get_commit_idx
 
 // Get retiring instruction
-function logic [len5_pkg::ILEN-1:0] tb_len5_get_commit_instr();
-  return `TOP.u_backend.u_commit_stage.comm_reg_data.data.instruction.raw;
+function static logic [len5_pkg::ILEN-1:0] tb_len5_get_commit_instr();
+  return `TOP.u_backend.u_commit_stage.retire_instr.raw;
 endfunction : tb_len5_get_commit_instr
 
-// Committed instruction dump
-// NOTE: call at every cycle to ensure no instruction is missed
-function automatic void tb_len5_update_commit(bit dump_trace, int fd);
-  rob_idx_t rob_idx = tb_len5_get_commit_idx();
+// Use the same text format for a precise retirement and each published lane.
+function automatic void tb_len5_log_commit(int fd, logic [len5_pkg::XLEN-1:0] pc,
+    logic [len5_pkg::ILEN-1:0] instr, logic [len5_pkg::REG_IDX_LEN-1:0] rd_idx,
+    bit int_write, logic [len5_pkg::XLEN-1:0] value);
+  $fdisplay(fd, "[%5t] core %3d: 0x%16h (0x%8h)", $time, tb_len5_get_cpu_id(),
+            pc, instr);
 
-  // Register new committing instruction
-  if (tb_len5_get_committing()) begin
-    commit_buffer[rob_idx] <= tb_len5_get_commit_entry();
-    rf_valid[rob_idx]      <= tb_len5_get_rf_valid();
-    buffer_valid[rob_idx]  <= 1'b1;
+  if (int_write) begin
+    $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h) x%1d 0x%16h", tb_len5_get_cpu_id(),
+              rd_idx, pc, instr, rd_idx,
+              value);
+  end else begin
+    $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h)", tb_len5_get_cpu_id(), rd_idx,
+              pc, instr);
   end
+endfunction : tb_len5_log_commit
 
-  for (rob_idx_t i = commit_idx; i != commit_idx - 1; i++) begin
-    if (buffer_valid[i]) begin
-      if (dump_trace) begin
-        $fdisplay(fd, "[%5t] core %3d: 0x%16h (0x%8h)", $time, tb_len5_get_cpu_id(),
-                  commit_buffer[i].instr_pc, commit_buffer[i].instruction.raw);
-        if (rf_valid[i]) begin
-          $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h) x%1d 0x%16h", tb_len5_get_cpu_id(),
-                    commit_buffer[i].rd_idx, commit_buffer[i].instr_pc,
-                    commit_buffer[i].instruction.raw, commit_buffer[i].rd_idx,
-                    commit_buffer[i].result.res_value);
-        end else begin
-          $fdisplay(fd, "core %3d: %2d 0x%16h (0x%16h)", tb_len5_get_cpu_id(),
-                    commit_buffer[i].rd_idx, commit_buffer[i].instr_pc,
-                    commit_buffer[i].instruction.raw);
-        end
-      end
-      buffer_valid[i] <= 0;
-    end else begin
-      commit_idx <= i[Len5Cfg.ROB_IDX_LEN-1:0];
-      break;
+// Retirement is ordered, including the last jump on a redirect edge.
+function automatic void tb_len5_update_commit(bit dump_trace, int fd);
+  // The head must hold its tag through stalls and bubbles.
+  if (rst_ni) begin
+    assert (tb_len5_get_commit_idx() == commit_idx)
+    else $fatal(1, "Unexpected retirement tag %0d, expected %0d", tb_len5_get_commit_idx(), commit_idx);
+
+    if (tb_len5_get_committing() && dump_trace) begin
+      tb_len5_log_commit(fd, tb_len5_get_commit_pc(), tb_len5_get_commit_instr(),
+          `TOP.u_backend.u_commit_stage.rd_idx_o, tb_len5_get_int_write(), `TOP.u_backend.comm_rf_rd_value);
     end
   end
 
-  // Check that all the entries were committed after flushing
-  if (commit_check && buffer_valid != '0) begin
-    $display("\033[1;31m[%8t] TB > ERROR: flushing uncommitted instructions!\033[0m", $time);
-    // $finish;
-  end
-
-  // Flush the queue if requested
-  if (flush_q) begin
-    commit_idx <= 0;
-  end
-
-  // Update flush signal on misprediction
-  flush_q      <= `TOP.u_backend.u_commit_stage.cu_mis_flush;
-  commit_check <= flush_q;
+  if (!rst_ni || `TOP.u_backend.ex_mis_flush) commit_idx <= '0;
+  else if (tb_len5_get_committing()) commit_idx <= commit_idx + 1'b1;
 endfunction : tb_len5_update_commit
 
 // Get stats from LEN5
-function len5_data_t tb_len5_get_data(longint unsigned mem_instr, longint unsigned mem_read,
-                                      longint unsigned mem_write);
+function static len5_data_t tb_len5_get_data(longint unsigned mem_instr, longint unsigned mem_read,
+                                             longint unsigned mem_write);
   len5_data_t data;
   data.cpu_cycles     = unsigned'(`TOP.u_backend.u_csrs.mcycle);
   data.retired_instr  = unsigned'(`TOP.u_backend.u_csrs.minstret);
@@ -153,7 +126,7 @@ function len5_data_t tb_len5_get_data(longint unsigned mem_instr, longint unsign
 endfunction : tb_len5_get_data
 
 // Print LEN5 report
-function void tb_len5_print_report(len5_data_t data);
+function static void tb_len5_print_report(len5_data_t data);
   longint unsigned tot_jump_branch;
   longint unsigned tot_load_store;
   longint unsigned tot_mem;

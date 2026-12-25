@@ -1,3 +1,4 @@
+`include "len5_typedef.svh"
 // Copyright 2019 Politecnico di Torino.
 // Copyright and related rights are licensed under the Solderpad Hardware
 // License, Version 2.0 (the "License"); you may not use this file except in
@@ -13,7 +14,8 @@
 // Date: 03/11/2021
 
 module csrs #(
-  parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG
+  parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type count_t = `LEN5_BB_COUNT_T(Len5Cfg)
 ) (
   // Clock and reset
   input logic clk_i,
@@ -23,6 +25,11 @@ module csrs #(
   input logic valid_i,
   input logic trap_enter_i,  // one-cycle trap-entry event from commit
   input logic mret_commit_i, // one-cycle accepted return event from commit
+
+  // Publication counts and accrued flags
+  input count_t                         retired_i,
+  input count_t [3:0]                   classes_i,
+  input expipe_pkg::flags_t             flags_i,
 
   // Control from commit logic
   input expipe_pkg::comm_csr_instr_t comm_insn_i,  // committing instruction type
@@ -127,6 +134,12 @@ module csrs #(
   // CSR CONTROL
   // -----------
 
+  if (!Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN) begin : gen_unused_counters
+    logic unused_classes;
+
+    assign unused_classes = ^{classes_i, mcountinhibit[6:3]};
+  end
+
   // CSR read-write control
   // ----------------------
   always_comb begin : csr_rdwr_ctl
@@ -215,7 +228,7 @@ module csrs #(
   assign mcounteren         = {32{1'b1}};
 
   // MCOUNTINHIBIT
-  // NOTE: only mcycle, minstret, and hpmcounter3/4 are enabled
+  // Cycle and instruction counts remain enabled independently of HPM.
   generate
     if (Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN != 0) begin : gen_inhib_hpm
       assign mcountinhibit = {{25{1'b1}}, 7'b0000000};
@@ -274,10 +287,10 @@ module csrs #(
           else inv_acc_exc = 1'b1;
         end
         // Performance counters (also accessible in user-mode)
-        CSR_MCYCLE: begin
+        CSR_MCYCLE, CSR_CYCLE: begin
           csr_rd_val = mcycle;
         end
-        CSR_MINSTRET: begin
+        CSR_MINSTRET, CSR_INSTRET: begin
           csr_rd_val = minstret;
         end
         CSR_HPMCOUNTER3: begin
@@ -370,6 +383,8 @@ module csrs #(
       // mtval
       mtval            <= 'h0;
 
+    end else if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && mstatus_fs_dirty) begin
+      fcsr.fflags <= fcsr.fflags | flags_i.fflags;
     end else if (csr_wr_en) begin
       // CSR EXPLICIT WRITE
       // ------------------
@@ -444,37 +459,61 @@ module csrs #(
     if (!rst_ni) begin
       mcycle      <= 'h0;
       minstret    <= 'h0;
-      hpmcounter3 <= 'h0;
-      hpmcounter4 <= 'h0;
-      hpmcounter5 <= 'h0;
-      hpmcounter6 <= 'h0;
     end else begin
       // mcycle
       if (mcycle_load) mcycle <= csr_wr_val;
       else if (!mcountinhibit[0]) mcycle <= mcycle + 1;
-      // minstret
-      if (minstret_load) minstret <= csr_wr_val;
+      // Publication has no concurrent ordered CSR effect.
+      if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && !mcountinhibit[2]) begin
+        minstret <= minstret + 64'(retired_i);
+      end else if (minstret_load) minstret <= csr_wr_val;
       else if (comm_insn_i != COMM_CSR_INSTR_TYPE_NONE && !mcountinhibit[2])
         minstret <= minstret + 1;
-      if (Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN != 0) begin
+    end
+  end
+
+  if (Len5Cfg.LEN5_CSR_HPMCOUNTERS_EN) begin : gen_hpm
+    always_ff @(posedge clk_i or negedge rst_ni) begin : count_classes
+      if (!rst_ni) begin
+        hpmcounter3 <= 'h0;
+        hpmcounter4 <= 'h0;
+        hpmcounter5 <= 'h0;
+        hpmcounter6 <= 'h0;
+      end else begin
         // hpmcounter3 (retired jumps)
-        if (hpmcounter3_load) hpmcounter3 <= csr_wr_val;
+        if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && !mcountinhibit[3]) begin
+          hpmcounter3 <= hpmcounter3 + 64'(classes_i[0]);
+        end else if (hpmcounter3_load) hpmcounter3 <= csr_wr_val;
         else if (comm_insn_i == COMM_CSR_INSTR_TYPE_JUMP && !mcountinhibit[3])
           hpmcounter3 <= hpmcounter3 + 1;
         // hpmcounter4 (retired branches)
-        if (hpmcounter4_load) hpmcounter4 <= csr_wr_val;
+        if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && !mcountinhibit[4]) begin
+          hpmcounter4 <= hpmcounter4 + 64'(classes_i[1]);
+        end else if (hpmcounter4_load) hpmcounter4 <= csr_wr_val;
         else if (comm_insn_i == COMM_CSR_INSTR_TYPE_BRANCH && !mcountinhibit[4])
           hpmcounter4 <= hpmcounter4 + 1;
         // hpmcounter5 (retired loads)
-        if (hpmcounter5_load) hpmcounter5 <= csr_wr_val;
+        if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && !mcountinhibit[5]) begin
+          hpmcounter5 <= hpmcounter5 + 64'(classes_i[2]);
+        end else if (hpmcounter5_load) hpmcounter5 <= csr_wr_val;
         else if (comm_insn_i == COMM_CSR_INSTR_TYPE_LOAD && !mcountinhibit[5])
           hpmcounter5 <= hpmcounter5 + 1;
         // hpmcounter6 (retired stores)
-        if (hpmcounter6_load) hpmcounter6 <= csr_wr_val;
+        if (Len5Cfg.BB_COMMIT_EN && retired_i != '0 && !mcountinhibit[6]) begin
+          hpmcounter6 <= hpmcounter6 + 64'(classes_i[3]);
+        end else if (hpmcounter6_load) hpmcounter6 <= csr_wr_val;
         else if (comm_insn_i == COMM_CSR_INSTR_TYPE_STORE && !mcountinhibit[6])
           hpmcounter6 <= hpmcounter6 + 1;
       end
     end
+  end else begin : gen_no_hpm
+    logic unused_load;
+
+    assign unused_load = ^{hpmcounter3_load, hpmcounter4_load, hpmcounter5_load, hpmcounter6_load};
+    assign hpmcounter3 = '0;
+    assign hpmcounter4 = '0;
+    assign hpmcounter5 = '0;
+    assign hpmcounter6 = '0;
   end
 
   // -----------

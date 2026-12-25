@@ -66,7 +66,7 @@ struct Decode {
     uint8_t rs1 = 0, rs2 = 0, rs3 = 0, rd = 0, size = 0;
     bool fp_rs1 = false, fp_rs2 = false, fp_rd = false, use_rs3 = false;
     bool use_rs1 = false, use_rs2 = false, write = false, load = false, store = false,
-         branch = false, jump = false, csr = false, supported = true;
+         branch = false, jump = false, csr = false, csr_read = false, supported = true;
 };
 Decode decode(uint32_t instruction);
 uint64_t data_mask(unsigned size);
@@ -144,7 +144,11 @@ class Checker {
     void load_capture(uint32_t index, uint64_t data, bool exception, Stamp);
     void transfer_to_commit(uint32_t rob, Stamp);
     void commit(uint32_t rob, uint64_t pc, uint32_t instruction, uint8_t rd, bool write,
-                uint64_t result, bool exception, Stamp, bool fp_write = false);
+                uint64_t result, bool exception, Stamp, bool fp_rd);
+    // The publication stream retains instruction identity after ROB reuse.
+    void publish(uint32_t rob, uint64_t pc, uint32_t instruction, uint8_t rd, bool write,
+                 uint64_t result, bool exception, Stamp, bool fp_rd, bool block);
+    void drain_store(bool prepared, uint64_t address, uint8_t mask, uint64_t data, Stamp);
     void checkpoint(const std::array<uint64_t, 32> &registers, Stamp,
                     const std::map<uint32_t, uint64_t> &csrs = {},
                     const std::array<uint64_t, 32> *fp_registers = nullptr);
@@ -154,7 +158,7 @@ class Checker {
     }
     void source_at_dispatch(uint32_t rob, uint64_t value, Stamp);
     void flush_frontend(Stamp);
-    void flush_backend(Stamp);
+    void flush_backend(Stamp, unsigned waiting_divides);
     void redirect(uint64_t pc, Stamp);
     void resolve_branch(uint32_t rob, uint64_t next_pc, bool mispredicted, Stamp);
     void tick(Stamp);
@@ -183,9 +187,18 @@ class Checker {
     uint64_t next_id_ = 1, next_reference_ = 0, fetch_order_ = 0, prefix_ = 0, newest_commit_ = 0;
     uint64_t serial_ = 0, committed_count_ = 0, checkpoint_count_ = 0, last_checkpoint_ = 0;
     uint64_t out_of_order_commits_ = 0, squashed_count_ = 0, recoveries_ = 0;
+    uint64_t flushed_divides_ = 0, late_load_responses_ = 0, flush_cycle_ = 0;
     std::map<uint64_t, Ptr> instructions_, architectural_;
     std::deque<Ptr> frontend_;
     std::deque<Ptr> commit_pending_;
+    std::deque<Ptr> published_stores_;
+    struct StoreWrite {
+        uint64_t address;
+        uint8_t mask;
+        uint64_t value;
+    };
+    std::deque<StoreWrite> replay_writes_;
+    void compare_store(const Ptr &, const StoreWrite &, Stamp);
     std::map<uint32_t, Ptr> active_rob_, loads_, stores_;
     struct LoadTransaction {
         Ptr instruction;

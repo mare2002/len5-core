@@ -102,3 +102,34 @@ for p in ("333322","333223","333232","333222","332222","222333","333211","333311
           "332322","332223","222323","333332","333323","233332","333333"):
     SWITCHES["mw"+p]=dict(corrector=dict(precision=list(map(int,p))))
 SWITCHES["mhalf"]=dict(corrector=dict(prior=2,threshold=3,train=12))
+
+# Metadata transport experiments, independent of the choice of Exit TAGE parent.
+for mode in ("global","bank","merge","refresh","kill","age","live"):
+    for depth in ((0,) if mode=="live" else range(17)):
+        SWITCHES[f"z{mode}{depth}"]=dict(corrector=dict(metadata=dict(mode=mode,depth=depth)))
+for rule in ("error","margin","raw","disagree","pred","accepted","blocked","first","help","repair",
+             "prefix","feedback","challenge","adapt","contest"):
+    SWITCHES["z"+rule]=dict(corrector=dict(metadata=dict(rule=rule)))
+SWITCHES["zpipe"]=dict(corrector=dict(metadata=dict(delay=1)))
+SWITCHES["zcarry"]=dict(corrector=dict(metadata=dict(carry=True)))
+SWITCHES["zproof"]=dict(corrector=dict(metadata=dict(proof=True)))
+SWITCHES["ziq"]=dict(corrector=dict(metadata=dict(at_iq=True)))
+SWITCHES["zfolded"]=dict(corrector=dict(metadata=dict(folded=True)))
+SWITCHES["zbyte"]=dict(corrector=dict(metadata=dict(byte=True)))
+for wiring in ("split","stripe","rotate"):
+    SWITCHES["z"+wiring]=dict(corrector=dict(metadata=dict(wiring=wiring)))
+for key,small in {"head":[8,32,64],"short":[16,32,32],"trim":[8,16,32],"zero":[4,8,16]}.items():
+    SWITCHES["z"+key]=dict(corrector=dict(rows=small+[256]*3))
+for n in (2,4,8,16):
+    SWITCHES[f"ztrail{n}"]=dict(corrector=dict(metadata=dict(trail=n)))
+
+for n in (4,8,16,32):
+    SWITCHES[f"zpool{n}"]=dict(corrector=dict(metadata=dict(pool=n,delay=1)))
+for n in (1,2):
+    SWITCHES[f"zbits{n}"]=dict(corrector=dict(metadata=dict(precision=n)))
+for n in (1,2,3):
+    SWITCHES[f"zranks{n}"]=dict(corrector=dict(metadata=dict(ranks=n)))
+for i in (3,4,5):
+    sizes=[16,64,128,256,256,256]
+    sizes[i]=128
+    SWITCHES["zcut"+str(i)]=dict(corrector=dict(rows=sizes))

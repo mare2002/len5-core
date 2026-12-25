@@ -29,14 +29,17 @@ VERILATOR       ?= verilator
 JOBS            ?= 4
 
 # Export only selected elaboration overrides; absent variables retain the SV defaults.
-LEN5_CONFIG_VARS := BOOT_VM_MODE BOOT_PC LEN5_MULTIPLE_ISSUES ISSUE_WIDTH ISSUE_DECODE_SPILL_EN LEN5_M_EN LEN5_DIV_EN \
+LEN5_CONFIG_VARS := NUM_CDB CDB_ROW0 CDB_ROW1 CDB_ROW2 CDB_ROW3 CDB_ROW4 CDB_ROW5 CDB_ROW6 CDB_ROW7 \
+	ALU_RESULT_POLICY MULT_RESULT_POLICY DIV_RESULT_POLICY FPU_RESULT_POLICY \
+	BOOT_VM_MODE BOOT_PC LEN5_MULTIPLE_ISSUES ISSUE_WIDTH ISSUE_DECODE_SPILL_EN LEN5_M_EN LEN5_DIV_EN \
 	LEN5_F_EN LEN5_D_EN LEN5_C_EN LEN5_A_EN LEN5_STORE_LOAD_FWD_EN MAX_EU_N \
 	ONLY_DOUBLEWORD_MEM_ACCESSES LEN5_CSR_HPMCOUNTERS_EN MMAP_MASK BPU_HLEN BPU_BTB_BITS \
 	RAS_DEPTH FETCH_MEMIF_FIFO_DEPTH FETCH_MEM_DRAIN_ON_FLUSH LOAD_BUFFER_DRAIN_ON_FLUSH \
 	FETCH_REQ_SPILL_SKIP FETCH_ANS_SPILL_SKIP IQ_DEPTH LDBUFF_DEPTH STBUFF_DEPTH LSU_SPILL_SKIP \
 	ALU_NUM_UNITS ALU_RS_DEPTH ALU_SPILL_SKIP ALU_RR_ARBITER MULT_NUM_UNITS MULT_RS_DEPTH LEN5_MULT_SERIAL MULT_PIPE_DEPTH \
 	MULT_RR_ARBITER DIV_NUM_UNITS DIV_RS_DEPTH DIV_RR_ARBITER FPU_NUM_UNITS FPU_RS_DEPTH FPU_RR_ARBITER FPU_PIPE_DEPTH \
-	FPU_SPILL_SKIP BU_RS_DEPTH BU_SPILL_SKIP ROB_DEPTH COMMIT_SPILL_SKIP BPU_INIT_C2B
+	FPU_SPILL_SKIP BU_RS_DEPTH BU_SPILL_SKIP BU_EX_RR_ARBITER BU_CDB_RR_ARBITER BB_COMMIT_EN BB_MERGE_MODE BB_DEPTH BB_MAX_INSTR BB_MAX_STORES \
+	PHYS_REGS CHECKPOINT_DEPTH ROB_DEPTH COMMIT_SPILL_SKIP BPU_INIT_C2B
 LEN5_CONFIG_VARS += BP_L0_EN BP_L0_ENTRIES BP_L0_TAG_BITS BP_L0_OFFSET_BITS BP_L1_EN BP_L1_SETS BP_L1_WAYS BP_L1_TAG_BITS BP_L1_OFFSET_BITS \
     BP_EBTB_ENTRIES BP_DIR_PRED BP_HISTORY_BITS BP_HISTORY_CAPACITY BP_DIR_ROWS BP_DIR_CTR_BITS BP_TAGE_N \
     BP_TAGE_WEAK_TAGGED_ALT_EN BP_TAGE_WEAK_POLICY BP_RAS_EN BP_BTQ_DEPTH BP_BTQ_ALLOC_WIDTH
@@ -642,15 +645,64 @@ check-rs-alloc-fifo:
 check-branch-rs-alloc:
 	@bash scripts/sim/check-branch-rs-alloc.sh
 
-# LSU allocation, forwarding, precise completion, and ROB fault ordering.
+# Independent fixed CDB channels and physical writeback.
+.PHONY: check-cdb-units check-cdb compare-cdb
+check-cdb-units: check-physical-reg check-registered-commit check-rs-alloc-fifo
+	@bash scripts/sim/check-cdb-sources.sh
+	@bash scripts/sim/check-arith-cdb.sh
+	@bash scripts/sim/check-block-exec.sh
+	@bash tb/expipe/load-store-unit/check-block-lsu.sh
+
+check-cdb: check-cdb-units | .check-fusesoc
+	@python3 -B scripts/sim/check-block-hierarchy.py
+	@python3 -B scripts/sim/check-cdb-core.py --width-smoke --jobs $(JOBS)
+	@python3 -B scripts/sim/check-cdb-core.py --jobs $(JOBS)
+	@python3 -B scripts/sim/check-block-commit.py --models build/phase3/1 --reuse
+	@python3 -B scripts/sim/check-block-btq.py --channels 4 --alus 4 --jobs $(JOBS)
+
+compare-cdb: | .check-fusesoc
+	@python3 -B scripts/sim/check-cdb-core.py --benchmarks --variants 1 2 4 priority route mul-first mul-route --modes off --jobs $(JOBS)
+
+# Block formation, selective recovery, shared execution and ordered replay.
+.PHONY: check-block-units check-block-commit check-block-diff compare-blocks
+check-block-units: check-renaming check-fpu-units-multi
+	@bash tb/expipe/check-block-table.sh
+	@bash scripts/sim/check-block-exec.sh
+	@bash tb/expipe/load-store-unit/check-block-lsu.sh
+
+check-block-commit: check-block-units | .check-fusesoc
+	@python3 -B scripts/sim/check-block-hierarchy.py
+	@python3 -B scripts/sim/check-block-commit.py
+	@python3 -B scripts/sim/check-block-btq.py --normal build/phase2-perf/off-1/normal/sim-verilator/Vtb_bare
+
+check-block-diff: | .check-fusesoc
+	@python3 -B scripts/sim/compare-blocks.py --diff --modes conventional off backward forward --latencies 1 --jobs $(JOBS)
+	@python3 -B scripts/sim/compare-blocks.py --diff --reuse --directed --modes conventional off backward forward --latencies 1
+
+compare-blocks: | .check-fusesoc
+	@python3 -B scripts/sim/compare-blocks.py --jobs $(JOBS)
+	@python3 -B scripts/sim/compare-blocks.py --report
+
+# Register allocation, forwarding, precise completion and ROB fault ordering.
+.PHONY: check-renaming check-physical-reg check-registered-commit check-rob-precision
+check-renaming: check-physical-reg check-registered-commit check-issue-offer check-rob-precision
+
+check-physical-reg:
+	@bash tb/expipe/check-physical-reg.sh
+
+check-registered-commit:
+	@bash tb/expipe/check-registered-commit.sh
+
+check-rob-precision:
+	@bash scripts/sim/check-lsu-rob-precision.sh
+
 .PHONY: check-issue-offer check-lsu
 check-issue-offer:
 	scripts/sim/check-issue-offer.sh
 
-check-lsu: check-issue-offer
+check-lsu: check-issue-offer check-rob-precision
 	@bash scripts/sim/check-lsu-issue-route.sh
 	@bash scripts/sim/check-lsu-address-select.sh
 	@bash scripts/sim/check-lsu-redesign.sh
-	@bash scripts/sim/check-lsu-rob-precision.sh
 	@bash scripts/sim/check-load-store.sh
 	@LOAD_STORE_TOP=load_store_killed_tb LOAD_BUFFER_DRAIN_ON_FLUSH=1 BUILD_DIR=build/lsu-redesign/killed bash scripts/sim/check-load-store.sh

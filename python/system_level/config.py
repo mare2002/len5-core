@@ -42,6 +42,7 @@ def upto(count: float):
 
 DEFAULT_ARCHITECTURES = ("normal_ooo", "len5_ooo_commit", "basic_block_ooo_commit")
 BLOCK_PRF = "basic_block_unified_prf"
+RTL_BLOCK = "basic_block_rtl"
 IDEAL = "ideal_commit"
 IDEAL_OOO = "ideal_commit_ooo"
 UNIFIED_SUFFIX = "_unified_rs"
@@ -50,7 +51,8 @@ SEPARATE_ARCHITECTURES = (*DEFAULT_ARCHITECTURES, IDEAL, IDEAL_OOO)
 UNIFIED_ARCHITECTURES = tuple(name + UNIFIED_SUFFIX for name in SEPARATE_ARCHITECTURES)
 BRANCH_FORWARDING_ARCHITECTURES = tuple(name + BRANCH_FORWARDING_SUFFIX for name in SEPARATE_ARCHITECTURES)
 WRAPPER_ARCHITECTURES = (*UNIFIED_ARCHITECTURES, *BRANCH_FORWARDING_ARCHITECTURES)
-ARCHITECTURES = Names((*SEPARATE_ARCHITECTURES, *WRAPPER_ARCHITECTURES, BLOCK_PRF))
+SMT_ARCHITECTURES = Names((*SEPARATE_ARCHITECTURES, *WRAPPER_ARCHITECTURES, BLOCK_PRF))
+ARCHITECTURES = Names((*SMT_ARCHITECTURES, RTL_BLOCK))
 WRAPPER_ARCHITECTURES = Names(WRAPPER_ARCHITECTURES)
 BRANCH_FORWARDING_ARCHITECTURES = Names(BRANCH_FORWARDING_ARCHITECTURES)
 UNIFIED_ARCHITECTURES = Names(UNIFIED_ARCHITECTURES)
@@ -71,13 +73,99 @@ def frontend_variant(name: str) -> str | None:
 IDEAL_ARCHITECTURES = Names(name for name in ARCHITECTURES
                             if commit_architecture(name) in (IDEAL, IDEAL_OOO))
 BLOCK_ARCHITECTURES = Names(name for name in ARCHITECTURES
-                            if commit_architecture(name) in (DEFAULT_ARCHITECTURES[2], IDEAL_OOO, BLOCK_PRF))
+                            if commit_architecture(name) in (DEFAULT_ARCHITECTURES[2], IDEAL_OOO, BLOCK_PRF, RTL_BLOCK))
 SMT_MODES = ("disabled", "enabled", "both")
 KINDS = ("alu", "mul", "div", "branch", "jump", "load", "store", "fp")
 INTEGER_UNITS = ("alu", "mul", "div")
 UNIFIED_RS = "unified_int"
 UNIT_FOR = {**{kind: kind for kind in KINDS[:3]}, "branch": "branch", "jump": "branch",
             "load": "lsu", "store": "lsu", "fp": "fp"}
+
+
+@dataclass(frozen=True)
+class CDBPort:
+    channel: int
+    rank: int
+    output: int
+
+
+def rtl_options(config: dict) -> dict:
+    """Resolve the per-backend limits and len5_config_pkg.default_cdb_row."""
+    options = config["simulation"].copy()
+    units = config["execution"]["units"]
+    if config["smt"]["mode"] != "disabled" or options["mode"] != "event_driven" or config["execution"]["shared_rs"]:
+        raise ValueError("basic_block_rtl requires single-thread event_driven execution with separate stations")
+    width = options["cdb_width"] or options["dispatch_width"]
+    integer(width, "basic_block_rtl CDB width", 1, 8)
+    integer(options["dispatch_width"], "basic_block_rtl dispatch width", 1, 8)
+    integer(options["rob_size"], "basic_block_rtl ROB size")
+    integer(config["basic_block"]["max_active_blocks"], "basic_block_rtl block depth")
+    for name, eu in units.items():
+        integer(eu["count"], f"{name} count", 0, 8)
+        integer(eu["rs_size"], f"{name} station depth")
+    if units["lsu"]["count"] not in (0, 2) or units["branch"]["count"] not in (0, 1):
+        raise ValueError("basic_block_rtl supports one branch lane and separate load and store lanes")
+    options["commit_width"] = 1
+    if options["cdb_policy"] != "static":
+        rows = {
+            1: ["STORE,LOAD,BR,ALU,MUL,DIV,FPU"],
+            2: ["ALU,MUL,DIV,BR", "LOAD,ALU[1],STORE,FPU"],
+            3: ["ALU,MUL,DIV", "LOAD,ALU[1]", "BR,ALU[2],STORE,FPU"],
+        }.get(width, ["ALU,MUL,DIV", "LOAD,ALU[1]", "BR,ALU[2],STORE", "FPU,ALU[3]"]
+              + [f"ALU[{i}]" for i in range(4, width)])
+        enabled = {port for key, port in (("lsu", "LOAD"), ("lsu", "STORE"), ("branch", "BR"),
+                                         ("mul", "MUL"), ("div", "DIV"), ("fp", "FPU")) if units[key]["count"]}
+        enabled.update(f"ALU[{i}]" if i else "ALU" for i in range(units["alu"]["count"]))
+        options.update(cdb_policy="static", cdb_width=width,
+                       cdb_rows=[",".join(p for p in row.split(",") if p in enabled) or "NONE" for row in rows])
+    return options
+
+
+def static_cdb_ports(simulation: dict, units: dict) -> dict[str, tuple[CDBPort, ...]]:
+    """Resolve each instruction kind's result ports in ascending local output order."""
+    rows = simulation.get("cdb_rows")
+    if simulation["cdb_policy"] != "static":
+        if rows is not None:
+            raise ValueError("simulation.cdb_rows requires simulation.cdb_policy=static")
+        return {}
+    if simulation["mode"] != "event_driven" or any(unit["count"] == UNLIMITED for unit in units.values()):
+        raise ValueError("static CDBs require event_driven mode and finite execution unit counts")
+    if not isinstance(rows, list) or not 1 <= len(rows) <= 8:
+        raise ValueError("simulation.cdb_rows must list 1 to 8 priority rows")
+    if simulation["cdb_width"] not in (None, len(rows)) or len(rows) > limit(simulation["dispatch_width"]):
+        raise ValueError("static CDB row count must match cdb_width and fit dispatch_width")
+
+    station = {"alu": "ALU", "mul": "MUL", "div": "DIV", "fp": "FPU",
+               "branch": "BR", "jump": "BR", "load": "LOAD", "store": "STORE"}
+    counts = {name: units[UNIT_FOR[kind]]["count"] for kind, name in station.items()}
+    ports = {name: {} for name in counts}
+    for channel, row in enumerate(rows):
+        if not isinstance(row, str) or len(row.split(",")) > 8:
+            raise ValueError(f"CDB[{channel}] requires a comma-separated list of up to 8 ports")
+        padding = False
+        for rank, pair in enumerate(row.split(",")):
+            if pair == "NONE":
+                padding = True
+                continue
+            location = f"CDB[{channel}] rank {rank}"
+            match = re.fullmatch(r"([A-Z]+)(?:\[([0-7])\])?", pair)
+            if padding or not match or match[1] not in counts:
+                raise ValueError(f"invalid port or padding at {location}: {pair}")
+            name, output = match[1], int(match[2] or 0)
+            if not counts[name] or (name in ("LOAD", "STORE", "BR") and output):
+                raise ValueError(f"disabled or invalid port at {location}: {pair}")
+            if previous := ports[name].get(output):
+                raise ValueError(f"duplicate {name}[{output}] at CDB[{previous.channel}] rank {previous.rank} "
+                                 f"and {location}")
+            ports[name][output] = CDBPort(channel, rank, output)
+    for name, count in counts.items():
+        if count and not ports[name]:
+            raise ValueError(f"missing CDB path for {name}")
+    for kind, policy in simulation["result_policy"].items():
+        name = station[kind]
+        if policy == "eu_static" and len(ports[name]) > counts[name]:
+            raise ValueError(f"more CDB output ports than execution units for {name}")
+    return {kind: tuple(ports[name][i] for i in sorted(ports[name])) for kind, name in station.items()}
 
 
 def fixed(value: int) -> dict:
@@ -175,7 +263,8 @@ DEFAULTS = {
     "predictor_area": AREA_DEFAULTS,
     "architectures": {"enabled": list(DEFAULT_ARCHITECTURES)},
     "simulation": {"mode": "event_driven", "seed": 42, "dispatch_width": WIDTH,
-                   "cdb_width": None, "commit_width": None, "rob_size": 32,
+                   "cdb_width": None, "cdb_rows": None, "commit_width": None, "rob_size": 32,
+                   "result_policy": dict.fromkeys((*INTEGER_UNITS, "fp"), "auto"),
                    "max_cycles": 1_000_000, "cdb_policy": "oldest_completed", "record_events": False,
                    "warmup_instructions": 0,
                    "parallel": {"workers": "auto"}},
@@ -183,7 +272,7 @@ DEFAULTS = {
             "dispatch_policy": "majority_feedback", "tie_policy": "retain_priority",
             "workloads": {"thread_0": None, "thread_1": None}, "benchmark_pairs": [],
             "measurement": {"policy": "reference_completion", "reference_thread": "auto"}},
-    "execution": {"units": {"alu": unit(2, 1, 1, 12, WIDTH), "mul": unit(1, 3, 1, 6, WIDTH),
+    "execution": {"units": {"alu": {**unit(2, 1, 1, 12, WIDTH), "rtl_rr": True}, "mul": unit(1, 3, 1, 6, WIDTH),
                             "div": {**unit(1, 8, 8, 4, WIDTH),
                                     "latency": {"type": "uniform", "min": 6, "max": 14}},
                             "branch": unit(1, 1, 1, 8, WIDTH), "lsu": unit(2, 1, 1, 12, WIDTH),
@@ -193,7 +282,7 @@ DEFAULTS = {
         "max_active_blocks": 16, "max_stores_per_new_block": 1, "max_instructions": 32,
         "registers": {"unified_physical": 128, "integer_physical": 64, "fp_physical": 64,
                       "reuse_destination_within_block": True},
-        "merging": {"width": 1, "require_younger_complete": True, "require_older_complete": False,
+        "merging": {"width": 1, "rtl_direction": "backward", "require_younger_complete": True, "require_older_complete": False,
                     "reject_store_conflicts": True, "selection_policy": "oldest_eligible"},
         "flushing": {"width": 2, "direction": "youngest_first",
                      "immediate_logical_invalidation": True,
@@ -326,7 +415,11 @@ def configure(changes: dict | None = None) -> dict:
 
     s = c["simulation"]
     choice(s["mode"], ("event_driven", "statistical"), "simulation.mode")
-    choice(s["cdb_policy"], ("oldest_completed", "len5_priority"), "simulation.cdb_policy")
+    choice(s["cdb_policy"], ("oldest_completed", "len5_priority", "static"), "simulation.cdb_policy")
+    for kind, policy in s["result_policy"].items():
+        choice(policy, ("auto", "eu_static", "rs_static", "rs_shared"), "simulation.result_policy." + kind)
+        if policy != "auto" and s["cdb_policy"] != "static":
+            raise ValueError("simulation.result_policy requires simulation.cdb_policy=static")
     for key in ("dispatch_width", "rob_size", "max_cycles"):
         integer(s[key], "simulation." + key, unlimited=key != "max_cycles")
     for key in ("cdb_width", "commit_width"):
@@ -383,6 +476,11 @@ def configure(changes: dict | None = None) -> dict:
         for key in ("rs_size", "rs_issue_width"):
             integer(eu[key], path + "." + key, unlimited=True)
         distribution(eu["latency"], path + ".latency", minimum=0)
+    if static_cdb_ports(s, execution["units"]):
+        s["cdb_width"] = len(s["cdb_rows"])
+    boolean(execution["units"]["alu"]["rtl_rr"], "execution.units.alu.rtl_rr")
+    if RTL_BLOCK in enabled:
+        static_cdb_ports(rtl_options(c), execution["units"])
 
     b = c["basic_block"]
     for key in ("max_active_blocks", "max_stores_per_new_block"):
@@ -395,6 +493,7 @@ def configure(changes: dict | None = None) -> dict:
     integer(registers["fp_physical"], "basic_block.registers.fp_physical", 33, unlimited=True)
     required(registers["reuse_destination_within_block"], "basic_block.registers.reuse_destination_within_block")
     merge, flush = b["merging"], b["flushing"]
+    choice(merge["rtl_direction"], ("none", "backward", "forward"), "basic_block.merging.rtl_direction")
     for name, policy in (("merging", merge), ("flushing", flush)):
         integer(policy["width"], f"basic_block.{name}.width", unlimited=True)
     for key in ("require_younger_complete", "reject_store_conflicts"):
@@ -661,7 +760,7 @@ def variant_config(config: dict, architecture: str, *, validate: bool = True) ->
         else:
             raise ValueError(f"unsupported frontend option {opt!r}")
     result["architectures"]["enabled"] = [backend_name(architecture)]
-    if backend_name(architecture) == BLOCK_PRF:
+    if backend_name(architecture) in (BLOCK_PRF, RTL_BLOCK):
         result["basic_block"]["merging"]["width"] = 1
         result["basic_block"]["flushing"]["width"] = 1
     return configure(result) if validate else result

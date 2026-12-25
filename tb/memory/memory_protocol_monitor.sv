@@ -12,7 +12,7 @@ module memory_protocol_monitor #(
   flush_i,
   load_flush_i,
   stop_i,
-  retire_i,
+  input logic [31:0]                 retire_i,
   input logic [2:0]                  req_i,
   gnt_i,
   valid_i,

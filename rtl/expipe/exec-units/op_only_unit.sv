@@ -42,14 +42,12 @@ module op_only_unit #(
   input logic     [len5_pkg::XLEN-1:0] rs1_value_i,
   input rob_idx_t                      dest_idx_i,
 
-  // Hanshake from/to the CDB
-  input  logic cdb_ready_i,
-  input  logic cdb_valid_i,  // to know if the CDB is carrying valid data
-  output logic cdb_valid_o,
-
-  // Data from/to the CDB
-  input  cdb_data_t cdb_data_i,
-  output cdb_data_t cdb_data_o
+  // CDB
+  input  logic                            cdb_ready_i,
+  output logic                            cdb_valid_o,
+  output cdb_data_t                       cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0] cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0] cdb_data_i
 );
 
   import len5_config_pkg::*;

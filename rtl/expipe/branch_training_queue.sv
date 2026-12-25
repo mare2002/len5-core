@@ -4,6 +4,9 @@
 `include "len5_typedef.svh"
 
 module branch_training_queue #(
+  parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type block_t = `LEN5_BB_IDX_T(Len5Cfg),
+  localparam type bb_event_t = `LEN5_BB_EVENT_T(Len5Cfg),
   parameter int unsigned Depth = 16,
   parameter int unsigned IssueWidth = 1,
   parameter int unsigned AllocWidth = IssueWidth,
@@ -25,6 +28,9 @@ module branch_training_queue #(
 ) (
   input logic clk_i,
   input logic rst_ni,
+
+  input bb_event_t                bb_i,
+  input block_t [IssueWidth-1:0] issue_block_i,
 
   // Allocation at issue
   input  logic                 [IssueWidth-1:0] issue_valid_i,
@@ -121,7 +127,8 @@ module branch_training_queue #(
   owner_t     owner_q  [Depth];
   payload_t   payload_q[Depth];
   logic [Depth-1:0] valid, confirmed, flush_boundary;
-  logic [Depth-1:0] resolve_match, observe_match;
+  logic [Depth-1:0] resolve_match, observe_match, killed, publishing;
+  logic [Depth-1:0] retained;
   idx_t head_q, tail_q, flush_tail;
   logic no_boundary;
   count_t added_count;
@@ -132,6 +139,10 @@ module branch_training_queue #(
   logic [Depth-1:0] insert;
   lane_t insert_lane[Depth];
   logic [PushWidth-1:0] slot_available;
+
+  logic unused_event;
+
+  assign unused_event = ^{bb_i.active, bb_i.restart, bb_i.reclaim, bb_i.released};
 
   // Training head
   // -------------
@@ -254,12 +265,33 @@ module branch_training_queue #(
     assign valid[i] = curr_state[i] != BTQ_S_EMPTY;
     // Include a same-edge confirmation and the old head even if it pops.
     assign confirmed[i] = curr_state[i] == BTQ_S_CONFIRMED || observe_match[i];
-    assign flush_boundary[i] = confirmed[Prev] && !confirmed[i];
+    assign retained[i] = confirmed[i] || (bb_i.redirect && valid[i] && !killed[i]);
+    assign flush_boundary[i] = retained[Prev] && !retained[i];
+
+    if (Len5Cfg.BB_COMMIT_EN) begin : gen_block
+      block_t block_q;
+
+      // Once resolved, the block association outlives the recycled ROB tag.
+      always_ff @(posedge clk_i) begin : association
+        if (insert[i]) block_q <= issue_block_i[insert_lane[i]];
+        else if (bb_i.combine && block_q == bb_i.absorbed) block_q <= bb_i.survivor;
+      end
+
+      assign killed[i]     = bb_i.kill[block_q];
+      assign publishing[i] = bb_i.publish && bb_i.head == block_q;
+    end else begin : gen_ordered
+      logic unused_issue;
+
+      assign unused_issue  = ^{issue_block_i, bb_i};
+      assign killed[i]     = 1'b0;
+      assign publishing[i] = 1'b0;
+    end
 
     // Each slot matches its ROB index only while waiting for the corresponding event.
     assign resolve_match[i] = curr_state[i] == BTQ_S_PENDING && !flush_i && branch_writeback_i.valid &&
         branch_writeback_i.rob_idx == owner_q[i].rob && (owner_q[i].cfi_class == BTQ_BRANCH || target_aligned);
-    assign observe_match[i] = curr_state[i] == BTQ_S_READY && observe_valid_i && observe_rob_i == owner_q[i].rob;
+    assign observe_match[i] = curr_state[i] == BTQ_S_READY &&
+        (publishing[i] || (observe_valid_i && observe_rob_i == owner_q[i].rob));
 
 `ifndef SYNTHESIS
     localparam idx_t NextIdx = Depth == 1 ? '0 : idx_t'(i + 1);
@@ -296,7 +328,7 @@ module branch_training_queue #(
           end else if (pop && head_q == idx_t'(i)) next_state[i] = BTQ_S_EMPTY;
         end
         BTQ_S_PENDING: begin
-          if (flush_i) begin
+          if (flush_i || killed[i]) begin
             next_state[i] = BTQ_S_EMPTY;
           end else if (resolve_match[i]) begin
             next_state[i] = BTQ_S_READY;
@@ -310,7 +342,7 @@ module branch_training_queue #(
           // A restarting branch retires on the edge that discards its suffix.
           if (observe_match[i]) begin
             next_state[i] = BTQ_S_CONFIRMED;
-          end else if (flush_i) begin
+          end else if (flush_i || killed[i]) begin
             next_state[i] = BTQ_S_EMPTY;
           end
         end
@@ -390,6 +422,7 @@ module branch_training_queue #(
       if (pop) head_q <= Depth == 1 ? '0 : head_q + 1'b1;
 
       if (flush_i) tail_q <= no_boundary ? head_q : flush_tail;
+      else if (bb_i.redirect && |(valid & ~retained)) tail_q <= no_boundary ? head_q : flush_tail;
       else tail_q <= Depth == 1 ? '0 : tail_q + idx_t'(added_count);
     end
   end
@@ -419,7 +452,7 @@ module branch_training_queue #(
   count_t count_q, discarded;
 
   assign count_q = count_t'($countones(valid));
-  assign discarded = flush_i ? count_t'($countones(valid & ~confirmed)) : '0;
+  assign discarded = flush_i || bb_i.redirect ? count_t'($countones(valid & ~retained)) : '0;
 
   localparam int unsigned BundleShift = ByteBits + $clog2(FetchWidth);
 
@@ -513,7 +546,7 @@ module branch_training_queue #(
   assert property (@(posedge clk_i) disable iff (!rst_ni)
       flush_i |=> tail_q == (Depth == 1 ? '0 : idx_t'($past(tail_q) - idx_t'($past(discarded)))));
   assert property (@(posedge clk_i) disable iff (!rst_ni) $onehot0(resolve_match));
-  assert property (@(posedge clk_i) disable iff (!rst_ni) $onehot0(observe_match));
+  assert property (@(posedge clk_i) disable iff (!rst_ni) !bb_i.publish |-> $onehot0(observe_match));
 
   final
     if (bp_stats) begin

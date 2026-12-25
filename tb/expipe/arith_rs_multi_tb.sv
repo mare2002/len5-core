@@ -72,6 +72,8 @@ module arith_rs_multi_case #(
   if (FPU) begin : gen_fpu
     arith_rs_fpu #(.Len5Cfg(Cfg)) dut (
       .clk_i, .rst_ni, .flush_i(flush), .issue_valid_i(issue_valid), .issue_ready_o(issue_ready),
+      .block_mode_i(1'b0), .issue_block_i('0), .kill_i('0),
+      .merge_i(1'b0), .absorbed_i('0), .survivor_i('0),
       .issue_eu_ctl_i(issue_ctl), .issue_frm_i(issue_frm), .issue_rs1_i(issue_rs1),
       .issue_rs2_i(issue_rs2), .issue_rs3_i(issue_rs3), .issue_dest_rob_idx_i(issue_tag),
       .cdb_ready_i(cdb_ready), .cdb_valid_i(cdb_valid_in), .cdb_valid_o(cdb_valid_out),
@@ -95,6 +97,8 @@ module arith_rs_multi_case #(
     assign request_frm = '0;
     arith_rs #(.Len5Cfg(Cfg), .EU(EU_INT_ALU)) dut (
       .clk_i, .rst_ni, .flush_i(flush), .issue_valid_i(issue_valid), .issue_ready_o(issue_ready),
+      .block_mode_i(1'b0), .issue_block_i('0), .kill_i('0),
+      .merge_i(1'b0), .absorbed_i('0), .survivor_i('0),
       .issue_eu_ctl_i(issue_ctl), .issue_rs1_i(issue_rs1), .issue_rs2_i(issue_rs2),
       .issue_dest_rob_idx_i(issue_tag), .cdb_ready_i(cdb_ready), .cdb_valid_i(cdb_valid_in),
       .cdb_valid_o(cdb_valid_out), .cdb_data_i(cdb_in), .cdb_data_o(cdb_out),

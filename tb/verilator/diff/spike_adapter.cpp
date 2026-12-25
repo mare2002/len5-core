@@ -149,6 +149,9 @@ ReferenceRecord SpikeReference::step() {
     // Compare raw register bits, including NaN boxing, without host FP conversions.
     auto fp = [&](unsigned reg) { return s->FPR[reg].v[0] & fp_mask; };
     r.rs1_value = r.decoded.fp_rs1 ? fp(r.decoded.rs1) : s->XPR[r.decoded.rs1];
+    // A pure CSR read feeds the old CSR value to the ALU, even for rd=x0.
+    if (r.decoded.supported && r.decoded.csr_read)
+        r.rs1_value = m.cpu->get_csr(r.instruction >> 20);
     r.rs2_value = r.decoded.fp_rs2 ? fp(r.decoded.rs2) : s->XPR[r.decoded.rs2];
     r.rs3_value = fp(r.decoded.rs3);
     auto retired = s->minstret->read();

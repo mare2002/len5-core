@@ -69,6 +69,51 @@ load_alignment:
     bne s1, t0, fail
     li t0, 0x456
     bne a0, t0, fail
+    sd zero, 0(s0)
+
+    /* An indirect branch target fault must preserve the old link in a1.
+     * Both younger a0 versions and the store are speculative at the trap. */
+    li s2, 0
+    la s4, jump_alignment
+    addi s3, s4, 18
+    mv a0, s7
+    mv a1, s8
+jump_alignment:
+    jalr a1, 0(s3)
+    li a0, 0x234
+    li a0, 0x456
+    sd s7, 0(s0)
+    li t0, 5
+    bne s1, t0, fail
+    bne a1, s8, fail
+    li t0, 0x456
+    bne a0, t0, fail
+    ld t0, 0(s0)
+    bne t0, s7, fail
+    sd zero, 0(s0)
+
+    /* The older divide must retire before the illegal opcode traps. Check
+     * the full zero-extended word in mtval after the ROB has been flushed. */
+    li s2, 2
+    li s3, 0x89abcd7b
+    la s4, illegal_opcode
+    li t0, 0x12300000000
+    li t1, 0x100000000
+    divu a0, t0, t1
+illegal_opcode:
+    .word 0x89abcd7b
+    li t0, 6
+    bne s1, t0, fail
+
+    /* A read-only CSR write traps without changing a0. The saved word
+     * must now belong to this instruction, including its immediate. */
+    li s3, 0xc000d573
+    la s4, illegal_csr
+illegal_csr:
+    csrrwi a0, cycle, 1
+    li t0, 7
+    bne s1, t0, fail
+    bne a0, s7, fail
     li t0, 0x20000100
     sd zero, 0(t0)
 1:  j 1b

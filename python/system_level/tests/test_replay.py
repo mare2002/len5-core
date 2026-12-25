@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from system_level.analysis import experiment, program_for
 from system_level.benchmarks import select_benchmark_pairs
-from system_level.config import ARCHITECTURES, configure, fixed, unit
+from system_level.config import SMT_ARCHITECTURES, configure, fixed, unit
 from system_level.instruction import Instruction
 from system_level.plots import group_bars
 from system_level.results import benchmark_summary
@@ -26,7 +26,7 @@ class ReplayTests(unittest.TestCase):
             "policy": "reference_completion", "reference_thread": 0}},
             "execution": {"units": {"alu": unit(1, 0, 1, 4, 1)}},
             "simulation": {"record_events": True, "dispatch_width": 2, "commit_width": 2}})
-        for arch in ARCHITECTURES:
+        for arch in SMT_ARCHITECTURES:
             with self.subTest(arch=arch):
                 smt = SMT(arch, config, long, timing, other_program=short, names=("long", "short"))
                 report = smt.run()
@@ -55,7 +55,7 @@ class ReplayTests(unittest.TestCase):
         cfg = configure({"smt": {"mode": "enabled", "measurement": {"reference_thread": 0}},
                          "simulation": {"record_events": True, "dispatch_width": 4, "commit_width": 2},
                          "execution": {"units": {"alu": unit(2, 0, 1, 10, 2)}}})
-        sim = SMT(ARCHITECTURES[0], cfg, p, times, names=("same", "same"))
+        sim = SMT(SMT_ARCHITECTURES[0], cfg, p, times, names=("same", "same"))
         r = sim.run()
         first, other = r["threads"]
         self.assertEqual(r["cycles"], first["completion_cycle"])
@@ -76,7 +76,7 @@ class ReplayTests(unittest.TestCase):
 
     def test_mixed_spike_and_synthetic_baselines_replay_and_cache(self):
         trace = Path(__file__).parent / "fixtures" / "hello-world.spike.log"
-        config = configure({"architectures": {"enabled": list(ARCHITECTURES)},
+        config = configure({"architectures": {"enabled": list(SMT_ARCHITECTURES)},
             "smt": {"mode": "both", "measurement": {
             "reference_thread": 0},
             "workloads": {"thread_0": {"name": "hello", "type": "spike", "trace": str(trace)},
@@ -90,7 +90,7 @@ class ReplayTests(unittest.TestCase):
             report = experiment(config, [42, 43], cache=cache)
             self.assertEqual(report, experiment(config, [42, 43], cache=cache))
             self.assertEqual(loader.call_count, 3)
-        for arch in ARCHITECTURES:
+        for arch in SMT_ARCHITECTURES:
             first, second, smt = [r for r in report["runs"] if r["architecture"] == arch and r["seed"] == 42]
             self.assertEqual([r["isolated_thread"] for r in (first, second)], [0, 1])
             self.assertEqual([r["workload"] for r in (first, second)], ["hello", "random-short"])
@@ -104,7 +104,7 @@ class ReplayTests(unittest.TestCase):
         benchmark = benchmark_summary("test", {"hello + random-short": report})
         bars = Mock()
         group_bars(bars, benchmark["benchmarks"], [r for r in benchmark["metrics"] if r["metric"] == "ipc"], "benchmark")
-        self.assertEqual(bars.bar.call_count, 3 * len(ARCHITECTURES))
+        self.assertEqual(bars.bar.call_count, 3 * len(SMT_ARCHITECTURES))
 
     def test_reference_auto_chooses_cycles_instead_of_instruction_count(self):
         def only(kind):
@@ -159,7 +159,7 @@ class ReplayTests(unittest.TestCase):
                          "branch": {"misprediction_probability": 0},
                          "basic_block": {"max_active_blocks": 6}, "simulation": {"record_events": True}})
         late = [Timing(30, "l1", 0, False, 0)] + [Timing(1, "l1", 0, False, 0)] * 4
-        sim = SMT(ARCHITECTURES[2], cfg, p, (late, late[1:3]), other_program=fast, names=("slow", "fast"))
+        sim = SMT(SMT_ARCHITECTURES[2], cfg, p, (late, late[1:3]), other_program=fast, names=("slow", "fast"))
         r = sim.run()
         dispatches = {(e["thread_id"], e["block"]) for e in events(r, "block_dispatch")}
         merges = events(r, "merge")

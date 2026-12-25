@@ -6,7 +6,7 @@ Normal simulation and the existing execution trace remain available without link
 Spike. The FS/fcsr support described below is implemented in the processor RTL
 and therefore also applies to ordinary simulation.
 
-The supported instruction scope is **RV64IMFD and CSR operations on mstatus, fcsr,
+The supported instruction scope is **RV64IMFD, WFI and CSR operations on mstatus, fcsr,
 frm, fflags, mtvec, mscratch, mepc, mcause and mtval**, in machine mode with the legacy or TC_SRAM memory backend. This is
 limited to ordinary instruction execution: traps/interrupts, other CSRs,
 fences, atomics, compressed instructions, MMIO reads and self-modifying code
@@ -158,25 +158,136 @@ status as a failed run; the precise checker result remains in `report.json`.
 A checker pass is not a separate
 interpretation of the program's exit byte.
 
-## Architecture and verification coverage
+## Basic-block publication
+
+Use the same Verilator 5.040 and Spike installation for all configurations.
+The following command builds W4 models with two ALUs, four ALU issue lanes
+and SRAM latency one. It runs the Phase 1 archive, conventional commitment
+in the working tree, and block commitment with merging off, backward and
+forward. Add `2` after `--latencies 1` for the second memory latency.
+
+```sh
+python3 scripts/sim/compare-blocks.py --diff --latencies 1 --jobs 2 \
+    --output build/phase2-stock-diff
+
+# Reuse the models for mixed execution, rename, three apps and ten dependency seeds.
+python3 scripts/sim/compare-blocks.py --diff --reuse --directed --latencies 1 \
+    --output build/phase2-stock-diff
+
+# Check another byte-addressed image with the same block models.
+python3 scripts/sim/compare-blocks.py --diff --reuse --latencies 1 \
+    --modes off backward forward --image build/main.hex \
+    --output build/phase2-stock-diff
+```
+
+The checked suite runs eight independent loads and the six Embench images
+`nsichneu`, `statemate`, `matmult-int`, `aha-mont64`, `crc32` and `st`.
+It uses the project's `SPIKE_CHECK` compile switch described below.
+The `--directed` suite adds `multiple_exec_integration`, `phase1_renaming`,
+`load_store`, `shift`, `hello_world` and seeds 0 through 9. Together the
+two suites exercise 22 images per configuration.
+For timing measurements, omit `--diff` and use the same output directory
+with `--reuse`. This additionally runs the stock images with timing output.
+The script fails if any image fails. Each model records `diff-summary.json`
+and `diff/<image>/logs/diff/report.json` separately from ordinary timing runs.
+After the ordinary runs, use `--report` in place of `--reuse` to check
+firmware hashes and instruction counts and generate `comparison.csv`.
+Use `--diff --report` to do the same for the Spike runs. The stock timing
+images compare the kernel's instruction count because formatting different
+cycle values can change the total instruction count at EXIT.
+Use `--reuse` only for unchanged RTL and configuration.
+Firmware that deliberately traps, such as `tb/expipe/phase2_blocks.S`,
+uses the separate self-checking path without `--diff`.
+
+With `BB_COMMIT_EN=1`, a simulation-only instruction queue in
+`rtl/expipe/commit-unit/bb_trace.svh` retains the PC, encoding, destination
+and registered result of each accepted instruction. It pairs completion
+with exactly one unfinished producer before a ROB tag can be reused.
+Redirects discard the killed suffix, merges reassign its surviving ownership,
+and a restart discards the speculative attempt before precise replay.
+
+At publication every instruction in the group advances Spike in program order,
+including intermediate writes to the same destination. Each record checks
+the PC, encoding, write enable, destination bank and index, result and
+exception. The next instruction supplies the deferred next-PC check. After
+the entire group, one checkpoint compares all confirmed integer and FP
+values and supported CSRs. Serial instructions and precise replay use the
+individual retirement outputs. Checkpoint and instruction counts can differ.
+
+The checker queues published stores for comparison against actual ordered
+external writes. Precise stores have the reverse timing and must already
+have an observed external write when they retire. The checker also tracks
+response tags and rejects duplicate, missing or faulting writes. The first
+EXIT observation fixes performance measurements. During the testbench's
+subsequent grace period, WFI can fall through into more code, so all
+additional retirements are checked and store responses must drain before
+the testbench closes. The Spike commit count can exceed the performance
+counter's retirement count.
+
+Block checking observes publication and memory effects. The conventional
+pipeline's speculative per-operand diagnostics described below require
+`BB_COMMIT_EN=0`. For block runs `--diff-fault register` and
+`--diff-fault cdb` corrupt a published result, and `--diff-fault store`
+misclassifies the first external write.
+
+## Conventional retirement and verification coverage
 
 Spike advances an independent architectural stream. Accepted fetches acquire
-sequence associations; FIFO frontend identity and active ROB/LSQ tables carry
-those records through execution. Commit removes active ROB ownership immediately
-without generations. Deferred next-PC checks and complete-prefix comparisons use
-the actual LEN5 integer register file. Stores have separate authorization and
-external-completion lifetimes. Tentative errors become confirmed at commit or an
-irreversible write; FST annotations retain both timestamps.
+sequence numbers that follow them through dispatch, execution and retirement.
+The checker queues the ROB tag at each accepted transfer to the commit spill.
+Retirement must match both the queued tag and the next Spike record. A squash
+releases the remaining tags. The checker samples the actual destination and
+write enable from the retirement outputs. The FP selector identifies the bank
+only for enabled writes, so an integer x0 write fails and an f0 write is checked.
 
-Store ordering is checked in the checker's program-order queue at the actual
-external write, using observed CPU addresses and byte masks. Disjoint older
-loads/stores do not block it. Unknown older addresses block the write; overlapping
-loads must have captured their values and overlapping stores must have written.
-ROB clearance alone does not require older loads to finish on the CDB.
+The monitor captures the actual instruction word from each accepted
+`comm_instr_o` lane. A simulation-only array in commit holds these words by
+ROB tag for the retirement trace and injected execution faults. The retirement
+check compares `retire_instr` against Spike, reads the PC and destination
+from the commit datapath and uses `retire_except` to distinguish exceptions
+from branch redirects and floating-point flags.
 
-See [the signal map and architecture](ARCHITECTURE.md) for exact handshakes,
-out-of-order commit semantics, per-stage verified fields, waveform layout and
-unsupported interfaces. The generated artifacts are `logs/diff/report.json`,
+Zero-mask CSRRS, CSRRC, CSRRSI and CSRRCI feed the CSR read port into
+the ALU. The checker compares each accepted lane's first ALU operand at
+dispatch and execution with Spike's pre-instruction CSR value. CSR operations
+that update state use the serial operand path.
+
+After the edge, the checker reads the confirmed mapping for each integer and
+FP register. All mappings start invalid and x0 stays unmapped. Reset leaves
+physical register data untouched. An invalid mapping returns zero without a
+physical register read. A valid mapping selects its physical register,
+including P0.
+
+The deferred next-PC check uses the following committed instruction. Tentative
+errors become confirmed at commit or an irreversible write. FST annotations
+retain both timestamps.
+
+Stores have separate authorization and external-completion lifetimes. Ordered
+ROB clearance requires older loads to complete via the registered CDB.
+At each external write, the checker independently checks store authorization
+and ordering against observed addresses and byte masks. Unknown older addresses
+block a write. Overlapping older loads must have captured their values and
+overlapping older stores must have written.
+
+The integration suite counts the ALUs, multipliers, dividers and FP units in
+the elaborated hierarchy and compares them with each requested configuration.
+
+Run `make check-multiple-exec-integration INTEGRATION_CASES=rename` to exercise
+four issue lanes, two ALUs, 72 physical names, one RAS checkpoint and eight-cycle
+data memory. This case requires overlapping loads, a pending divide at flush and
+a squashed load response arriving on a later cycle. It runs the precise fault
+program separately because Spike checking stops at a trap.
+
+For randomized checks, the following command also runs seeds 0 through 9.
+Each seed generates 400 instruction groups using a small register pool,
+initialized memory, mixed RV64IMFD data dependencies and forward branches.
+Assembly and per-program results stay in `build/multiple-exec-integration/`.
+
+```sh
+python3 scripts/sim/check-multiple-exec-integration.py --simulate --cases rename --rename-seeds 10
+```
+
+The generated artifacts are `logs/diff/report.json`,
 `annotated.fst`, `annotated.gtkw`, `fields.json` and an event spool; the original
 `logs/waves.fst` is preserved. With waves disabled, only `logs/diff/report.json`
 is produced by the checker; comparison journaling and FST merging are skipped.
@@ -197,8 +308,8 @@ checker options, such as `--diff-recovery 20000` or `--diff-fault cdb`.
 `DUMP_TRACE=true` enables the existing committed-instruction text log, independently
 of checking and waveforms. Each entry contains the logger timestamp, core ID,
 instruction PC and encoding, followed by a line containing the destination-register
-value when a register is written. The existing logger buffers commit notifications
-by ROB order; its timestamp is the time the buffered entry is printed.
+value when an integer register is written. The timestamp marks the retirement
+edge. The logger also checks the expected ROB index, including at redirects.
 For verified applications the file is `build/sim-common/logs/sim-trace.log`;
 for verified benchmarks it is `build/<suite>_debug/run/<benchmark>/logs/sim-trace.log`.
 Ordinary FuseSoC runs retain the `build/sim-common/sim-trace.log` link.
@@ -230,7 +341,7 @@ It does not mask FS or SD differences and does not force Spike's FS to Dirty.
 Both models execute the firmware's initialization sequence. The initial `fcsr`
 value is checked without writing it through Spike's FS-sensitive write hook.
 Reference lookahead stops at an unsupported instruction while older instructions
-continue to be checked; this permits the normal exit store before the trailing WFI.
+continue to be checked. WFI itself is checked as a hint.
 
 F/D checking includes arithmetic, fused operations (all three operands), conversions,
 comparisons, classification, moves and loads/stores. Source and destination register
@@ -263,3 +374,14 @@ bottlenecks, optimization results, and reproducible benchmark commands.
 See [actual results and known failures](VALIDATION.md) for the latest FS/fcsr
 validation and historical results. Unsupported trap behavior is not counted
 as verified execution.
+
+### Fixed result channels
+
+The [CDB regression](../../../doc/cdb.md) uses the same differential
+checker for each topology. The conventional monitor takes the intersection
+of each station's valid and ready vectors, then reads every selected
+payload and entry index using the XML stride for that local output.
+No priority or channel order is inferred from the ROB tag. In block mode
+the simulation ledger applies each live registered result to its original
+instruction before publication. This preserves intermediate values even
+when the physical name has a newer producer.

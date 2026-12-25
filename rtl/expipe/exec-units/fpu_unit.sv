@@ -17,6 +17,7 @@ module fpu_unit #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
   localparam int unsigned RsIdxLen = Len5Cfg.FPU_RS_DEPTH > 1 ? $clog2(Len5Cfg.FPU_RS_DEPTH) : 1,
   localparam type rs_idx_t = logic [RsIdxLen-1:0],
@@ -27,6 +28,15 @@ module fpu_unit #(
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
+
+  // Selective recovery and block association
+  input logic                              block_mode_i,
+  input bb_idx_t [Len5Cfg.ISSUE_WIDTH-1:0] issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0]    kill_i,
+  input logic                              merge_i,
+  input bb_idx_t                           absorbed_i,
+  input bb_idx_t                           survivor_i,
+
   // Issue stage
   input logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_valid_i,
   output logic [Len5Cfg.ISSUE_WIDTH-1:0] issue_ready_o,
@@ -40,11 +50,11 @@ module fpu_unit #(
   // CSR frm
   input logic [csr_pkg::FCSR_FRM_LEN-1:0] csr_frm_i,
   // CDB
-  input logic cdb_ready_i,
-  output logic cdb_valid_o,
-  input logic cdb_valid_i,  // to know if the CDB is carrying valid data
-  input cdb_data_t cdb_data_i,
-  output cdb_data_t cdb_data_o
+  input  logic      [Len5Cfg.CDB_PORTS-1:0] cdb_ready_i,
+  output logic      [Len5Cfg.CDB_PORTS-1:0] cdb_valid_o,
+  output cdb_data_t [Len5Cfg.CDB_PORTS-1:0] cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0]   cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0]   cdb_data_i
 );
 
   import len5_pkg::*;
@@ -79,6 +89,12 @@ module fpu_unit #(
     .clk_i               (clk_i),
     .rst_ni              (rst_ni),
     .flush_i             (flush_i),
+    .block_mode_i        (block_mode_i),
+    .issue_block_i       (issue_block_i),
+    .kill_i              (kill_i),
+    .merge_i             (merge_i),
+    .absorbed_i          (absorbed_i),
+    .survivor_i          (survivor_i),
     .issue_valid_i       (issue_valid_i),
     .issue_ready_o       (issue_ready_o),
     .issue_eu_ctl_i      (issue_eu_ctl_i),

@@ -1,0 +1,353 @@
+# Opt-in LEN5 predictor comparison. No default profile changes.
+# sc_study supplies the cached input and warm/timed boundaries per workload.
+architectures:
+  enabled: [basic_block_ooo_commit]
+frontends: [branch_prediction]
+branch_prediction:
+  defaults:
+    l0: {storage: single_exit}
+    l1: {storage: single_exit}
+    predictor: {pc_mode: fetch_start}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  profiles:
+  - name: dual__ways14__mbound6__mcpeak__mshare24__msunanimous__zrefresh0__zfolded
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [1, 1, 1, 1, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 4
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        support_gate: unanimous
+        metadata: {mode: refresh, depth: 0, folded: true}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways24__mbound6__mcpeak__mshare24__mthreshold2__zrefresh0__zfolded
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [2, 2, 2, 2, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 2
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        metadata: {mode: refresh, depth: 0, folded: true}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways14__mbound6__mcpeak__mshare24__msunanimous__zlive0__zpipe
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [1, 1, 1, 1, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 4
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        support_gate: unanimous
+        metadata: {mode: live, depth: 0, delay: 1}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways24__mbound6__mcpeak__mshare24__mthreshold2__zlive0__zpipe
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [2, 2, 2, 2, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 2
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        metadata: {mode: live, depth: 0, delay: 1}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways14__mbound6__mcpeak__mshare24__msunanimous__zrefresh0__zfolded__zpipe
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [1, 1, 1, 1, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 4
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        support_gate: unanimous
+        metadata: {mode: refresh, depth: 0, folded: true, delay: 1}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways24__mbound6__mcpeak__mshare24__mthreshold2__zrefresh0__zfolded__zpipe
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [2, 2, 2, 2, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 2
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        metadata: {mode: refresh, depth: 0, folded: true, delay: 1}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways14__mbound6__mcpeak__mshare24__msunanimous__zrefresh0__zfolded__zbyte
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [1, 1, 1, 1, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 4
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        support_gate: unanimous
+        metadata: {mode: refresh, depth: 0, folded: true, byte: true}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+  - name: dual__ways24__mbound6__mcpeak__mshare24__mthreshold2__zrefresh0__zfolded__zbyte
+    predictor:
+      type: tage_exit
+      hysteresis: 1
+      merge: true
+      sequence: {partial: true, deepen: true, credit: true, fold: false, agree: false, transition: true}
+      policy: longest
+      training: {exception: fork, silent: true, footprint: pair}
+      ways: [2, 2, 2, 2, 4, 4]
+      corrector:
+        minimal: lane
+        history: [2, 4, 8, 16, 32, 64]
+        rows: [16, 64, 128, 256, 256, 256]
+        bits: 3
+        lanes: 8
+        guard: all
+        prior: 3
+        threshold: 2
+        train: 16
+        policy: score
+        balanced: true
+        deep: true
+        bound: true
+        extra_cycle: 1
+        pipeline: raw
+        early_bypass: true
+        shared_low: 2
+        group: 4
+        metadata: {mode: refresh, depth: 0, folded: true, byte: true}
+    sets: [128, 128, 256, 256, 128, 128]
+    bim: {entries: 2048}
+analysis:
+  seeds: [42]
+simulation:
+  parallel: {workers: 1}
+  seed: 42
+  dispatch_width: 4
+  cdb_width: 4
+  commit_width: 4
+  rob_size: 32
+  max_cycles: 2000000
+  record_events: false
+smt: {mode: disabled}
+execution:
+  units:
+    alu:
+      count: 2
+      rs_size: 8
+      rs_issue_width: 2
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    mul:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 1}
+    div:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 8
+      latency: {type: uniform, min: 6, max: 14}
+    branch:
+      count: 1
+      rs_size: 4
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    lsu:
+      count: 2
+      rs_size: 24
+      rs_issue_width: 2
+      initiation_interval: 1
+      latency: {type: fixed, value: 0}
+    fp:
+      count: 1
+      rs_size: 8
+      rs_issue_width: 1
+      initiation_interval: 1
+      latency: {type: fixed, value: 4}
+basic_block:
+  registers: {integer_physical: 64, fp_physical: 64}
+  max_active_blocks: 16
+  max_instructions: 32
+  max_stores_per_new_block: 1
+frontend:
+  fetch_width: 8
+  icache: {perfect: true}
+  l0_btb: {entries: 8, ways: 8, tag_bits: 12}
+  l1_btb: {sets: 128, ways: 2, tag_bits: 18, extended_entries: 64}
+  ras: {depth: 4}
+  btq: {capacity: 16, allocation_width: 4}
+  bim: {entries: 2048}
+  tage:
+    tables:
+    - {entries: 128, tag_bits: 7, history_length: 2}
+    - {entries: 128, tag_bits: 7, history_length: 4}
+    - {entries: 256, tag_bits: 8, history_length: 8}
+    - {entries: 256, tag_bits: 8, history_length: 16}
+    - {entries: 128, tag_bits: 9, history_length: 32}
+    - {entries: 128, tag_bits: 9, history_length: 64}
+workload: {instructions: 3000, region: benchmark}
+memory:
+  l1: {miss_probability: 0.12, latency: 2}
+  l2: {miss_probability: 0.3, latency: 7}
+  llc: {miss_probability: 0.35, latency: 16}
+  dram_latency: {type: uniform, min: 40, max: 80}
+  queue_delay: {type: fixed, value: 0}
+  store_latency: {type: fixed, value: 4}
+  max_outstanding_loads: 10
+  mshr_capacity: 5
+  response_width: 2
+  load_buffer_capacity: 16
+  store_buffer_capacity: 12
+  store_drain_width: 1
+branch:
+  misprediction_probability: 0.05
+  recovery_latency: {type: uniform, min: 5, max: 12}

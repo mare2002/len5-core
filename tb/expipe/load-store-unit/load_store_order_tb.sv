@@ -74,6 +74,15 @@ module load_store_order_tb #(
     parameter bit FPU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_SPILL_SKIP,
     parameter int unsigned BU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BU_RS_DEPTH,
     parameter bit BU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.BU_SPILL_SKIP,
+    parameter bit BU_EX_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_EX_RR_ARBITER,
+    parameter bit BU_CDB_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_CDB_RR_ARBITER,
+    parameter bit BB_COMMIT_EN = len5_config_pkg::DEFAULT_LEN5_CFG.BB_COMMIT_EN,
+    parameter int unsigned BB_MERGE_MODE = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MERGE_MODE,
+    parameter int unsigned BB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BB_DEPTH,
+    parameter int unsigned BB_MAX_INSTR = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_INSTR,
+    parameter int unsigned BB_MAX_STORES = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_STORES,
+    parameter int unsigned PHYS_REGS = len5_config_pkg::DEFAULT_LEN5_CFG.PHYS_REGS,
+    parameter int unsigned CHECKPOINT_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.CHECKPOINT_DEPTH,
     parameter int unsigned ROB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ROB_DEPTH,
     parameter bit COMMIT_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.COMMIT_SPILL_SKIP,
     parameter int unsigned BPU_INIT_C2B = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BPU_INIT_C2B),
@@ -128,6 +137,12 @@ module load_store_order_tb #(
             STBUFF_DEPTH: STBUFF_DEPTH,
             LSU_SPILL_SKIP: LSU_SPILL_SKIP,
             LDBUFF_RR_ARBITER: LDBUFF_RR_ARBITER,
+            NUM_CDB: len5_config_pkg::DEFAULT_LEN5_USER_CFG.NUM_CDB,
+            ALU_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.ALU_RESULT_POLICY,
+            MULT_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.MULT_RESULT_POLICY,
+            DIV_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.DIV_RESULT_POLICY,
+            FPU_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.FPU_RESULT_POLICY,
+            CDB_ROWS: len5_config_pkg::DEFAULT_LEN5_USER_CFG.CDB_ROWS,
             ALU_NUM_UNITS: ALU_NUM_UNITS,
             ALU_RS_DEPTH: ALU_RS_DEPTH,
             ALU_SPILL_SKIP: ALU_SPILL_SKIP,
@@ -147,6 +162,20 @@ module load_store_order_tb #(
             FPU_SPILL_SKIP: FPU_SPILL_SKIP,
             BU_RS_DEPTH: BU_RS_DEPTH,
             BU_SPILL_SKIP: BU_SPILL_SKIP,
+            BU_EX_RR_ARBITER: BU_EX_RR_ARBITER,
+            BU_CDB_RR_ARBITER: BU_CDB_RR_ARBITER,
+            BB_COMMIT_EN: BB_COMMIT_EN,
+            BB_MERGE_MODE: BB_MERGE_MODE,
+            BB_DEPTH: BB_DEPTH,
+            BB_MAX_INSTR: BB_MAX_INSTR,
+            BB_MAX_STORES: BB_MAX_STORES,
+            BB_DMEM_BASE: len5_config_pkg::DEFAULT_LEN5_CFG.BB_DMEM_BASE,
+            BB_DMEM_SIZE: len5_config_pkg::DEFAULT_LEN5_CFG.BB_DMEM_SIZE,
+            BB_LEGACY_MEM: len5_config_pkg::DEFAULT_LEN5_CFG.BB_LEGACY_MEM,
+            BB_SERIAL_ADDR: len5_config_pkg::DEFAULT_LEN5_CFG.BB_SERIAL_ADDR,
+            BB_EXIT_ADDR: len5_config_pkg::DEFAULT_LEN5_CFG.BB_EXIT_ADDR,
+            PHYS_REGS: PHYS_REGS,
+            CHECKPOINT_DEPTH: CHECKPOINT_DEPTH,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
             BPU_INIT_C2B: 2'(BPU_INIT_C2B),
@@ -185,8 +214,62 @@ module load_store_order_tb #(
   logic [7:0] store_be;
   logic [Len5Cfg.BUFF_IDX_LEN-1:0] store_tag, store_rsp_tag;
 
-  assign load_ready = issue_ready;
-  assign store_ready = issue_ready;
+  // Store authorization belongs to the ROB. Keep scenario IDs independent of
+  // its actual tail so the same scenarios exercise wrap and flush.
+  logic rob_ready, store_clear, retire, complete;
+  bit authorize_disjoint_store;
+  rob_idx_t tail, store_owner, load_id;
+  rob_idx_t scenario[Len5Cfg.ROB_DEPTH];
+  cdb_data_t result;
+
+  assign load_ready  = issue_ready && rob_ready;
+  assign store_ready = issue_ready && rob_ready;
+  assign load_id     = scenario[load_result.rob_idx];
+
+  always_ff @(posedge clk) begin
+    if ((issue_load || issue_store) && issue_ready && rob_ready) scenario[tail] <= issue_idx;
+
+    complete <= rst_n && !flush && (load_result_valid || store_result_valid);
+    result   <= store_result_valid ? store_result : load_result;
+  end
+
+  rob #(
+    .Len5Cfg(Len5Cfg)
+  ) u_rob (
+    .bb_i            ('0),
+    .issue_block_i   ('0),
+    .lookup_block_o  (),
+    .pending_o       (),
+    .clk_i           (clk),
+    .rst_ni          (rst_n),
+    .flush_i         (flush),
+    .issue_accept_i  ((issue_load || issue_store) && issue_ready && rob_ready),
+    .issue_ready_o   (rob_ready),
+    .issue_data_i    ('0),
+    .issue_phys_i    ('0),
+    .issue_tail_idx_o(tail),
+    .pc_we_o         (),
+    .pc_write_o      (),
+    .comm_pc_i       ('0),
+    .lookup_idx_i    ('0),
+    .lookup_valid_o  (),
+    .lookup_write_o  (),
+    .lookup_phys_o   (),
+    .complete_i      (complete),
+    .complete_idx_i  (result.rob_idx),
+    .except_raised_i (result.except_raised),
+    .except_code_i   (result.except_code),
+    .flags_i         (result.flags),
+    .sb_mem_idx_i    (store_owner),
+    .sb_mem_clear_o  (store_clear),
+    .comm_valid_o    (retire),
+    .comm_ready_i    (1'b1),
+    .comm_data_o     (),
+    .comm_idx_o      (),
+    .comm_phys_o     (),
+    .retire_i        (retire),
+    .head_idx_o      ()
+  );
 
   load_store_unit #(
       .Len5Cfg(Len5Cfg)
@@ -195,17 +278,26 @@ module load_store_order_tb #(
       .rst_ni                   (rst_n),
       .mis_flush_i              (flush),
       .except_flush_i           (flush),
-      .issue_valid_i            (issue_load || issue_store),
+      .block_mode_i             ('0),
+      .issue_block_i            ('0),
+      .kill_i                   ('0),
+      .merge_i                  ('0),
+      .absorbed_i               ('0),
+      .survivor_i               ('0),
+      .publish_i                ('0),
+      .publish_block_i          ('0),
+      .stores_busy_o            (),
+      .issue_valid_i            ((issue_load || issue_store) && rob_ready),
       .issue_ready_o            (issue_ready),
       .issue_eu_ctl_i           (issue_ctl),
       .issue_rs1_i              (rs1),
       .issue_rs2_i              (rs2),
       .issue_imm_i              (64'b0),
-      .issue_dest_rob_idx_i     (issue_idx),
-      .comm_sb_mem_clear_i      (1'b1),
-      .comm_sb_mem_idx_o        (),
+      .issue_dest_rob_idx_i     (tail),
+      .comm_sb_mem_clear_i      (store_clear || authorize_disjoint_store),
+      .comm_sb_mem_idx_o        (store_owner),
       .cdb_valid_i              (broadcast_valid),
-      .cdb_lb_ready_i           (1'b1),
+      .cdb_lb_ready_i           (!store_result_valid),
       .cdb_sb_ready_i           (1'b1),
       .cdb_lb_valid_o           (load_result_valid),
       .cdb_sb_valid_o           (store_result_valid),
@@ -293,22 +385,22 @@ module load_store_order_tb #(
         end
         stores++;
       end
-      if (load_result_valid) begin
+      if (load_result_valid && !store_result_valid) begin
         assert (!load_result.except_raised)
         else $fatal(1, "Unexpected load exception");
-        assert (expected_valid[load_result.rob_idx])
+        assert (expected_valid[load_id])
         else $fatal(1, "Unexpected load result");
-        assert (load_result.res_value == expected[load_result.rob_idx])
+        assert (load_result.res_value == expected[load_id])
         else
           $fatal(
               1,
               "Load %0d: got %h, expected %h",
-              load_result.rob_idx,
+              load_id,
               load_result.res_value,
-              expected[load_result.rob_idx]
+              expected[load_id]
           );
-        seen[load_result.rob_idx]           = 1;
-        expected_valid[load_result.rob_idx] = 0;
+        seen[load_id]           = 1;
+        expected_valid[load_id] = 0;
       end
       if (store_result_valid) begin
         assert (!store_result.except_raised)
@@ -448,18 +540,39 @@ module load_store_order_tb #(
     assert (stores == 1)
     else $fatal(1, "Store did not resume after the load captured its value");
 
-    // A known disjoint load should not serialize an independent store.
+    // At the LSU interface an explicitly authorized, disjoint store can
+    // proceed past a stalled read. The production ROB withholds that grant
+    // until the older load succeeds, since its response could still fault.
+    for (int authorized = 0; authorized < 2; authorized++) begin
+      reset_dut();
+      authorize_disjoint_store = authorized[0];
+      load_gnt = 0;
+      expect_load(1, 64'h8877665544332211);
+      issue(1, 1, 64'h1000, 0, L_DOUBLEWORD);
+      cycles(3);
+      issue(0, 2, 64'h1008, 64'h77, S_DOUBLEWORD);
+      cycles(8);
+      assert (stores == authorized && !seen[1])
+      else $fatal(1, "Disjoint store failed authorization check");
+      authorize_disjoint_store = 0;
+      load_gnt = 1;
+      await_load(1);
+      cycles(8);
+      assert (stores == 1);
+    end
+
+    // A younger disjoint load can execute ahead of the store.
     reset_dut();
-    load_gnt = 0;
-    expect_load(1, 64'h8877665544332211);
-    issue(1, 1, 64'h1000, 0, L_DOUBLEWORD);
-    cycles(3);
-    issue(0, 2, 64'h1008, 64'h77, S_DOUBLEWORD);
+    store_gnt = 0;
+    issue(0, 1, 64'h1008, 64'h77, S_DOUBLEWORD);
+    expect_load(2, 64'h8877665544332211);
+    issue(1, 2, 64'h1000, 0, L_DOUBLEWORD);
+    await_load(2);
+    assert (stores == 0 && reads == 1 && store_req)
+    else $fatal(1, "Disjoint load unnecessarily waited for a store");
+    store_gnt = 1;
     cycles(8);
-    assert (stores == 1 && !seen[1])
-    else $fatal(1, "Disjoint store unnecessarily waited for a load");
-    load_gnt = 1;
-    await_load(1);
+    assert (stores == 1);
 
     // Different starting addresses and widths can still overlap.
     reset_dut();

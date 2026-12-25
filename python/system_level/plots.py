@@ -30,6 +30,9 @@ for suffix, title, short_title, colors in (
 LABEL["basic_block_unified_prf"] = "Basic block · unified PRF"
 SHORT["basic_block_unified_prf"] = "Block PRF"
 COLOR["basic_block_unified_prf"] = "#985c11"
+LABEL["basic_block_rtl"] = "Basic block · LEN5 RTL model"
+SHORT["basic_block_rtl"] = "Block RTL"
+COLOR["basic_block_rtl"] = "#17685f"
 METRIC_LABELS = {"ipc": "Instructions per cycle", "cycles": "Cycles", "committed": "Committed instructions",
                  "rob_occupancy": "Mean occupied ROB entries", "cdb_utilization": "CDB utilization (fraction)",
                  "smt_throughput_improvement": "SMT throughput improvement (%)",

@@ -73,8 +73,8 @@ module issue_queue #(
   for (genvar lane = 0; lane < Len5Cfg.LEN5_MULTIPLE_ISSUES; lane++) begin : gen_ras_checkpoint
     logic rd_link, rs1_link, indirect_jump, ras_hint;
 
-    assign rd_link       = push_instr_i[lane].rd_idx inside {RAS_LINK_REGS};
-    assign rs1_link      = push_instr_i[lane].rs1_idx inside {RAS_LINK_REGS};
+    assign rd_link       = push_instr_i[lane].instr.r.rd inside {RAS_LINK_REGS};
+    assign rs1_link      = push_instr_i[lane].instr.r.rs1 inside {RAS_LINK_REGS};
     assign indirect_jump = push_instr_i[lane].eu_ctl.bu inside {BU_JALR, BU_RET};
     assign ras_hint      = push_instr_i[lane].issue_type == ISSUE_TYPE_JUMP &&
                            (rd_link || (indirect_jump && rs1_link));
@@ -166,19 +166,19 @@ module issue_queue #(
         push_rs1_type_match, push_rs2_type_match, push_rs3_type_match;
     logic rs1_int, rs1_fp, rs2_int, rs2_fp, rs3_fp;
 
-    assign rs1_int = push_instr_i[i].rs1_sel == RS1_SEL_INT && (|push_instr_i[i].rs1_idx);
+    assign rs1_int = push_instr_i[i].rs1_sel == RS1_SEL_INT;
     assign rs1_fp  = push_instr_i[i].rs1_sel == RS1_SEL_FP;
-    assign rs2_int = push_instr_i[i].rs2_sel == RS2_SEL_INT && (|push_instr_i[i].rs2_idx);
+    assign rs2_int = push_instr_i[i].rs2_sel == RS2_SEL_INT;
     assign rs2_fp  = push_instr_i[i].rs2_sel == RS2_SEL_FP;
     assign rs3_fp  = push_instr_i[i].rs3_sel == RS3_SEL_FP;
 
     for (genvar j = 0; j < OLDEST_ISSUE_SIZE; j++) begin : gen_queued_matches
       assign queued_rs1_idx_match[j] = data_valid[older_idx[j]] &&
-          push_instr_i[i].rs1_idx == data[older_idx[j]].data.rd_idx;
+          push_instr_i[i].instr.r.rs1 == data[older_idx[j]].data.instr.r.rd;
       assign queued_rs2_idx_match[j] = data_valid[older_idx[j]] &&
-          push_instr_i[i].rs2_idx == data[older_idx[j]].data.rd_idx;
+          push_instr_i[i].instr.r.rs2 == data[older_idx[j]].data.instr.r.rd;
       assign queued_rs3_idx_match[j] = data_valid[older_idx[j]] &&
-          push_instr_i[i].rs3_idx == data[older_idx[j]].data.rd_idx;
+          push_instr_i[i].instr.r4.rs3 == data[older_idx[j]].data.instr.r.rd;
       assign queued_rs1_type_match[j] = (rs1_int && data[older_idx[j]].data.dispatch.int_rd_write) ||
           (rs1_fp && data[older_idx[j]].data.dispatch.fp_rd_write);
       assign queued_rs2_type_match[j] = (rs2_int && data[older_idx[j]].data.dispatch.int_rd_write) ||
@@ -187,9 +187,9 @@ module issue_queue #(
     end
 
     for (genvar j = 0; j < Len5Cfg.LEN5_MULTIPLE_ISSUES; j++) begin : gen_push_matches
-      assign push_rs1_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].rs1_idx == push_instr_i[j].rd_idx;
-      assign push_rs2_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].rs2_idx == push_instr_i[j].rd_idx;
-      assign push_rs3_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].rs3_idx == push_instr_i[j].rd_idx;
+      assign push_rs1_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].instr.r.rs1 == push_instr_i[j].instr.r.rd;
+      assign push_rs2_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].instr.r.rs2 == push_instr_i[j].instr.r.rd;
+      assign push_rs3_idx_match[j] = fetch_valid_instr_i[j] && push_instr_i[i].instr.r4.rs3 == push_instr_i[j].instr.r.rd;
       assign push_rs1_type_match[j] = (rs1_int && push_instr_i[j].dispatch.int_rd_write) ||
           (rs1_fp && push_instr_i[j].dispatch.fp_rd_write);
       assign push_rs2_type_match[j] = (rs2_int && push_instr_i[j].dispatch.int_rd_write) ||

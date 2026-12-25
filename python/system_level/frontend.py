@@ -1018,6 +1018,9 @@ class Frontend:
     # ------------------------------------------------------------------ cycle
 
     def step(self, cycle: int) -> int:
+        tage = self.predictors.tage
+        if tage and getattr(tage.sc, "metadata_training", False):
+            tage.sc.launched = None
         if self.ring is not None:
             self.ring.begin(cycle)
         self.apply_recovery(cycle)
@@ -1050,6 +1053,9 @@ class Frontend:
             return 0
         self.output.popleft()
         self.bundles.remove(bundle)
+        tage = self.predictors.tage
+        if tage and getattr(tage.sc, "at_iq", False):
+            tage.sc.enqueue(bundle.fetched, self.stats.counts)
         self.iq.extend(bundle.fetched)
         bundle.iq_cycle = cycle
         if self.decoupled and bundle.hdp_cycle is not None:
@@ -1942,7 +1948,7 @@ class Frontend:
             m["sc_vote"] = replace(vote,weights=values)
         return True
 
-    def train(self, cycle: int) -> None:
+    def train(self, cycle: int, *, registered: bool = False) -> None:
         """Train from the BTQ head, in order, only after irrevocable commitment of the head."""
         shared, stats = self.shared, self.stats
         if shared.training_cycle != cycle:
@@ -1952,6 +1958,8 @@ class Frontend:
         tage = self.predictors.tage
         if tage and getattr(tage.sc, "subbanks", 0):
             tage.sc.retire(stats.counts)
+        if tage and getattr(tage.sc, "metadata_training", False):
+            tage.sc.tick(stats.counts)
         aging = tage.age(cycle, stats.counts) if tage and not tage.spec.get("defer_aging") else set()
         budget = limit(self.f["btq"]["training_width"])
         tables = self.predictors.tables()
@@ -1959,6 +1967,8 @@ class Frontend:
         while self.btq.entries and shared.training_used < budget:
             entry = self.btq.entries[0]
             if not entry.safe or entry.confirmed is None or entry.resolution is None:
+                return
+            if registered and entry.confirmed == cycle:
                 return
             if entry.fault or entry.index is None:
                 self.btq.pop()
@@ -2118,6 +2128,9 @@ class Frontend:
                             return
                         if sc.rows:
                             history = self.ring.window(fetched.source.history_ptr, read_old=True) if sc.reindex else 0
+                            if history is None and getattr(sc, "metadata_training", False):
+                                counts["sc_meta_expired"] += 1
+                                return
                             assert history is not None
                             assert not sc.reindex or history == fetched.source.lookup_history, "SC history mismatch"
                             sc.confirm(request, history, fetched.meta["tage"], taken, counts, cycle)

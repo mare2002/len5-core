@@ -12,8 +12,8 @@ sources=(
   rtl/packages/instr_pkg.sv rtl/packages/csr_pkg.sv rtl/packages/fetch_pkg.sv rtl/packages/expipe_pkg.sv
   rtl/common/prio_enc.sv rtl/common/prio_enc_multi.sv rtl/common/rr_arbiter.sv
   rtl/common/rr_arbiter_multi.sv
-  rtl/common/rs_alloc_fifo.sv
-  rtl/expipe/exec-units/arith_rs.sv rtl/expipe/exec-units/arith_rs_fpu.sv
+  rtl/common/cdb_operand.sv rtl/common/rs_alloc_fifo.sv
+  rtl/expipe/exec-units/arith_result.sv rtl/expipe/exec-units/arith_rs.sv rtl/expipe/exec-units/arith_rs_fpu.sv
   tb/expipe/arith_rs_multi_tb.sv
 )
 common_args=(--timing --assert --top-module arith_rs_single_tb +incdir+rtl/packages

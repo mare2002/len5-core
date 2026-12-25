@@ -55,6 +55,7 @@ module tb_bare #(
   parameter longint unsigned BOOT_PC = {BOOT_PC_HI, BOOT_PC_LO},
   parameter int unsigned BOOT_VM_MODE = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BOOT_VM_MODE),
   parameter int unsigned LEN5_MULTIPLE_ISSUES = len5_config_pkg::DEFAULT_LEN5_CFG.LEN5_MULTIPLE_ISSUES,
+  `include "len5_cdb_params.svh"
   parameter int unsigned ISSUE_WIDTH = len5_config_pkg::DEFAULT_LEN5_CFG.ISSUE_WIDTH,
   parameter bit ISSUE_DECODE_SPILL_EN = len5_config_pkg::DEFAULT_LEN5_CFG.ISSUE_DECODE_SPILL_EN,
   parameter bit LEN5_M_EN = len5_config_pkg::DEFAULT_LEN5_CFG.LEN5_M_EN,
@@ -167,6 +168,15 @@ module tb_bare #(
   parameter bit FPU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_SPILL_SKIP,
   parameter int unsigned BU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BU_RS_DEPTH,
   parameter bit BU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.BU_SPILL_SKIP,
+  parameter bit BU_EX_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_EX_RR_ARBITER,
+  parameter bit BU_CDB_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_CDB_RR_ARBITER,
+  parameter bit BB_COMMIT_EN = len5_config_pkg::DEFAULT_LEN5_CFG.BB_COMMIT_EN,
+  parameter int unsigned BB_MERGE_MODE = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MERGE_MODE,
+  parameter int unsigned BB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BB_DEPTH,
+  parameter int unsigned BB_MAX_INSTR = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_INSTR,
+  parameter int unsigned BB_MAX_STORES = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_STORES,
+  parameter int unsigned PHYS_REGS = len5_config_pkg::DEFAULT_LEN5_CFG.PHYS_REGS,
+  parameter int unsigned CHECKPOINT_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.CHECKPOINT_DEPTH,
   parameter int unsigned ROB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ROB_DEPTH,
   parameter bit COMMIT_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.COMMIT_SPILL_SKIP,
   parameter int unsigned BPU_INIT_C2B = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BPU_INIT_C2B),
@@ -175,6 +185,12 @@ module tb_bare #(
           BOOT_VM_MODE: len5_config_pkg::boot_mode_t'(BOOT_VM_MODE),
           BOOT_PC: BOOT_PC,
           LEN5_MULTIPLE_ISSUES: LEN5_MULTIPLE_ISSUES,
+          NUM_CDB: NUM_CDB,
+          ALU_RESULT_POLICY: ALU_RESULT_POLICY,
+          MULT_RESULT_POLICY: MULT_RESULT_POLICY,
+          DIV_RESULT_POLICY: DIV_RESULT_POLICY,
+          FPU_RESULT_POLICY: FPU_RESULT_POLICY,
+          CDB_ROWS: CDB_ROWS,
           ISSUE_WIDTH: ISSUE_WIDTH,
           ISSUE_DECODE_SPILL_EN: ISSUE_DECODE_SPILL_EN,
           LEN5_M_EN: LEN5_M_EN,
@@ -263,6 +279,20 @@ module tb_bare #(
           FPU_SPILL_SKIP: FPU_SPILL_SKIP,
           BU_RS_DEPTH: BU_RS_DEPTH,
           BU_SPILL_SKIP: BU_SPILL_SKIP,
+          BU_EX_RR_ARBITER: BU_EX_RR_ARBITER,
+          BU_CDB_RR_ARBITER: BU_CDB_RR_ARBITER,
+          BB_COMMIT_EN: BB_COMMIT_EN,
+          BB_MERGE_MODE: BB_MERGE_MODE,
+          BB_DEPTH: BB_DEPTH,
+          BB_MAX_INSTR: BB_MAX_INSTR,
+          BB_MAX_STORES: BB_MAX_STORES,
+          BB_DMEM_BASE: DMEM_BASE_ADDR,
+          BB_DMEM_SIZE: (MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_AXI_SIM)) ? 0 : DMEM_SIZE_BYTES,
+          BB_LEGACY_MEM: MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_LEGACY),
+          BB_SERIAL_ADDR: SERIAL_ADDR,
+          BB_EXIT_ADDR: EXIT_ADDR,
+          PHYS_REGS: PHYS_REGS,
+          CHECKPOINT_DEPTH: CHECKPOINT_DEPTH,
           ROB_DEPTH: ROB_DEPTH,
           COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
           BPU_INIT_C2B: 2'(BPU_INIT_C2B)
@@ -527,10 +557,37 @@ module tb_bare #(
   end
 
   // Exit timer
+  // ----------
+  // The EXIT write fixes the measurement interval. Code after EXIT can
+  // still publish stores during the grace period. Let the checker observe
+  // every irreversible write and response before closing the simulation.
+  logic draining_stores, stop_fetch, instr_req;
+  logic [Len5Cfg.STBUFF_DEPTH-1:0] authorizing;
+
+  // Observe the authorization edge even when the optional HPM counters are absent.
+  for (genvar i = 0; i < Len5Cfg.STBUFF_DEPTH; i++) begin : gen_authorizing
+    assign authorizing[i] = i_len5_datapath.u_backend.u_exec_stage.u_load_store_unit.u_store_buffer.sq_speculative_o[i] &&
+        i_len5_datapath.u_backend.u_exec_stage.u_load_store_unit.u_store_buffer.sq_block_o[i] == i_len5_datapath.u_backend.bb_head;
+  end
+
+  assign draining_stores = Len5Cfg.BB_COMMIT_EN && (i_len5_datapath.u_backend.stores_busy ||
+      (i_len5_datapath.u_backend.bb_publish && |authorizing) ||
+      (!i_len5_datapath.u_backend.block_mode && i_len5_datapath.u_backend.pending_instr.effects.stores));
+
+  // Firmware can loop over stores after EXIT. Once the grace period ends,
+  // finish any offered fetch and stop replenishing the instruction queue.
+  // Accepted memory traffic continues through the normal response checks.
+  always_ff @(posedge clk_i or negedge rst_ni) begin : finish_fetch
+    if (!rst_ni) stop_fetch <= 1'b0;
+    else if (exit_cnt_en && exit_cnt_q >= EXIT_TIMEOUT && (!instr_req || mem2dp_instr_ready)) stop_fetch <= 1'b1;
+  end
+
+  assign dp2mem_instr_valid = instr_req && !stop_fetch;
+
   always_ff @(posedge clk_i or negedge rst_ni) begin : blockName
     if (!rst_ni) begin
       exit_cnt_q <= '0;
-    end else if (exit_cnt_q >= EXIT_TIMEOUT) begin
+    end else if (exit_cnt_q >= EXIT_TIMEOUT && !draining_stores) begin
       // Print end of execution message
       if (exit_code_q == 0) begin
         $display("\n\033[1;32m[%8t] TB > Program exit with code: 0x%h (SUCCESS)\033[0m\n", $time,
@@ -564,6 +621,18 @@ module tb_bare #(
     tb_len5_update_commit(trace_en_i, trace_fd);
   end
 
+  // Block publication records are complete after the consuming rising edge.
+  always @(negedge clk_i) begin : log_publication
+    if (rst_ni && trace_en_i) begin
+      for (int i = 0; i < int'(i_len5_datapath.u_backend.bb_trace_count); i++) begin
+        tb_len5_log_commit(trace_fd, i_len5_datapath.u_backend.bb_trace[i].pc,
+            i_len5_datapath.u_backend.bb_trace[i].instruction, i_len5_datapath.u_backend.bb_trace[i].rd,
+            i_len5_datapath.u_backend.bb_trace[i].write && !i_len5_datapath.u_backend.bb_trace[i].fp,
+            i_len5_datapath.u_backend.bb_trace[i].value);
+      end
+    end
+  end
+
   // -------
   // MODULES
   // -------
@@ -576,8 +645,8 @@ module tb_bare #(
     .clk_i                     (clk_i),
     .rst_ni                    (rst_ni),
     .mem_flush_o               (dp2mem_flush),
-    .instr_req_o               (dp2mem_instr_valid),
-    .instr_gnt_i               (mem2dp_instr_ready),
+    .instr_req_o               (instr_req),
+    .instr_gnt_i               (mem2dp_instr_ready && !stop_fetch),
     .instr_rvalid_i            (mem2dp_instr_valid),
     .instr_rready_o            (dp2mem_instr_ready),
     .instr_we_o                (),
@@ -629,7 +698,7 @@ module tb_bare #(
     .flush_i(dp2mem_flush),
     .load_flush_i(1'b0),
     .stop_i(exit_code_recv),
-    .retire_i(tb_len5_get_committing()),
+    .retire_i(32'(tb_len5_get_committing()) + 32'(i_len5_datapath.u_backend.bb_retired)),
     .req_i({dp2mem_store_valid, dp2mem_load_valid, dp2mem_instr_valid}),
     .gnt_i({memory_response.store_gnt, memory_response.load_gnt, memory_response.instr_gnt}),
     .valid_i({

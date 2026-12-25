@@ -13,7 +13,9 @@
 // Date: 01/03/2024
 
 module rr_arbiter #(
-  parameter int unsigned N = 4
+  parameter int unsigned N = 4,
+  parameter bit HOLD_GRANT = 1'b0,
+  parameter bit FIXED_PRIORITY = 1'b0
 ) (
   input logic clk_i,
   input logic rst_ni,
@@ -31,7 +33,7 @@ module rr_arbiter #(
   output logic [$clog2(N)-1:0] served_o
 );
   // DEFINITIONS
-  logic [N-1:0] rem_valid_q, msk_valid_d;
+  logic [N-1:0] rem_valid_q;
 
   // Valid MUX
   logic [        N-1:0] mux_valid;
@@ -44,15 +46,44 @@ module rr_arbiter #(
   // ---------
   // VALID MUX
   // ---------
-  // If there's no remaining valid signal, than select the new valids from the input
-  assign mux_valid = (|rem_valid_q) ? rem_valid_q : valid_i;
+  if (HOLD_GRANT) begin : gen_hold
+    logic [N-1:0] held_q, held, remaining, eligible;
+
+    // A canceled request drops out of both the lock and the current round.
+    assign held      = held_q & valid_i;
+    assign remaining = rem_valid_q & valid_i;
+    assign eligible  = FIXED_PRIORITY || !(|remaining) ? valid_i : remaining;
+    assign mux_valid = |held ? held : eligible;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : grant_lock
+      if (!rst_ni) held_q <= '0;
+      else if (flush_i || ready_i) held_q <= '0;
+      else held_q <= dec_valid_d;
+    end
+
+    // Only an accepted transfer consumes a position in the round.
+    always_ff @(posedge clk_i or negedge rst_ni) begin : accepted_round
+      if (!rst_ni) rem_valid_q <= '0;
+      else if (flush_i || FIXED_PRIORITY) rem_valid_q <= '0;
+      else if (ready_i && enc_valid) rem_valid_q <= eligible & ~dec_valid_d;
+      else rem_valid_q <= remaining;
+    end
+  end else begin : gen_original
+    assign mux_valid = (|rem_valid_q) ? rem_valid_q : valid_i;
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : last_served_reg
+      if (!rst_ni) rem_valid_q <= '0;
+      else if (flush_i) rem_valid_q <= '0;
+      else rem_valid_q <= mux_valid & ~dec_valid_d;
+    end
+  end
 
   // ----------------------
   // VALID PRIORITY ENCODER
   // ----------------------
   prio_enc #(
     .N  (N),
-    .INV(1'b1)
+    .INV(!FIXED_PRIORITY)
   ) vaild_prio_enc (
     .lines_i(mux_valid),
     .enc_o  (enc_out),
@@ -66,11 +97,6 @@ module rr_arbiter #(
       dec_valid_d[enc_out] = 1'b1;
     end
   end
-
-  // -------------------
-  // VALID MASKING LOGIC
-  // -------------------
-  assign msk_valid_d = mux_valid & ~dec_valid_d;
 
   // -----------------
   // OUTPUT GENERATION
@@ -86,18 +112,5 @@ module rr_arbiter #(
 
   // Output served index
   assign served_o = enc_out;
-
-  // ------------------------
-  // REMAINING VALID REGISTER
-  // ------------------------
-  always_ff @(posedge clk_i or negedge rst_ni) begin : last_served_reg
-    if (!rst_ni) begin
-      rem_valid_q <= '0;
-    end else if (flush_i) begin
-      rem_valid_q <= '0;
-    end else begin
-      rem_valid_q <= msk_valid_d;
-    end
-  end
 
 endmodule

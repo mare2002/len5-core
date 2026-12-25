@@ -3,6 +3,7 @@ module rs_alloc_fifo_case #(
     parameter int WIDTH = 4,
     parameter int DEPTH = 3,
     parameter int LIMIT = 2,
+    parameter int CHANNELS = 1,
     parameter expipe_pkg::issue_eu_t EU = expipe_pkg::EU_FPU,
     parameter bit ENABLED = 1
 ) (
@@ -12,6 +13,7 @@ module rs_alloc_fifo_case #(
   function automatic len5_config_pkg::len5_cfg configuration();
     len5_config_pkg::len5_user_cfg_t cfg = len5_config_pkg::DEFAULT_LEN5_USER_CFG;
     cfg.ISSUE_WIDTH = WIDTH;
+    cfg.NUM_CDB = CHANNELS;
     cfg.ALU_USE_FIFO = ENABLED;
     cfg.ALU_FIFO_DEPTH = DEPTH;
     cfg.ALU_ISSUE_WIDTH = LIMIT;
@@ -39,12 +41,14 @@ module rs_alloc_fifo_case #(
     int id;
     operand_t [OPERANDS-1:0] operands;
   } entry_t;
-  logic rst_n = 0, flush = 0, cdb_valid;
+  logic rst_n = 0, flush = 0;
+  logic [CHANNELS-1:0] cdb_valid;
   logic [WIDTH-1:0] valid_in, ready_in, valid_out, ready_out;
   typedef logic [PayloadWidth-1:0] payload_t;
   payload_t [WIDTH-1:0] data_in, data_out;
   operand_t [WIDTH-1:0][OPERANDS-1:0] ops_in, ops_out;
-  cdb_t cdb;
+  cdb_t [CHANNELS-1:0] cdb;
+  bit multi_wakeup;
   entry_t model[$];
   int serial = 0;
   int unsigned rng = 32'hba5e + WIDTH * 101 + DEPTH * 17 + LIMIT;
@@ -58,9 +62,11 @@ module rs_alloc_fifo_case #(
     entry_t result;
     result = entry;
     for (int o = 0; o < OPERANDS; o++) begin
-      if (!entry.operands[o].ready && cdb_valid && entry.operands[o].rob_idx == cdb.rob_idx) begin
-        result.operands[o].ready = 1;
-        result.operands[o].value = cdb.res_value;
+      for (int k = 0; k < CHANNELS; k++) begin
+        if (!entry.operands[o].ready && cdb_valid[k] && entry.operands[o].rob_idx == cdb[k].rob_idx) begin
+          result.operands[o].ready = 1;
+          result.operands[o].value = cdb[k].res_value;
+        end
       end
     end
     return result;
@@ -78,6 +84,8 @@ module rs_alloc_fifo_case #(
       .clk_i(clk),
       .rst_ni(rst_n),
       .flush_i(flush),
+      .block_mode_i(1'b0), .block_i('0), .block_o(), .kill_i('0),
+      .merge_i(1'b0), .absorbed_i('0), .survivor_i('0),
       .valid_i(valid_in[LIMIT-1:0]),
       .ready_o(ready_out[LIMIT-1:0]),
       .payload_i(data_in[LIMIT-1:0]),
@@ -120,14 +128,16 @@ module rs_alloc_fifo_case #(
         valid_in = '0;
         ready_in = '1;
       end
-      cdb_valid = cycle % 3 != 0;
-      cdb.rob_idx = Cfg.ROB_IDX_LEN'(cycle % 4);
-      cdb.res_value = 64'(cycle + 1000);
+      for (int k = 0; k < CHANNELS; k++) begin
+        cdb_valid[k] = CHANNELS == 1 ? cycle % 3 != 0 : random_value() % 2 != 0;
+        cdb[k].rob_idx = Cfg.ROB_IDX_LEN'((cycle + k) % (CHANNELS > 4 ? CHANNELS : 4));
+        cdb[k].res_value = 64'(cycle + 1000) + (64'(k) << 32);
+      end
       for (int k = 0; k < WIDTH; k++) begin
         data_in[k] = PayloadWidth'(serial++);
         for (int o = 0; o < OPERANDS; o++) begin
           ops_in[k][o].ready   = (random_value() % 4 == 0);
-          ops_in[k][o].rob_idx = Cfg.ROB_IDX_LEN'(random_value() % 4);
+          ops_in[k][o].rob_idx = Cfg.ROB_IDX_LEN'(random_value() % (CHANNELS > 4 ? CHANNELS : 4));
           ops_in[k][o].value   = 64'(serial + o);
         end
         // Commit-side forwarding resolves current CDB matches before FIFO insertion.
@@ -145,6 +155,10 @@ module rs_alloc_fifo_case #(
           else $fatal(1, "ordered valid");
           if (valid_out[k]) begin
             expected = wake(model[k]);
+            if (CHANNELS > 1 && !flush && !model[k].operands[0].ready && !model[k].operands[1].ready &&
+                model[k].operands[0].rob_idx != model[k].operands[1].rob_idx &&
+                expected.operands[0].ready && expected.operands[1].ready) multi_wakeup = 1;
+
             assert (data_out[k] == PayloadWidth'(expected.id) && ops_out[k] == expected.operands)
             else $fatal(1, "FIFO data/forwarding");
           end
@@ -173,6 +187,10 @@ module rs_alloc_fifo_case #(
     end
     assert (model.size() == 0)
     else $fatal(1, "failed to drain");
+    if (CHANNELS > 1) begin
+      assert (multi_wakeup) else $fatal(1, "missing simultaneous wakeup with %0d CDBs", CHANNELS);
+      $display("PASS independent queued operand wakeups with %0d CDBs", CHANNELS);
+    end
     done = 1;
   end
 endmodule
@@ -182,6 +200,20 @@ module rs_alloc_fifo_tb;
   always #5 clk = !clk;
   wire [3:0][4:0][1:0][1:0] done;
   wire [1:0] lsu_done, odd_width_done;
+  wire [3:1] cdb_done;
+
+  for (genvar k = 1; k <= 3; k++) begin : gen_channels
+    rs_alloc_fifo_case #(
+      .WIDTH   (1 << k),
+      .DEPTH   (4),
+      .LIMIT   (2),
+      .CHANNELS(1 << k)
+    ) test_case (
+      .clk (clk),
+      .done(cdb_done[k])
+    );
+  end
+
   for (genvar enabled = 0; enabled < 2; enabled++) begin : gen_odd_width
     rs_alloc_fifo_case #(.WIDTH(4), .DEPTH(4), .LIMIT(3),
         .EU(expipe_pkg::EU_INT_ALU), .ENABLED(enabled != 0)) test_case (
@@ -219,8 +251,8 @@ module rs_alloc_fifo_tb;
     end
   end
   initial begin
-    wait ((&done) && (&lsu_done) && (&odd_width_done));
-    $display("PASS rs_alloc_fifo: 84 configurations, 600 cycles each");
+    wait ((&done) && (&lsu_done) && (&odd_width_done) && (&cdb_done));
+    $display("PASS rs_alloc_fifo: 87 configurations, 600 cycles each");
     $finish;
   end
   initial begin

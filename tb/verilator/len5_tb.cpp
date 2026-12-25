@@ -288,9 +288,5 @@ void clkGen(Vtb_bare *dut) {
 
 // Reset generator
 void rstDut(Vtb_bare *dut, vluint64_t sim_time) {
-    dut->rst_ni = 1;
-    if (sim_time > 1 && sim_time < (RESET_CYCLES << 1))
-    {
-        dut->rst_ni = 0;
-    }
+    dut->rst_ni = sim_time >= (RESET_CYCLES << 1);
 }

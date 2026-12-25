@@ -137,6 +137,15 @@ module lsu_redesign_tb #(
     .rst_ni                   (rst_n),
     .mis_flush_i              (flush),
     .except_flush_i           (flush),
+    .block_mode_i             ('0),
+    .issue_block_i            ('0),
+    .kill_i                   ('0),
+    .merge_i                  ('0),
+    .absorbed_i               ('0),
+    .survivor_i               ('0),
+    .publish_i                ('0),
+    .publish_block_i          ('0),
+    .stores_busy_o            (),
     .issue_valid_i            (request),
     .issue_ready_o            (issue_ready),
     .issue_eu_ctl_i           (controls),
@@ -388,7 +397,7 @@ module lsu_redesign_tb #(
           assert (store_req && {store_addr,store_wdata,store_be,store_tag} == {previous_store_addr,previous_store_data,previous_store_be,previous_store_tag})
           else $fatal(1, "unstable write request");
         if (previous_result_stall)
-          assert (load_result_valid)
+          assert (load_result_valid && load_result == previous_result)
           else $fatal(1, "load completion withdrawn before acceptance");
       end
       if (!flush && previous_store_result_stall)

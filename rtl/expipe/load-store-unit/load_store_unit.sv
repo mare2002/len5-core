@@ -17,7 +17,9 @@
 module load_store_unit #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
+  localparam int unsigned Channels = Len5Cfg.NUM_CDB,
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
   localparam type adder_req_t = `LEN5_ADDER_REQ_T(Len5Cfg),
   localparam type adder_ans_t = `LEN5_ADDER_ANS_T(Len5Cfg),
@@ -33,6 +35,19 @@ module load_store_unit #(
   input logic mis_flush_i,
   input logic except_flush_i,
 
+  // Block ownership and recovery
+  input logic                           block_mode_i,
+  input bb_idx_t [IW-1:0]               issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0] kill_i,
+  input logic                           merge_i,
+  input bb_idx_t                        absorbed_i,
+  input bb_idx_t                        survivor_i,
+
+  // Store authorization
+  input  logic    publish_i,
+  input  bb_idx_t publish_block_i,
+  output logic    stores_busy_o,
+
   // Issue_stage
   input  logic                [IW-1:0]                     issue_valid_i,
   output logic                [IW-1:0]                     issue_ready_o,
@@ -47,12 +62,13 @@ module load_store_unit #(
   output rob_idx_t comm_sb_mem_idx_o,
 
   // CDB
-  input  logic      cdb_valid_i,
+  input  logic      [Channels-1:0] cdb_valid_i,
+  input  cdb_data_t [Channels-1:0] cdb_data_i,
+
   input  logic      cdb_lb_ready_i,
   input  logic      cdb_sb_ready_i,
   output logic      cdb_lb_valid_o,
   output logic      cdb_sb_valid_o,
-  input  cdb_data_t cdb_data_i,
   output cdb_data_t cdb_lb_data_o,
   output cdb_data_t cdb_sb_data_o,
 
@@ -104,6 +120,7 @@ module load_store_unit #(
   // ----------------
   // Allocation FIFO data, operands, and handshakes
   payload_t [WIDTH-1:0] fifo_payload_in, fifo_payload_out;
+  bb_idx_t  [WIDTH-1:0] fifo_block;
   op_data_t [WIDTH-1:0][1:0] fifo_operands_in, fifo_operands_out;
   logic [WIDTH-1:0] fifo_push, fifo_ready, fifo_valid, fifo_pop_ready;
 
@@ -113,6 +130,7 @@ module load_store_unit #(
   logic [1:0][WIDTH-1:0] queue_valid, queue_ready, mapped_ready;
   logic [1:0][WIDTH-1:0][WIDTH:0] request_channel;
   payload_t [1:0][WIDTH-1:0] queue_payload;
+  bb_idx_t  [1:0][WIDTH-1:0] queue_block;
   op_data_t [1:0][WIDTH-1:0][1:0] queue_operands;
   logic [WIDTH-1:0] lane_ready;
   logic [LB_WIDTH-1:0] lb_ready;
@@ -137,6 +155,8 @@ module load_store_unit #(
   // Load_buffer <--> Store_buffer
   logic [SqIdxW-1:0] sq_head;
   logic sq_removed;
+  logic    [SB_DEPTH-1:0] sq_speculative;
+  bb_idx_t [SB_DEPTH-1:0] sq_block;
   logic [SB_DEPTH-1:0] sq_addr_ready, sq_data_ready;
   logic [SB_DEPTH-1:0][XLEN-1:0] sq_addr, sq_data;
   ldst_width_t [SB_DEPTH-1:0] sq_type;
@@ -161,19 +181,33 @@ module load_store_unit #(
       assign fifo_push[k]       = issue_valid_i[k];
       assign fifo_payload_in[k] = {issue_eu_ctl_i[k].lsu, issue_imm_i[k], issue_dest_rob_idx_i[k]};
       assign issue_ready_o[k]   = fifo_ready[k] && !flush;
-      always_comb begin
-        fifo_operands_in[k] = {issue_rs2_i[k], issue_rs1_i[k]};
-        for (int op = 0; op < 2; op++) begin
-          if (!fifo_operands_in[k][op].ready && cdb_valid_i &&
-              fifo_operands_in[k][op].rob_idx == cdb_data_i.rob_idx) begin
-            fifo_operands_in[k][op].ready = 1'b1;
-            fifo_operands_in[k][op].value = cdb_data_i.res_value;
-          end
-        end
+
+      // Capture a coincident wakeup before either FIFO insertion or bypass.
+      for (genvar op = 0; op < 2; op++) begin : gen_operand
+        op_data_t operand;
+        logic valid;
+        logic [XLEN-1:0] value;
+
+        assign operand = op == 0 ? issue_rs1_i[k] : issue_rs2_i[k];
+
+        cdb_operand #(
+          .Len5Cfg(Len5Cfg)
+        ) u_wakeup (
+          .cdb_valid_i(cdb_valid_i),
+          .cdb_data_i (cdb_data_i),
+          .rob_idx_i  (operand.rob_idx),
+          .valid_o    (valid),
+          .value_o    (value)
+        );
+
+        assign fifo_operands_in[k][op].rob_idx = operand.rob_idx;
+        assign fifo_operands_in[k][op].ready   = operand.ready || valid;
+        assign fifo_operands_in[k][op].value   = !operand.ready && valid ? value : operand.value;
       end
     end else begin : gen_unused
       logic unused_inputs;
-      assign unused_inputs = ^{issue_valid_i[k], issue_eu_ctl_i[k], issue_rs1_i[k],
+
+      assign unused_inputs = ^{issue_valid_i[k], issue_block_i[k], issue_eu_ctl_i[k], issue_rs1_i[k],
                                issue_rs2_i[k], issue_imm_i[k], issue_dest_rob_idx_i[k]};
       assign issue_ready_o[k] = 1'b0;
     end
@@ -183,19 +217,26 @@ module load_store_unit #(
     .Len5Cfg(Len5Cfg),
     .EU     (EU_LSU)
   ) u_alloc_fifo (
-    .clk_i,
-    .rst_ni,
-    .flush_i   (flush),
-    .cdb_valid_i,
-    .cdb_data_i,
-    .valid_i   (fifo_push),
-    .ready_o   (fifo_ready),
-    .valid_o   (fifo_valid),
-    .ready_i   (fifo_pop_ready),
-    .payload_i (fifo_payload_in),
-    .payload_o (fifo_payload_out),
-    .operands_i(fifo_operands_in),
-    .operands_o(fifo_operands_out)
+    .clk_i       (clk_i),
+    .rst_ni      (rst_ni),
+    .flush_i     (flush),
+    .block_mode_i(block_mode_i),
+    .kill_i      (kill_i),
+    .merge_i     (merge_i),
+    .absorbed_i  (absorbed_i),
+    .survivor_i  (survivor_i),
+    .block_i     (issue_block_i[WIDTH-1:0]),
+    .block_o     (fifo_block),
+    .cdb_valid_i (cdb_valid_i),
+    .cdb_data_i  (cdb_data_i),
+    .valid_i     (fifo_push),
+    .ready_o     (fifo_ready),
+    .valid_o     (fifo_valid),
+    .ready_i     (fifo_pop_ready),
+    .payload_i   (fifo_payload_in),
+    .payload_o   (fifo_payload_out),
+    .operands_i  (fifo_operands_in),
+    .operands_o  (fifo_operands_out)
   );
 
   // -----------------
@@ -228,9 +269,11 @@ module load_store_unit #(
       always_comb begin : payload_mux
         queue_valid[u][k] = 1'b0;
         queue_payload[u][k] = '0;
+        queue_block[u][k] = '0;
         queue_operands[u][k] = '0;
         for (int i = 0; i < WIDTH; i++) begin
           queue_valid[u][k] |= channel_select[i][k] && fifo_valid[i] && fifo_pop_ready[i];
+          queue_block[u][k] |= fifo_block[i] & {$bits(bb_idx_t){channel_select[i][k]}};
           queue_payload[u][k] |= fifo_payload_out[i] & {$bits(payload_t){channel_select[i][k]}};
           queue_operands[u][k][0] |= fifo_operands_out[i][0] & {$bits(op_data_t){channel_select[i][k]}};
           if (u == StoreBuffer) begin
@@ -286,14 +329,20 @@ module load_store_unit #(
   // LSU SUBSYSTEMS
   // --------------
 
-  // LOAD BUFFER
+  // Load buffer
   // -----------
   load_buffer #(
     .Len5Cfg(Len5Cfg)
   ) u_load_buffer (
-    .clk_i,
-    .rst_ni,
+    .clk_i                      (clk_i),
+    .rst_ni                     (rst_ni),
     .flush_i                    (flush),
+    .block_mode_i               (block_mode_i),
+    .issue_block_i              (queue_block[LoadBuffer][LB_WIDTH-1:0]),
+    .kill_i                     (kill_i),
+    .merge_i                    (merge_i),
+    .absorbed_i                 (absorbed_i),
+    .survivor_i                 (survivor_i),
     .issue_valid_i              (queue_valid[LoadBuffer][LB_WIDTH-1:0]),
     .issue_ready_o              (lb_ready),
     .issue_type_i               (lb_type),
@@ -302,13 +351,15 @@ module load_store_unit #(
     .issue_dest_rob_idx_i       (lb_rob),
     .issue_sq_tail_i            (load_sq_tail[LB_WIDTH-1:0]),
     .issue_older_stores_remain_i(older_stores_remain[LB_WIDTH-1:0]),
-    .cdb_valid_i,
+    .cdb_valid_i                (cdb_valid_i),
     .cdb_ready_i                (cdb_lb_ready_i),
     .cdb_valid_o                (cdb_lb_valid_o),
-    .cdb_data_i,
+    .cdb_data_i                 (cdb_data_i),
     .cdb_data_o                 (cdb_lb_data_o),
     .sq_head_i                  (sq_head),
     .sq_removed_i               (sq_removed),
+    .sq_speculative_i           (sq_speculative),
+    .sq_block_i                 (sq_block),
     .sq_addr_ready_i            (sq_addr_ready),
     .sq_data_ready_i            (sq_data_ready),
     .sq_addr_i                  (sq_addr),
@@ -333,55 +384,67 @@ module load_store_unit #(
     .mem_except_raised_i        (mem_load_except_raised_i),
     .mem_except_code_i          (mem_load_except_code_i)
   );
-  // STORE BUFFER
+
+  // Store buffer
   // ------------
   store_buffer #(
     .Len5Cfg(Len5Cfg)
   ) u_store_buffer (
-    .clk_i,
-    .rst_ni,
-    .flush_i             (flush),
-    .issue_valid_i       (queue_valid[StoreBuffer][SB_WIDTH-1:0]),
-    .issue_ready_o       (sb_ready),
-    .issue_type_i        (sb_type),
-    .issue_rs1_i         (sb_rs1),
-    .issue_rs2_i         (sb_rs2),
-    .issue_imm_i         (sb_imm),
-    .issue_dest_rob_idx_i(sb_rob),
-    .comm_mem_clear_i    (comm_sb_mem_clear_i),
-    .comm_mem_idx_o      (comm_sb_mem_idx_o),
-    .cdb_valid_i,
-    .cdb_ready_i         (cdb_sb_ready_i),
-    .cdb_valid_o         (cdb_sb_valid_o),
-    .cdb_data_i,
-    .cdb_data_o          (cdb_sb_data_o),
-    .sq_head_o           (sq_head),
-    .issue_sq_tail_o     (issue_sq_tail),
+    .clk_i                      (clk_i),
+    .rst_ni                     (rst_ni),
+    .flush_i                    (flush),
+    .block_mode_i               (block_mode_i),
+    .issue_block_i              (queue_block[StoreBuffer][SB_WIDTH-1:0]),
+    .kill_i                     (kill_i),
+    .merge_i                    (merge_i),
+    .absorbed_i                 (absorbed_i),
+    .survivor_i                 (survivor_i),
+    .publish_i                  (publish_i),
+    .publish_block_i            (publish_block_i),
+    .stores_busy_o              (stores_busy_o),
+    .issue_valid_i              (queue_valid[StoreBuffer][SB_WIDTH-1:0]),
+    .issue_ready_o              (sb_ready),
+    .issue_type_i               (sb_type),
+    .issue_rs1_i                (sb_rs1),
+    .issue_rs2_i                (sb_rs2),
+    .issue_imm_i                (sb_imm),
+    .issue_dest_rob_idx_i       (sb_rob),
+    .comm_mem_clear_i           (comm_sb_mem_clear_i),
+    .comm_mem_idx_o             (comm_sb_mem_idx_o),
+    .cdb_valid_i                (cdb_valid_i),
+    .cdb_ready_i                (cdb_sb_ready_i),
+    .cdb_valid_o                (cdb_sb_valid_o),
+    .cdb_data_i                 (cdb_data_i),
+    .cdb_data_o                 (cdb_sb_data_o),
+    .sq_head_o                  (sq_head),
+    .issue_sq_tail_o            (issue_sq_tail),
     .issue_older_stores_remain_o(issue_older_stores_remain),
-    .sq_removed_o        (sq_removed),
-    .sq_addr_ready_o     (sq_addr_ready),
-    .sq_data_ready_o     (sq_data_ready),
-    .sq_addr_o           (sq_addr),
-    .sq_data_o           (sq_data),
-    .sq_type_o           (sq_type),
-    .adder_valid_i       (adder_sb_valid),
-    .adder_ready_i       (adder_sb_ready),
-    .adder_valid_o       (sb_adder_valid),
-    .adder_ready_o       (sb_adder_ready),
-    .adder_ans_i         (adder_sb_ans),
-    .adder_req_o         (sb_adder_req),
-    .mem_valid_o         (mem_store_valid_o),
-    .mem_ready_i         (mem_store_ready_i),
-    .mem_valid_i         (mem_store_valid_i),
-    .mem_ready_o         (mem_store_ready_o),
-    .mem_we_o            (mem_store_we_o),
-    .mem_addr_o          (mem_store_addr_o),
-    .mem_be_o            (mem_store_be_o),
-    .mem_wdata_o         (mem_store_wdata_o),
-    .mem_tag_o           (mem_store_tag_o),
-    .mem_tag_i           (mem_store_tag_i),
-    .mem_except_raised_i (mem_store_except_raised_i),
-    .mem_except_code_i   (mem_store_except_code_i)
+    .sq_removed_o               (sq_removed),
+    .sq_speculative_o           (sq_speculative),
+    .sq_block_o                 (sq_block),
+    .sq_addr_ready_o            (sq_addr_ready),
+    .sq_data_ready_o            (sq_data_ready),
+    .sq_addr_o                  (sq_addr),
+    .sq_data_o                  (sq_data),
+    .sq_type_o                  (sq_type),
+    .adder_valid_i              (adder_sb_valid),
+    .adder_ready_i              (adder_sb_ready),
+    .adder_valid_o              (sb_adder_valid),
+    .adder_ready_o              (sb_adder_ready),
+    .adder_ans_i                (adder_sb_ans),
+    .adder_req_o                (sb_adder_req),
+    .mem_valid_o                (mem_store_valid_o),
+    .mem_ready_i                (mem_store_ready_i),
+    .mem_valid_i                (mem_store_valid_i),
+    .mem_ready_o                (mem_store_ready_o),
+    .mem_we_o                   (mem_store_we_o),
+    .mem_addr_o                 (mem_store_addr_o),
+    .mem_be_o                   (mem_store_be_o),
+    .mem_wdata_o                (mem_store_wdata_o),
+    .mem_tag_o                  (mem_store_tag_o),
+    .mem_tag_i                  (mem_store_tag_i),
+    .mem_except_raised_i        (mem_store_except_raised_i),
+    .mem_except_code_i          (mem_store_except_code_i)
   );
   // LOAD ADDRESS ADDER
   // ------------------
@@ -439,12 +502,14 @@ module load_store_unit #(
       else $fatal(1, "LSU routing lost or duplicated an accepted instruction");
     end
   assert property (@(posedge clk_i) disable iff (!rst_ni || flush)
-                   cdb_lb_valid_o && !cdb_lb_ready_i |=> cdb_lb_valid_o)
+                   cdb_lb_valid_o && !cdb_lb_ready_i |=>
+                   u_load_buffer.discard[$past(u_load_buffer.result_idx)] ||
+                   (cdb_lb_valid_o && $stable(cdb_lb_data_o)))
   else $fatal(1, "LSU load completion withdrawn before acceptance");
   assert property (@(posedge clk_i) disable iff (!rst_ni || flush)
-                   cdb_sb_valid_o && !cdb_sb_ready_i |=> cdb_sb_valid_o && $stable(
-      cdb_sb_data_o
-  ))
+                   cdb_sb_valid_o && !cdb_sb_ready_i |=>
+                   u_store_buffer.discard[u_store_buffer.held_result_idx] ||
+                   (cdb_sb_valid_o && $stable(cdb_sb_data_o)))
   else $fatal(1, "LSU store completion changed under backpressure");
   always_ff @(posedge clk_i)
     if (rst_ni && !flush) begin

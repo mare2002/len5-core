@@ -18,7 +18,9 @@
 module load_buffer #(
   parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
   localparam type rob_idx_t = `LEN5_ROB_IDX_T(Len5Cfg),
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg),
+  localparam int unsigned Channels = Len5Cfg.NUM_CDB,
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
   localparam type adder_req_t = `LEN5_ADDER_REQ_T(Len5Cfg),
   localparam type adder_ans_t = `LEN5_ADDER_ANS_T(Len5Cfg),
@@ -32,6 +34,14 @@ module load_buffer #(
   input logic rst_ni,
   input logic flush_i,
 
+  // Block ownership and recovery
+  input logic                           block_mode_i,
+  input bb_idx_t [WIDTH-1:0]            issue_block_i,
+  input logic    [Len5Cfg.BB_DEPTH-1:0] kill_i,
+  input logic                           merge_i,
+  input bb_idx_t                        absorbed_i,
+  input bb_idx_t                        survivor_i,
+
   // Issue_stage
   input  logic                    [WIDTH-1:0]                     issue_valid_i,
   output logic                    [WIDTH-1:0]                     issue_ready_o,
@@ -43,10 +53,11 @@ module load_buffer #(
   input  logic                    [WIDTH-1:0]                     issue_older_stores_remain_i,
 
   // CDB
-  input  logic      cdb_valid_i,
+  input  logic      [Channels-1:0] cdb_valid_i,
+  input  cdb_data_t [Channels-1:0] cdb_data_i,
+
   input  logic      cdb_ready_i,
   output logic      cdb_valid_o,
-  input  cdb_data_t cdb_data_i,
   output cdb_data_t cdb_data_o,
 
   // Address_adder
@@ -60,6 +71,8 @@ module load_buffer #(
   // Store_buffer
   input  logic                    [  SqIdxW-1:0]                     sq_head_i,
   input  logic                                                       sq_removed_i,
+  input  logic                    [SQ_DEPTH-1:0]                     sq_speculative_i,
+  input  bb_idx_t                 [SQ_DEPTH-1:0]                     sq_block_i,
   input  logic                    [SQ_DEPTH-1:0]                     sq_addr_ready_i,
   input  logic                    [SQ_DEPTH-1:0]                     sq_data_ready_i,
   input  logic                    [SQ_DEPTH-1:0][len5_pkg::XLEN-1:0] sq_addr_i,
@@ -104,6 +117,8 @@ module load_buffer #(
 
   // Load instruction data
   typedef struct packed {
+    logic              block_mode;
+    bb_idx_t           block_idx;
     ldst_width_t       load_type;
     rob_idx_t          rs1_rob_idx;
     logic [XLEN-1:0]   rs1_value;            // base operand, then raw load result
@@ -124,7 +139,8 @@ module load_buffer #(
     LOAD_OP_SAVE_RS1,
     LOAD_OP_SAVE_ADDR,
     LOAD_OP_SAVE_FORWARD,
-    LOAD_OP_SAVE_MEM
+    LOAD_OP_SAVE_MEM,
+    LOAD_OP_REPLAY
   } lb_op_t;
 
   // ----------------
@@ -137,9 +153,14 @@ module load_buffer #(
   // Per-entry data update commands
   lb_op_t     [DEPTH-1:0] lb_op;
   issue_idx_t [DEPTH-1:0] push_lane;  // accepted issue lane for PUSH
+  logic       [DEPTH-1:0] match_rs1;
+  logic       [DEPTH-1:0][XLEN-1:0] rs1_value;
 
   // Free entries and execution candidates
   logic [DEPTH-1:0] free_slots, addr_candidates, mem_candidates, result_candidates;
+  logic [DEPTH-1:0] discard, replay;
+  logic             hold_mem;
+  idx_t             held_mem_idx;
 
   // Store dependencies and forwarded values
   logic [DEPTH-1:0] dep_blocked, forward_valid;
@@ -175,9 +196,12 @@ module load_buffer #(
   assign issue_ready_o = new_valid;
   for (genvar i = 0; i < DEPTH; i++) begin : gen_candidates
     assign free_slots[i]        = curr_state[i] == LOAD_S_EMPTY;
-    assign addr_candidates[i]   = curr_state[i] == LOAD_S_ADDR_REQ;
-    assign mem_candidates[i]    = curr_state[i] == LOAD_S_DEP_WAIT && !dep_blocked[i];
-    assign result_candidates[i] = curr_state[i] == LOAD_S_COMPLETED;
+    assign discard[i]           = data[i].block_mode && kill_i[data[i].block_idx] &&
+                                  !(curr_state[i] inside {LOAD_S_EMPTY, LOAD_S_KILLED});
+    assign addr_candidates[i]   = curr_state[i] == LOAD_S_ADDR_REQ && !discard[i];
+    assign mem_candidates[i]    = curr_state[i] == LOAD_S_DEP_WAIT && !dep_blocked[i] && !replay[i] &&
+                                  !discard[i] && (!hold_mem || held_mem_idx == idx_t'(i));
+    assign result_candidates[i] = curr_state[i] == LOAD_S_COMPLETED && !discard[i];
   end
 
   // ----------------------
@@ -203,6 +227,7 @@ module load_buffer #(
     logic [SQ_DEPTH-1:0] wrapped_matches, linear_matches;
     sq_idx_t youngest_idx;
     logic overlap_valid, unresolved, forward_allowed;
+    logic wait_for_publication, io_access;
 
     always_comb begin : size_decode
       unique case (data[l].load_type)
@@ -280,6 +305,15 @@ module load_buffer #(
     assign forward_allowed = !unresolved && overlap_valid && can_forward[youngest_idx];
     assign forward_valid[l] = forward_allowed;
     assign dep_blocked[l] = unresolved || (overlap_valid && !forward_allowed);
+
+    // An unforwardable same-block overlap would wait for its own publication.
+    // Replay in order once the dependency is known. Keep I/O non-speculative.
+    assign wait_for_publication = !unresolved && overlap_valid && !forward_allowed &&
+        sq_data_ready_i[youngest_idx] && sq_speculative_i[youngest_idx] &&
+        sq_block_i[youngest_idx] == data[l].block_idx;
+    assign io_access = |(data[l].imm_addr_value & Len5Cfg.MMAP_MASK);
+    assign replay[l] = data[l].block_mode && (io_access || wait_for_publication);
+
     // A naturally aligned store has zeroes in the address bits covered by its mask.
     assign forward_offset[l] = data[l].imm_addr_value[2:0] & store_offset_mask[youngest_idx];
     assign forward_value[l] = sq_data_i[youngest_idx];
@@ -338,29 +372,62 @@ module load_buffer #(
     );
   end
 
-  if (!Len5Cfg.LDBUFF_RR_ARBITER) begin : gen_result_prio
+  // Preserve the selected load through CDB arbitration loss, including
+  // ordered retirement. Other entries can still issue or capture responses.
+  if (DEPTH == 1) begin : gen_single_result
+    assign result_idx      = '0;
+    assign result_selected = result_candidates[0];
+  end else if (!Len5Cfg.LDBUFF_RR_ARBITER) begin : gen_result_prio
+    logic hold_result;
+    idx_t held_result_idx;
+    logic [DEPTH-1:0] eligible;
+
+    for (genvar i = 0; i < DEPTH; i++) begin : gen_eligible
+      assign eligible[i] = result_candidates[i] && (!hold_result || held_result_idx == idx_t'(i));
+    end
+
     prio_enc #(
       .N  (DEPTH),
       .INV(1'b1)
     ) u_result_arbiter (
-      .lines_i(result_candidates),
+      .lines_i(eligible),
       .enc_o  (result_idx),
       .valid_o(result_selected)
     );
+
+    always_ff @(posedge clk_i or negedge rst_ni) begin : hold_selection
+      if (!rst_ni || flush_i) hold_result <= 1'b0;
+      else hold_result <= cdb_valid_o && !cdb_ready_i;
+    end
+
+    always_ff @(posedge clk_i) begin : hold_index
+      if (cdb_valid_o && !cdb_ready_i) held_result_idx <= result_idx;
+    end
   end else begin : gen_result_rr
-    rr_arbiter_multi #(
-      .N          (DEPTH),
-      .NUM_OUTPUTS(1)
+    // Lock inside the arbiter so a stall cannot mask the rest of its round.
+    rr_arbiter #(
+      .N         (DEPTH),
+      .HOLD_GRANT(1'b1)
     ) u_result_arbiter (
-      .clk_i,
-      .rst_ni,
-      .flush_i,
+      .clk_i   (clk_i),
+      .rst_ni  (rst_ni),
+      .flush_i (flush_i),
       .valid_i (result_candidates),
       .ready_o (),
       .valid_o (result_selected),
-      .ready_i (result_fire),
+      .ready_i (cdb_ready_i),
       .served_o(result_idx)
     );
+  end
+
+  // A newly resolved older load must not replace a stalled read request.
+  always_ff @(posedge clk_i or negedge rst_ni) begin : hold_mem_selection
+    if (!rst_ni || flush_i) hold_mem <= 1'b0;
+    else hold_mem <= mem_valid_o && !mem_ready_i;
+  end
+
+  always_ff @(posedge clk_i) begin : hold_mem_index
+    if (mem_valid_o && !mem_ready_i) held_mem_idx <= mem_idx;
   end
 
   // -----------------
@@ -423,6 +490,18 @@ module load_buffer #(
   // -----------------
   // LOAD CONTROL UNIT
   // -----------------
+  for (genvar i = 0; i < DEPTH; i++) begin : gen_base
+    cdb_operand #(
+      .Len5Cfg(Len5Cfg)
+    ) u_rs1 (
+      .cdb_valid_i(cdb_valid_i),
+      .cdb_data_i (cdb_data_i),
+      .rob_idx_i  (data[i].rs1_rob_idx),
+      .valid_o    (match_rs1[i]),
+      .value_o    (rs1_value[i])
+    );
+  end
+
   // State progression. Mealy operations capture responses without an extra cycle.
   always_comb begin : p_state_prog
     next_state = curr_state;
@@ -445,7 +524,7 @@ module load_buffer #(
           end
         end
         LOAD_S_RS1_PENDING: begin  // Save rs1 from CDB
-          if (cdb_valid_i && data[i].rs1_rob_idx == cdb_data_i.rob_idx) begin
+          if (match_rs1[i]) begin
             lb_op[i]      = LOAD_OP_SAVE_RS1;
             next_state[i] = LOAD_S_ADDR_REQ;
           end
@@ -474,7 +553,10 @@ module load_buffer #(
           end
         end
         LOAD_S_DEP_WAIT: begin  // Forward or request memory, including an immediate response
-          if (mem_accepted && mem_idx == idx_t'(i) && save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)) begin
+          if (replay[i]) begin
+            lb_op[i]      = LOAD_OP_REPLAY;
+            next_state[i] = LOAD_S_COMPLETED;
+          end else if (mem_accepted && mem_idx == idx_t'(i) && save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)) begin
             lb_op[i]      = LOAD_OP_SAVE_MEM;
             next_state[i] = LOAD_S_COMPLETED;
           end else if (mem_accepted && mem_idx == idx_t'(i)) begin
@@ -517,7 +599,17 @@ module load_buffer #(
           curr_state[i] <= LOAD_S_KILLED;
         else curr_state[i] <= LOAD_S_EMPTY;
       end
-    end else curr_state <= next_state;
+    end else begin
+      foreach (curr_state[i]) begin
+        // Selective cancellation never resets the external memory adapter.
+        // A late response owns the load slot independently of ROB/block reuse.
+        if (discard[i]) begin
+          if (curr_state[i] == LOAD_S_MEM_WAIT && !(save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)))
+            curr_state[i] <= LOAD_S_KILLED;
+          else curr_state[i] <= LOAD_S_EMPTY;
+        end else curr_state[i] <= next_state[i];
+      end
+    end
   end
 
   // ------------------
@@ -532,6 +624,8 @@ module load_buffer #(
       case (lb_op[i])
         LOAD_OP_PUSH: begin
           next_data[i]                     = '0;
+          next_data[i].block_mode          = Len5Cfg.BB_COMMIT_EN && block_mode_i;
+          next_data[i].block_idx           = issue_block_i[push_lane[i]];
           next_data[i].load_type           = issue_type_i[push_lane[i]];
           next_data[i].rs1_rob_idx         = issue_rs1_i[push_lane[i]].rob_idx;
           next_data[i].rs1_value           = issue_rs1_i[push_lane[i]].value;
@@ -540,10 +634,7 @@ module load_buffer #(
           next_data[i].saved_tail_idx      = issue_sq_tail_i[push_lane[i]];
           next_data[i].older_stores_remain = issue_older_stores_remain_i[push_lane[i]];
         end
-        LOAD_OP_SAVE_RS1: begin
-
-          next_data[i].rs1_value = cdb_data_i.res_value;
-        end
+        LOAD_OP_SAVE_RS1: next_data[i].rs1_value = rs1_value[i];
         LOAD_OP_SAVE_ADDR: begin
           next_data[i].imm_addr_value = adder_ans_i.result;
           next_data[i].except_raised  = adder_ans_i.except_raised;
@@ -559,8 +650,17 @@ module load_buffer #(
           next_data[i].except_raised = mem_except_raised_i;
           next_data[i].except_code   = mem_except_code_i;
         end
-        default:              ;
+        LOAD_OP_REPLAY: begin
+          next_data[i].except_raised = 1'b1;
+          next_data[i].except_code   = E_LD_ACCESS_FAULT;
+        end
+        default: ;
       endcase
+
+      if (merge_i && next_data[i].block_mode && next_data[i].block_idx == absorbed_i)
+        next_data[i].block_idx = survivor_i;
+
+      if (discard[i]) next_data[i].older_stores_remain = 1'b0;
     end
   end
 

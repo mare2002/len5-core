@@ -3,6 +3,7 @@
 #include "vector_bits.hh"
 #include <algorithm>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string_view>
 #include <utility>
@@ -112,8 +113,8 @@ unsigned access_size(uint64_t type) {
 struct Monitor::Impl {
     Signals top_signals{top}, issue_signals{issue}, comm_signals{comm}, rob_signals{comm + "u_rob."},
         lb_signals{lb}, sb_signals{sb}, branch_signals{backend + "u_exec_stage.u_branch_unit."},
-        csr_signals_{backend + "u_csrs."}, int_rf_signals{backend + "u_int_rf."},
-        fp_rf_signals{backend + "gen_fp_rf.u_fp_rf."};
+        csr_signals_{backend + "u_csrs."}, backend_signals{backend},
+        map_signals{backend + "u_rename_map."}, prf_signals{backend + "u_physical_reg_file."};
     SpikeReference spike;
     Checker checker;
     std::vector<std::unique_ptr<Signals>> stations;
@@ -122,6 +123,8 @@ struct Monitor::Impl {
     std::map<uint64_t, uint64_t> load_bases;
     std::string fault;
     bool injected = false;
+    const bool blocks = constants.at("tb_bare.Len5Cfg.BB_COMMIT_EN");
+    std::set<uint64_t> posted;
     std::string isa() {
         std::string value = "RV64I";
         if (constants.at("tb_bare.Len5Cfg.LEN5_M_EN"))
@@ -158,6 +161,8 @@ struct Monitor::Impl {
                 "unsupported compressed/atomic/aligned-doubleword-memory configuration");
         if (!f.empty() && f != "operand" && f != "cdb" && f != "register" && f != "store")
             throw std::runtime_error("unknown --diff-fault");
+        if (blocks && f == "operand")
+            throw std::runtime_error("operand injection requires conventional retirement");
         for (const auto &[path, l] : layouts)
             if (path.size() > 5 && path.substr(path.size() - 5) == ".data" &&
                 l.fields.count("dest_rob_idx") &&
@@ -180,26 +185,62 @@ struct Monitor::Impl {
     }
     uint32_t store_index(uint64_t tag) {
         const auto index = sb_signals.get("head_idx");
-        const auto expected = constants.at("tb_bare.Len5Cfg.BUFF_IDX_LEN") >=
-                                      constants.at("tb_bare.Len5Cfg.ROB_IDX_LEN")
-                                  ? sb_signals.get("data", "dest_rob_idx", index)
-                                  : index;
-        return tag == expected ? index : no_index;
+        return tag == index ? index : no_index;
+    }
+    void block_store(Stamp t) {
+        const auto index = top_signals.get("dp2mem_store_tag");
+        if (index != sb_signals.get("mem_idx") || !posted.insert(index).second)
+            throw std::runtime_error("duplicate or incorrect external store tag");
+        bool prepared = sb_signals.get("data", "block_mode", index);
+        if (inject("store"))
+            prepared = !prepared;
+        checker.drain_store(prepared, top_signals.get("dp2mem_store_addr"),
+                            top_signals.get("dp2mem_store_be"), top_signals.get("dp2mem_store_wdata"), t);
+    }
+    void publication(Stamp t) {
+        const auto count = backend_signals.get("bb_trace_count");
+        for (unsigned i = 0; i < count && !checker.stopped(); ++i) {
+            auto field = [&](const char *name) { return backend_signals.get("bb_trace", name, i); };
+            const bool write = field("write");
+            auto value = field("value");
+            if (write && (inject("register") || inject("cdb")))
+                value ^= 1;
+            checker.publish(field("tag"), field("pc"), field("instruction"), field("rd"), write,
+                            value, field("fault"), t, field("fp"), true);
+        }
     }
     void rise(Stamp t) {
         // Commit outputs refer to the OLD commit register at this edge. Process before reuse/flush.
-        if (comm_signals.get("csr_comm_insn_o") != enum_values.at("COMM_CSR_INSTR_TYPE_NONE")) {
+        if (comm_signals.get("retire_valid_o")) {
             auto pc = comm_signals.get("comm_reg_data", "data.instr_pc");
-            auto insn = comm_signals.get("comm_reg_data", "data.instruction.raw");
-            auto rd = comm_signals.get("comm_reg_data", "data.rd_idx");
-            auto value = comm_signals.get("rd_value_o");
-            if (((rd && comm_signals.get("int_rf_valid_o")) || comm_signals.get("fp_rf_valid_o")) &&
-                inject("register"))
+            auto insn = comm_signals.get("retire_instr", "raw");
+            const auto rd = comm_signals.get("rd_idx_o");
+            const bool write = comm_signals.get("rd_valid_o");
+            auto value = backend_signals.get("comm_rf_rd_value");
+            if (write && inject("register"))
                 value ^= 1;
-            checker.commit(comm_signals.get("comm_reg_data", "rob_idx"), pc, insn, rd,
-                           comm_signals.get("int_rf_valid_o"), value,
-                           comm_signals.get("comm_reg_data", "data.result.except_raised"), t,
-                           comm_signals.get("fp_rf_valid_o"));
+            const auto tag = comm_signals.get("rd_rob_idx_o");
+            const bool exception = comm_signals.get("retire_except"), fp = comm_signals.get("rd_fp_o");
+            if (blocks)
+                checker.publish(tag, pc, insn, rd, write, value, exception, t, fp, false);
+            else
+                checker.commit(tag, pc, insn, rd, write, value, exception, t, fp);
+        }
+        if (blocks) {
+            // External write and response can be simultaneous, including bypass.
+            if (constants.at("tb_bare.TbCfg.MEMORY_BACKEND") != 0 &&
+                top_signals.get("dp2mem_store_valid") && top_signals.get("mem2dp_store_ready") &&
+                top_signals.get("dp2mem_store_we"))
+                block_store(t);
+            if (top_signals.get("mem2dp_store_valid") && top_signals.get("dp2mem_store_ready")) {
+                if (!posted.erase(top_signals.get("mem2dp_store_tag")) ||
+                    top_signals.get("mem2dp_store_except_raised"))
+                    throw std::runtime_error("unexpected store completion or store fault");
+            }
+            if (comm_signals.get("cu_except_flush"))
+                checker.stop("RTL trap/exception recovery is not yet synchronized with Spike", t, true);
+            checker.tick(t);
+            return;
         }
         const bool back_flush = comm_signals.get("cu_mis_flush"),
                    front_flush = issue_signals.get("iq_flush");
@@ -210,7 +251,12 @@ struct Monitor::Impl {
                                  top_signals.get("dp2mem_load_addr"),
                                  top_signals.get("dp2mem_load_be"), t);
         if (back_flush) {
-            checker.flush_backend(t);
+            unsigned waiting_divides = 0;
+            for (const auto &station : stations)
+                if (station->prefix.find("u_div_rs.") != std::string::npos)
+                    for (unsigned i = 0; i < constants.at("tb_bare.Len5Cfg.DIV_RS_DEPTH"); ++i)
+                        waiting_divides += station->get("curr_state", "", i) == enum_values.at("ARITH_S_EX_WAIT");
+            checker.flush_backend(t, waiting_divides);
             load_bases.clear();
             execution_operands.clear();
         }
@@ -229,15 +275,19 @@ struct Monitor::Impl {
             const auto accepted = rob_signals.get("alloc_count");
             for (unsigned lane = 0; lane < accepted; ++lane) {
                 const auto rob = issue_signals.get("ex_rob_idx_o", "", lane);
-                const auto insn = issue_signals.get("comm_data_o", "instruction.raw", lane);
+                const auto insn = issue_signals.get("comm_instr_o", "raw", lane);
                 checker.dispatch(rob, issue_signals.get("comm_data_o", "instr_pc", lane), insn,
-                                 issue_signals.get("issue_data", "rs1_idx", lane),
-                                 issue_signals.get("issue_data", "rs2_idx", lane),
+                                 issue_signals.get("issue_data", "instr.r.rs1", lane),
+                                 issue_signals.get("issue_data", "instr.r.rs2", lane),
                                  issue_signals.get("comm_data_o", "rd_idx", lane),
                                  issue_signals.get("comm_data_o", "rd_upd", lane), t,
-                                 issue_signals.get("issue_data", "rs3_idx", lane));
-                if (decode(insn).csr)
-                    checker.source_at_dispatch(rob, issue_signals.get("comm_data_o", "res_value", lane), t);
+                                 issue_signals.get("issue_data", "instr.r4.rs3", lane));
+                const auto decoded = decode(insn);
+                if (decoded.csr) {
+                    const auto operand = decoded.csr_read ? issue_signals.get("ex_rs1_o", "value", lane)
+                                                          : issue_signals.get("comm_operand_o");
+                    checker.source_at_dispatch(rob, operand, t);
+                }
             }
         }
         if (!back_flush) {
@@ -285,13 +335,19 @@ struct Monitor::Impl {
                         };
                     }
                 }
-                if (p->get("cdb_valid_o") && p->get("cdb_ready_i")) {
+                // Each physical station output is independent. A valid bit
+                // on one path cannot consume the ready bit of another.
+                const auto transfers = p->get("cdb_valid_o") & p->get("cdb_ready_i");
+                for (unsigned port = 0; (transfers >> port) != 0; ++port) {
+                    if (!(transfers & (uint64_t{1} << port)))
+                        continue;
                     const bool load = p->prefix == lb;
                     const bool branch = p->prefix == branch_signals.prefix + "u_branch_rs.";
                     auto idx = p->get(load ? "result_idx" :
-                                      layouts.count(p->prefix + "cdb_idx") ? "cdb_idx" : "head_idx");
+                                      layouts.count(p->prefix + "cdb_idx") ? "cdb_idx" : "head_idx",
+                                      "", arithmetic ? int(port) : -1);
                     const auto &fields = layouts.at(p->prefix + "data").fields;
-                    const auto rob = p->get("cdb_data_o", "rob_idx");
+                    const auto rob = p->get("cdb_data_o", "rob_idx", port);
                     Operands operands{};
                     if (arithmetic || branch) {
                         operands = execution_operands.at(rob);
@@ -302,12 +358,14 @@ struct Monitor::Impl {
                         operands.rs2 = fields.count("rs2.value") ? p->get("data", "rs2.value", idx) :
                             fields.count("rs2_value") ? p->get("data", "rs2_value", idx) : 0;
                     }
-                    auto value = p->get("cdb_data_o", "res_value");
+                    auto value = p->get("cdb_data_o", "res_value", port);
                     // Observation faults deliberately affect checker inputs only; RTL is untouched.
-                    if (p->prefix.find("u_arith_rs.") != std::string::npos) {
-                        if (inject("operand"))
+                    if (!injected && !fault.empty() && p->prefix.find("u_arith_rs.") != std::string::npos) {
+                        // LUI uses the ALU but has no source to corrupt.
+                        auto decoded = decode(comm_signals.get("trace_instr_q", "raw", rob));
+                        if (decoded.use_rs1 && inject("operand"))
                             operands.rs1 ^= 1;
-                        if (inject("cdb"))
+                        if (decoded.write && inject("cdb"))
                             value ^= 1;
                     }
                     if (load) {
@@ -318,8 +376,8 @@ struct Monitor::Impl {
                         load_bases.erase(idx);
                     }
                     checker.execute(rob, operands.rs1, operands.rs2, value,
-                                    p->get("cdb_data_o", "except_raised"),
-                                    p->get("cdb_data_o", "except_code") ==
+                                    p->get("cdb_data_o", "except_raised", port),
+                                    p->get("cdb_data_o", "except_code", port) ==
                                         enum_values.at("E_MISPREDICTION"),
                                     t, operands.rs3);
                 }
@@ -376,8 +434,8 @@ struct Monitor::Impl {
         if (!back_flush && sb_signals.get("mem_done"))
             checker.store_response(store_index(sb_signals.get("mem_tag_i")),
                                    sb_signals.get("mem_except_raised_i"), t);
-        // ROB transfer releases the physical tag. Keep the original instruction
-        // in commit order across the spill and architectural commit register.
+        // Follow the selected instruction into commit. Its ROB slot remains
+        // reserved until architectural retirement or a squash.
         if (!back_flush && rob_signals.get("fifo_pop"))
             checker.transfer_to_commit(rob_signals.get("commit_idx"), t);
         checker.tick(t);
@@ -395,17 +453,26 @@ void Monitor::before_rising(Stamp t) {
 }
 void Monitor::after_rising(Stamp t) {
     try {
+        if (impl_->blocks)
+            impl_->publication(t);
         if (!impl_->checker.checkpoint_due())
             return;
+        // Read the actual post-edge names and data, including a same-edge CSR write.
+        auto read_arch = [&](unsigned arch) {
+            if (!impl_->map_signals.get("confirmed_q", "valid", arch))
+                return uint64_t{0};
+            const auto phys = impl_->map_signals.get("confirmed_q", "phys", arch);
+            return impl_->prf_signals.get("rf_data", "", phys);
+        };
         std::array<uint64_t, 32> regs{};
-        for (unsigned r = 1; r < 32; ++r)
-            regs[r] = impl_->int_rf_signals.get("rf_data", "", r);
+        for (unsigned r = 0; r < 32; ++r)
+            regs[r] = read_arch(r);
         std::array<uint64_t, 32> fp_regs{};
         const bool has_fp =
             constants.at("tb_bare.Len5Cfg.LEN5_F_EN") || constants.at("tb_bare.Len5Cfg.LEN5_D_EN");
         if (has_fp)
             for (unsigned r = 0; r < 32; ++r)
-                fp_regs[r] = impl_->fp_rf_signals.get("rf_data", "", r);
+                fp_regs[r] = read_arch(32 + r);
         impl_->checker.checkpoint(regs, t, impl_->csr_state(), has_fp ? &fp_regs : nullptr);
     } catch (const std::exception &e) {
         impl_->checker.stop(e.what(), t, true);
@@ -417,6 +484,10 @@ void Monitor::before_falling(Stamp t) {
         if (constants.at("tb_bare.TbCfg.MEMORY_BACKEND") == 0 &&
             impl_->top_signals.get("dp2mem_store_valid") &&
             impl_->top_signals.get("dp2mem_store_we")) {
+            if (impl_->blocks) {
+                impl_->block_store(t);
+                return;
+            }
             const auto head = impl_->sb_signals.get("head_idx");
             if (impl_->sb_signals.get("mem_accepted"))
                 impl_->checker.authorize(head, impl_->sb_signals.get("data", "dest_rob_idx", head), t);
@@ -433,6 +504,8 @@ void Monitor::before_falling(Stamp t) {
 }
 bool Monitor::stopped() const { return impl_->checker.stopped(); }
 int Monitor::finish(bool normal, Stamp t, const std::string &original) {
+    if (normal && !impl_->posted.empty() && !impl_->checker.stopped())
+        impl_->checker.stop("simulation ended with unacknowledged writes still outstanding", t);
     impl_->checker.finish(normal, t);
     if (!original.empty())
         annotate(original, impl_->checker);

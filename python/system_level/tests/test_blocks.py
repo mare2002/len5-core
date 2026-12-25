@@ -1,7 +1,7 @@
 from collections import Counter
 import unittest
 
-from system_level.config import ARCHITECTURES, BLOCK_ARCHITECTURES, BLOCK_PRF, unit
+from system_level.config import ARCHITECTURES, BLOCK_ARCHITECTURES, BLOCK_PRF, RTL_BLOCK, unit
 from system_level.instruction import Instruction as I
 from system_level.workload import Timing
 
@@ -34,7 +34,9 @@ class BlockTests(unittest.TestCase):
                 self.assertNotEqual(dispatch[1]["block"], dispatch[2]["block"])
                 self.assertEqual([e["block"] for e in dispatch[2:]], [dispatch[2]["block"]] * 3)
                 authorization, = cycles(result, "store_authorize", 3)
-                self.assertEqual(authorization, cycles(result, "local_retire", 4)[0])
+                # RTL samples completion before applying this edge's writeback and idle-tail close.
+                delay = 2 if architecture == RTL_BLOCK else 0
+                self.assertEqual(authorization, cycles(result, "local_retire", 4)[0] + delay)
                 self.assertGreater(authorization, cycles(result, "broadcast", 2)[0])
                 self.assertGreater(authorization, cycles(result, "local_retire", 0)[0])
                 self.assertGreater(cycles(result, "store_complete", 3)[0], authorization)
@@ -47,9 +49,14 @@ class BlockTests(unittest.TestCase):
                     result = make(program, architecture, basic_block={"max_stores_per_new_block": 2},
                                   memory={"store_buffer_capacity": 1}).run()
                     first, second = events(result, "block_dispatch")
-                    self.assertNotEqual(first["block"], second["block"])
                     complete, = cycles(result, "store_complete", 0)
-                    self.assertGreaterEqual(cycles(result, "issue", 1)[0], complete)
+                    if architecture == RTL_BLOCK and younger.kind == "load" and younger.size:
+                        self.assertEqual(first["block"], second["block"])
+                        self.assertLess(cycles(result, "load_forward", 1)[0], complete)
+                    else:
+                        self.assertNotEqual(first["block"], second["block"])
+                        event = "load_request" if architecture == RTL_BLOCK and younger.kind == "load" else "issue"
+                        self.assertGreaterEqual(cycles(result, event, 1)[0], complete)
 
     def test_ready_store_waits_for_an_incomplete_older_group(self):
         program = [I("div"), I("store", address=8)]
@@ -58,7 +65,8 @@ class BlockTests(unittest.TestCase):
                 result = make(program, architecture, [timing(15), timing()],
                               basic_block={"max_instructions": 1, "merging": {"require_older_complete": True}}).run()
                 self.assertLess(cycles(result, "local_retire", 1)[0], cycles(result, "local_retire", 0)[0])
-                self.assertEqual(cycles(result, "store_authorize", 1), cycles(result, "local_retire", 0))
+                self.assertEqual(cycles(result, "store_authorize", 1),
+                                 [cycles(result, "local_retire", 0)[0] + (architecture == RTL_BLOCK)])
 
     def test_faulting_group_never_authorizes_its_prepared_store(self):
         program = [I("store", address=8, size=8), I("load", address=16, size=8, pc=0x100)]
@@ -71,7 +79,7 @@ class BlockTests(unittest.TestCase):
                     sim.run()
                 result = sim.report()
                 self.assertTrue(events(result, "store_prepare", 0))
-                if architecture == BLOCK_PRF:
+                if architecture in (BLOCK_PRF, RTL_BLOCK):
                     # Only the replay copy can become visible, exactly once.
                     replay, = events(result, "replay_start")
                     store, = events(result, "store_authorize")

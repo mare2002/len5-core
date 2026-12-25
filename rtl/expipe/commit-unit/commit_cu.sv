@@ -1,3 +1,4 @@
+`include "len5_typedef.svh"
 // Copyright 2021 Politecnico di Torino.
 // Copyright and related rights are licensed under the Solderpad Hardware
 // License, Version 2.0 (the "License"); you may not use this file except in
@@ -12,10 +13,22 @@
 // Author: Michele Caon
 // Date: 25/11/2021
 
-module commit_cu (
+module commit_cu #(
+  parameter len5_config_pkg::len5_cfg Len5Cfg = len5_config_pkg::DEFAULT_LEN5_CFG,
+  localparam type count_t = `LEN5_BB_COUNT_T(Len5Cfg)
+) (
   // Clock and reset
   input logic clk_i,
   input logic rst_ni,
+
+  // Mode changes use the existing ordered CU and ROB.
+  input  logic   serial_i,
+  input  logic   blocks_empty_i,
+  input  logic   restart_i,
+  input  count_t restart_length_i,
+  output logic   block_mode_o,
+  output logic   replay_o,
+  output count_t remaining_o,
 
   // Commit logic <--> CU
   input  expipe_pkg::comm_type_t    comm_type_i,     // from commit decoder
@@ -23,22 +36,13 @@ module commit_cu (
   output expipe_pkg::commit_effect_t effect_o,
   output logic                      comm_reg_en_o,   // commit register enable
   output logic                      comm_reg_clr_o,  // commit register clear
-  output expipe_pkg::comm_rd_sel_t  comm_rd_sel_o,   // rd is link address
+  output logic                      csr_writeback_o, // serialized CSR read result
   output expipe_pkg::comm_csr_sel_t comm_csr_sel_o,  // select PC as CSR data
 
   // ROB <--> CU
   input  logic                   valid_i,
   output logic                   ready_o,
-  input  logic                   res_ready_i,
   input  len5_pkg::except_code_t except_code_i,
-
-  // CU <--> integer register file and status
-  output logic int_rs_valid_o,
-  output logic int_rf_valid_o,
-
-  // CU <--> floating-point register file and status
-  output logic fp_rs_valid_o,
-  output logic fp_rf_valid_o,
 
   // CU <--> CSRs
   output logic csr_valid_o,
@@ -71,10 +75,8 @@ module commit_cu (
     RESET,
     IDLE,                // wait for a valid instruction from the ROB
     COMMIT_INT_RF,       // commit to the integer RF
-    COMMIT_FP_RF,        // commit to the floating-point RF
-    COMMIT_INT_RF_FP,    // commit to the integer RF an FP instruction that can cause exceptions
-    COMMIT_LOAD,         // commit load isntructions
-    COMMIT_LOAD_FP,      // commit load FP instructions
+    COMMIT_FP,           // accumulate FP flags for integer and FP destinations
+    COMMIT_LOAD,         // retire an integer or FP load
     COMMIT_STORE,        // commit store instructions
     COMMIT_JUMP,         // commit jump-and-link instructions
     COMMIT_JUMP_MIS,     // flush the pipeline after misprediction
@@ -95,10 +97,6 @@ module commit_cu (
     EXCEPT_SAVE_INSTR,   // save faulting instruction to mtval
     EXCEPT_CLEAR_MTVAL,  // save zero to mtval
     CLEAR_COMM_REG,      // clear the commit register
-    ISSUE_RESUME,        // resume execution after stall
-
-    HALT,  // dead-end state
-    // Append to preserve existing state encodings in diagnostic traces.
     EXCEPT_SAVE_FETCH_PC  // save faulting instruction address to mtval
   } cu_state_t;
 
@@ -109,6 +107,49 @@ module commit_cu (
   // CONTROL UNIT
   // ------------
 
+  if (Len5Cfg.BB_COMMIT_EN) begin : gen_modes
+    logic serial_q, replay_q;
+    count_t remaining_q;
+    logic retired;
+
+    assign retired      = effect_o inside {COMMIT_EFFECT_RETIRE, COMMIT_EFFECT_BRANCH_RESTART};
+    assign block_mode_o = !serial_q && !replay_q;
+    assign replay_o     = replay_q;
+    assign remaining_o  = remaining_q;
+
+    // A fault which does not recur ends replay after the original group
+    // length. The ordered admission limit keeps the ROB empty on that edge.
+    always_ff @(posedge clk_i or negedge rst_ni) begin : mode
+      if (!rst_ni) begin
+        serial_q    <= 1'b0;
+        replay_q    <= 1'b0;
+        remaining_q <= '0;
+      end else if (restart_i) begin
+        replay_q    <= 1'b1;
+        remaining_q <= restart_length_i;
+      end else if (fe_except_raised_o) begin
+        replay_q <= 1'b0;
+        serial_q <= 1'b0;
+      end else if (replay_q) begin
+        if (retired) begin
+          remaining_q <= remaining_q - 1'b1;
+          if (remaining_q == count_t'(1)) replay_q <= 1'b0;
+        end
+      end else if (serial_q) begin
+        if (retired) serial_q <= 1'b0;
+      end else if (blocks_empty_i && serial_i) begin
+        serial_q <= 1'b1;
+      end
+    end
+  end else begin : gen_ordered
+    logic unused_mode;
+
+    assign unused_mode  = ^{serial_i, blocks_empty_i, restart_i, restart_length_i};
+    assign block_mode_o = 1'b0;
+    assign replay_o     = 1'b0;
+    assign remaining_o  = '0;
+  end
+
   // Next state on a valid instruction
   // ---------------------------------
   // NOTE: to avoid recomputing the next state in each state, the next state
@@ -118,33 +159,11 @@ module commit_cu (
   always_comb begin : cu_next_state
     case (comm_type_i)
       COMM_TYPE_NONE:   v_next_state = IDLE;
-      COMM_TYPE_INT_RF: begin
-        if (res_ready_i) v_next_state = COMMIT_INT_RF;
-        else v_next_state = HALT;
-      end
-      COMM_TYPE_FP_RF: begin
-        if (res_ready_i) v_next_state = COMMIT_FP_RF;
-        else v_next_state = HALT;
-      end
-      COMM_TYPE_INT_RF_FP: begin
-        if (res_ready_i) v_next_state = COMMIT_INT_RF_FP;
-        else v_next_state = HALT;
-      end
-      COMM_TYPE_LOAD: begin
-        if (res_ready_i) v_next_state = COMMIT_LOAD;
-        else v_next_state = HALT;
-      end
-      COMM_TYPE_LOAD_FP: begin
-        if (res_ready_i) v_next_state = COMMIT_LOAD_FP;
-        else v_next_state = HALT;
-      end
-      COMM_TYPE_STORE: begin
-        // NOTE: the memory access is performed before commit if
-        // the store is not speculative (i.e., all previous jumps
-        // or branches have been resolved and committed).
-        if (res_ready_i) v_next_state = COMMIT_STORE;
-        else v_next_state = HALT;
-      end
+      // The ROB transfers only completed instructions.
+      COMM_TYPE_INT_RF: v_next_state = COMMIT_INT_RF;
+      COMM_TYPE_FP:     v_next_state = COMMIT_FP;
+      COMM_TYPE_LOAD:   v_next_state = COMMIT_LOAD;
+      COMM_TYPE_STORE:  v_next_state = COMMIT_STORE;
       COMM_TYPE_JUMP: begin
         if (mispredict_i) v_next_state = COMMIT_JUMP_MIS;
         else v_next_state = COMMIT_JUMP;
@@ -170,55 +189,12 @@ module commit_cu (
     case (curr_state)
       // Reset state
       RESET:                next_state = IDLE;
-      // Idle: wait for a valid instruction
-      IDLE: begin
+      // Ordinary commits can accept the next completed instruction.
+      IDLE, COMMIT_INT_RF, COMMIT_FP, COMMIT_LOAD, COMMIT_STORE, COMMIT_JUMP, COMMIT_BRANCH: begin
         if (valid_i) next_state = v_next_state;
         else next_state = IDLE;
       end
-      // Commit to the integer register file
-      COMMIT_INT_RF: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit to the floating-point register file
-      COMMIT_FP_RF: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit to the integer register file and write FCSR if exception
-      COMMIT_INT_RF_FP: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit load instructions
-      COMMIT_LOAD: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit load FP instructions
-      COMMIT_LOAD_FP: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit store instructions
-      COMMIT_STORE: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit jump instructions
-      COMMIT_JUMP: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Commit jump with mispredition
-      COMMIT_JUMP_MIS:      next_state = IDLE;
-      // Correctly predicted branch: just commit
-      COMMIT_BRANCH: begin
-        if (valid_i) next_state = v_next_state;
-        else next_state = IDLE;
-      end
-      // Flush the in-flight instructions
-      COMMIT_BRANCH_MIS:    next_state = IDLE;
+      COMMIT_JUMP_MIS, COMMIT_BRANCH_MIS: next_state = IDLE;
       // Atomically read and write CSRs
       COMMIT_CSR:           next_state = IDLE;
       /* TODO: properly handle the following instructions */
@@ -265,8 +241,6 @@ module commit_cu (
       end
       // Clear the commit register and return to IDLE
       CLEAR_COMM_REG:       next_state = IDLE;
-      // HALT state (deadlock)
-      HALT:                 next_state = HALT;
       // Unexpected state
       default:              next_state = RESET;
     endcase
@@ -280,16 +254,12 @@ module commit_cu (
     effect_o           = COMMIT_EFFECT_NONE;
     comm_reg_en_o      = 1'b0;
     comm_reg_clr_o     = 1'b0;
-    comm_rd_sel_o      = COMM_RD_SEL_RES;
+    csr_writeback_o    = 1'b0;
     comm_csr_sel_o     = COMM_CSR_SEL_RES;
     csr_override_o     = 1'b0;
     csr_trap_enter_o   = 1'b0;
     csr_mret_commit_o  = 1'b0;
     csr_addr_o         = CSR_MEPC;
-    int_rs_valid_o     = 1'b0;
-    int_rf_valid_o     = 1'b0;
-    fp_rs_valid_o      = 1'b0;
-    fp_rf_valid_o      = 1'b0;
     csr_valid_o        = 1'b0;
     csr_comm_insn_o    = COMM_CSR_INSTR_TYPE_NONE;
     fe_except_raised_o = 1'b0;
@@ -307,51 +277,23 @@ module commit_cu (
       end
       COMMIT_INT_RF: begin
         ready_o         = 1'b1;
-        int_rs_valid_o  = 1'b1;
-        int_rf_valid_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_INT;
         effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
-      COMMIT_FP_RF: begin
+      COMMIT_FP: begin
         ready_o         = 1'b1;
-        fp_rs_valid_o   = 1'b1;
-        fp_rf_valid_o   = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_valid_o     = 1'b1;
         csr_addr_o      = CSR_FFLAGS;
         comm_csr_sel_o  = COMM_CSR_SEL_FP;
-        csr_comm_insn_o = COMM_CSR_INSTR_TYPE_FP;  // TODO: check, add type
-        effect_o        = COMMIT_EFFECT_RETIRE;
-      end
-
-      // TODO: modify. Commit to int RF but add csrset commands
-      COMMIT_INT_RF_FP: begin
-        ready_o         = 1'b1;
-        int_rs_valid_o  = 1'b1;
-        int_rf_valid_o  = 1'b1;
-        comm_reg_en_o   = 1'b1;
-        csr_valid_o     = 1'b1;
-        csr_addr_o      = CSR_FFLAGS;
-        comm_csr_sel_o  = COMM_CSR_SEL_FP;
-        csr_comm_insn_o = COMM_CSR_INSTR_TYPE_FP;  // TODO: check
+        csr_comm_insn_o = COMM_CSR_INSTR_TYPE_FP;
         effect_o        = COMMIT_EFFECT_RETIRE;
       end
 
       COMMIT_LOAD: begin
         ready_o         = 1'b1;
-        int_rs_valid_o  = 1'b1;
-        int_rf_valid_o  = 1'b1;
-        comm_reg_en_o   = 1'b1;
-        csr_comm_insn_o = COMM_CSR_INSTR_TYPE_LOAD;
-        effect_o        = COMMIT_EFFECT_RETIRE;
-      end
-      // load to the FP RF
-      COMMIT_LOAD_FP: begin
-        ready_o         = 1'b1;
-        fp_rs_valid_o   = 1'b1;
-        fp_rf_valid_o   = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_LOAD;
         effect_o        = COMMIT_EFFECT_RETIRE;
@@ -365,15 +307,11 @@ module commit_cu (
       end
       COMMIT_JUMP: begin
         ready_o         = 1'b1;
-        int_rs_valid_o  = 1'b1;
-        int_rf_valid_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_JUMP;
         effect_o        = COMMIT_EFFECT_RETIRE;
       end
       COMMIT_JUMP_MIS: begin
-        int_rs_valid_o  = 1'b1;
-        int_rf_valid_o  = 1'b1;
         comm_reg_clr_o  = 1'b1;
         ex_mis_flush_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_JUMP;
@@ -397,11 +335,9 @@ module commit_cu (
         comm_reg_clr_o = 1'b1;
       end
       COMMIT_CSR: begin
-        int_rf_valid_o  = 1'b1;
-        int_rs_valid_o  = 1'b1;
         csr_valid_o     = 1'b1;
         comm_reg_en_o   = 1'b1;
-        comm_rd_sel_o   = COMM_RD_SEL_CSR;
+        csr_writeback_o = 1'b1;
         issue_resume_o  = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
         effect_o        = COMMIT_EFFECT_RETIRE;
@@ -409,6 +345,7 @@ module commit_cu (
 
       /* TODO: properly handle the following instructions */
       COMMIT_FENCE: begin
+        issue_resume_o  = 1'b1;
         comm_reg_en_o   = 1'b1;
         csr_comm_insn_o = COMM_CSR_INSTR_TYPE_OTHER;
         effect_o        = COMMIT_EFFECT_RETIRE;
@@ -474,7 +411,6 @@ module commit_cu (
         csr_override_o = 1'b1;
         csr_addr_o     = CSR_MTVAL;
         comm_csr_sel_o = COMM_CSR_SEL_FAULT_ADDR;
-        comm_rd_sel_o  = COMM_RD_SEL_CSR;
       end
       EXCEPT_SAVE_INSTR: begin
         comm_reg_en_o  = 1'b1;
@@ -499,11 +435,9 @@ module commit_cu (
         ex_mis_flush_o     = 1'b1;
         except_flush_o    = 1'b1;
         fe_except_raised_o = 1'b1;
-        comm_rd_sel_o      = COMM_RD_SEL_EXCEPT;
         issue_resume_o     = 1'b1;
       end
 
-      HALT:    ;
       default: ;
     endcase
   end

@@ -16,7 +16,7 @@ sources=(
 args=(--timing --assert --top-module lsu_rob_precision_tb +incdir+rtl/packages
   -Wall -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY -Wno-TIMESCALEMOD
   -Wno-DECLFILENAME -Wno-BLKSEQ -Wno-PROCASSINIT -Wno-SYNCASYNCNET)
-for width in ${ISSUE_WIDTHS:-1 4 8}; do
+for width in ${ISSUE_WIDTHS:-1 2 4 8}; do
   case_dir="$test_build_dir/w$width"
   mkdir -p "$case_dir"
   config=(-GISSUE_WIDTH="$width" -GROB_DEPTH="${ROB_DEPTH:-16}")

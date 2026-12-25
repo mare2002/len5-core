@@ -5,7 +5,7 @@ from itertools import chain
 
 from math import inf
 
-from .config import BLOCK_ARCHITECTURES, IDEAL_ARCHITECTURES, commit_architecture, limit
+from .config import BLOCK_ARCHITECTURES, IDEAL_ARCHITECTURES, RTL_BLOCK, commit_architecture, limit
 from .state import Entry
 
 
@@ -16,6 +16,7 @@ class ROB:
         self.unbounded = architecture in IDEAL_ARCHITECTURES
         self.unlimited = self.unbounded or self.size == inf
         self.individual = self.unbounded or architecture in BLOCK_ARCHITECTURES
+        self.registered = commit_architecture(architecture) == RTL_BLOCK
         self.entries: dict[int, Entry] = {}
         self.slots: dict[int, Entry] = {}
         self.free = list(range(size)) if self.individual and not self.unlimited else []
@@ -59,10 +60,16 @@ class ROB:
         assert self.slots[entry.slot] is entry
         del self.entries[entry.uid], self.slots[entry.slot]
         self.serializing -= entry.instruction.serializing
-        if self.individual:
+        if self.individual and not self.registered:
             heappush(self.free, entry.slot)
         else:
             self.released[entry.slot] = entry
+
+    def end_cycle(self) -> None:
+        if self.registered:
+            for slot in self.released:
+                heappush(self.free, slot)
+        self.released.clear()
 
     def squash(self, removed: list[Entry]) -> None:
         for entry in removed:

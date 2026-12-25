@@ -17,13 +17,26 @@ rtl/misc/fpu-waivers.vlt rtl/vendor/misc/cvfpu-waivers.vlt
           rtl/common/prio_enc.sv rtl/common/prio_enc_multi.sv rtl/common/rr_arbiter.sv
           rtl/common/rr_arbiter_multi.sv
           rtl/common/spill_cell_flush_cu.sv rtl/common/spill_cell_flush.sv
-          rtl/common/rs_alloc_fifo.sv
-          rtl/expipe/exec-units/arith_rs_fpu.sv rtl/expipe/exec-units/fpu_wrapper.sv
+          rtl/common/cdb_operand.sv rtl/common/rs_alloc_fifo.sv
+          rtl/expipe/exec-units/arith_result.sv rtl/expipe/exec-units/arith_rs_fpu.sv rtl/expipe/exec-units/fpu_wrapper.sv
           rtl/expipe/exec-units/fpu_unit.sv tb/expipe/fpu_units_multi_tb.sv
 )
-common_args=(--timing --assert --top-module fpu_units_multi_tb
+common_args=(--timing --assert
   +incdir+rtl/packages +incdir+rtl/vendor/pulp-common-cells/include
   -Wall -Wno-fatal -Werror-UNOPTFLAT -Werror-LATCH -Werror-MULTIDRIVEN -Werror-IMPLICIT)
+
+# Force scalar DIVSQRT backpressure independently of internal FPU arbitration.
+hold_dir="$test_build_dir/divsqrt-hold"
+mkdir -p "$hold_dir"
+if ! timeout -k 5s "${BUILD_TIMEOUT:-180}s" "${VERILATOR:-verilator}" \
+    --binary -j 1 -MAKEFLAGS "OBJCACHE= CXX=${CXX:-/usr/bin/g++} OPT_FAST=-O0" \
+    --Mdir "$hold_dir" "${common_args[@]}" --top-module fpu_divsqrt_hold_tb \
+    "${sources[@]}" tb/expipe/fpu_divsqrt_hold_tb.sv > "$hold_dir/build.log" 2>&1; then
+  tail -n 20 "$hold_dir/build.log"
+  exit 1
+fi
+timeout -k 5s "${RUN_TIMEOUT:-15}s" "$hold_dir/Vfpu_divsqrt_hold_tb"
+if [[ ${FPU_HOLD_ONLY:-false} == true ]]; then exit 0; fi
 
 # One configuration per build, including explicitly requested larger counts.
 for precision in ${PRECISIONS:-1}; do
@@ -32,7 +45,7 @@ for precision in ${PRECISIONS:-1}; do
       for rr in ${ARBITERS:-0 1}; do
         case_dir="$test_build_dir/n$count-rr$rr-d$precision-p$pipeline"
         mkdir -p "$case_dir"
-        args=("${common_args[@]}" -GNUM_UNITS="$count" -GRR="$rr"
+        args=("${common_args[@]}" --top-module fpu_units_multi_tb -GNUM_UNITS="$count" -GRR="$rr"
           -GDOUBLE_PRECISION="$precision" -GPIPE_DEPTH="$pipeline" "${sources[@]}")
         if ! timeout -k 5s "${LINT_TIMEOUT:-60}s" "${VERILATOR:-verilator}" \
             --lint-only "${args[@]}" > "$case_dir/lint.log" 2>&1; then

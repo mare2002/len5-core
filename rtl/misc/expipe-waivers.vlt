@@ -28,10 +28,6 @@ lint_off -rule UNUSED -file "*/exec_stage.sv" -match "Signal is not used: 'issue
 lint_off -rule UNUSED -file "*/exec_stage.sv" -match "Signal is not used: 'csr_frm_i'"
 lint_off -rule UNUSED -file "*/exec_stage.sv" -match "Signal is not used: 'issue_rs3_i'"
 lint_off -rule UNUSED -file "*/load_buffer.sv" -match "Signal is not used: 'byte_offs'"
-lint_off -rule UNUSED -file "*/backend.sv" -match "Signal is not used: 'il_fp_regstat_*"
-lint_off -rule UNUSED -file "*/backend.sv" -match "Signal is not used: 'il_fprf_*"
-lint_off -rule UNUSED -file "*/backend.sv" -match "Signal is not used: 'comm_fprs_*"
-lint_off -rule UNUSED -file "*/backend.sv" -match "Signal is not used: 'comm_fprf_*"
 lint_off -rule PINCONNECTEMPTY -file "*/backend.sv" -match "Instance pin connected by name with empty reference: 'csr_exc_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/cdb_arbiter.sv" -match "Instance pin connected by name with empty reference: 'valid_o'"
 lint_off -rule UNDRIVEN -file "*/exec_stage.sv" -match "Bits of signal are not driven: 'issue_ready_o'[7:6]"
@@ -58,8 +54,6 @@ lint_off -rule UNOPTFLAT -file "*/spill_cell_flush.sv" -match "Signal unoptimiza
 lint_off -rule UNUSED -file "*/csrs.sv" -match "Bits of signal are not used: 'mcountinhibit'[31:7,1]"
 
 // Warning due to unused pin
-lint_off -rule PINCONNECTEMPTY -file "*/commit_stage.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
-lint_off -rule PINCONNECTEMPTY -file "*/rob.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/arith_rs.sv" -match "Instance pin connected by name with empty reference: '*_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/arith_rs_fpu.sv" -match "Instance pin connected by name with empty reference: '*_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/branch_rs.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
@@ -67,8 +61,6 @@ lint_off -rule PINCONNECTEMPTY -file "*/op_only_rs.sv" -match "Instance pin conn
 lint_off -rule PINCONNECTEMPTY -file "*/load_buffer.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/load_buffer.sv" -match "Instance pin connected by name with empty reference: 'ready_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/store_buffer.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
-lint_off -rule PINCONNECTEMPTY -file "*/int_regstat.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
-lint_off -rule PINCONNECTEMPTY -file "*/fp_regstat.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/ras.sv" -match "Instance pin connected by name with empty reference: 'valid_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/fpu_wrapper.sv" -match "Instance pin connected by name with empty reference: '*_o'"
 lint_off -rule PINCONNECTEMPTY -file "*/issue_queue.sv" -match "Instance pin connected by name with empty reference: 'tc_o'"

@@ -40,12 +40,20 @@ module rs_alloc_fifo #(
         EU == expipe_pkg::EU_BRANCH_UNIT ? BranchPayloadWidth :
         EU == expipe_pkg::EU_LSU ? MemoryPayloadWidth : ArithmeticPayloadWidth,
   localparam type payload_t = logic [PayloadWidth-1:0],
+  localparam type bb_idx_t = `LEN5_BB_IDX_T(Len5Cfg),
   localparam type op_data_t = `LEN5_OP_DATA_T(Len5Cfg),
   localparam type cdb_data_t = `LEN5_CDB_DATA_T(Len5Cfg)
 ) (
   input  logic                                clk_i,
   input  logic                                rst_ni,
   input  logic                                flush_i,
+  input  logic                                block_mode_i,
+  input  logic      [Len5Cfg.BB_DEPTH-1:0]    kill_i,
+  input  logic                                merge_i,
+  input  bb_idx_t                             absorbed_i,
+  input  bb_idx_t                             survivor_i,
+  input  bb_idx_t   [WIDTH-1:0]               block_i,
+  output bb_idx_t   [WIDTH-1:0]               block_o,
   input  logic      [WIDTH-1:0]               valid_i,
   output logic      [WIDTH-1:0]               ready_o,
   input  payload_t  [WIDTH-1:0]               payload_i,
@@ -54,8 +62,8 @@ module rs_alloc_fifo #(
   input  logic      [WIDTH-1:0]               ready_i,
   output payload_t  [WIDTH-1:0]               payload_o,
   output op_data_t  [WIDTH-1:0][OPERANDS-1:0] operands_o,
-  input  logic                                cdb_valid_i,
-  input  cdb_data_t                           cdb_data_i
+  input  logic      [Len5Cfg.NUM_CDB-1:0]     cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0]     cdb_data_i
 );
 
   // ------------
@@ -74,24 +82,22 @@ module rs_alloc_fifo #(
   if (!USE_FIFO) begin : gen_bypass
     logic unused_inputs;
 
-    assign unused_inputs = ^{clk_i, rst_ni, cdb_valid_i, cdb_data_i};
+    assign unused_inputs = ^{clk_i, rst_ni, cdb_valid_i, cdb_data_i, block_mode_i, kill_i, merge_i, absorbed_i, survivor_i};
 
     assign ready_o       = ready_i;
     assign valid_o       = valid_i & {WIDTH{alloc_enable}};
     assign payload_o     = payload_i;
     assign operands_o    = operands_i;
+    assign block_o       = block_i;
   end else begin : gen_fifo
-    logic unused_cdb_fields;
-
-    assign unused_cdb_fields = ^{cdb_data_i.except_raised, cdb_data_i.except_code, cdb_data_i.flags};
-
     localparam int unsigned PtrWidth = FIFO_DEPTH > 1 ? $clog2(FIFO_DEPTH) : 1;
 
     typedef logic [PtrWidth-1:0] ptr_t;
 
-    ptr_t head_idx, tail_idx;
+    ptr_t head_idx, tail_idx, recovered_tail;
     ptr_t read_idx[WIDTH], write_idx[WIDTH];
     logic [FIFO_DEPTH-1:0] data_valid, entry_push, entry_pop;
+    logic [FIFO_DEPTH-1:0] entry_kill, first_killed;
     logic [WIDTH-1:0] push_en, pop_en;
     payload_t [FIFO_DEPTH-1:0] payload_q;
     op_data_t [FIFO_DEPTH-1:0][OPERANDS-1:0] operands_q, operands_fwd;
@@ -101,6 +107,56 @@ module rs_alloc_fifo #(
     count_t push_count, pop_count;
     logic unused_push_empty, unused_pop_empty;
 
+    if (Len5Cfg.BB_COMMIT_EN) begin : gen_block_owner
+      bb_idx_t [FIFO_DEPTH-1:0] block_q;
+
+      // A redirect cancels the younger suffix. Older allocations can still
+      // leave, but the reclaimed space is available only on the next edge.
+      for (genvar i = 0; i < FIFO_DEPTH; i++) begin : gen_blocks
+        localparam int unsigned Prev = (i + FIFO_DEPTH - 1) % FIFO_DEPTH;
+
+        assign entry_kill[i]   = block_mode_i && data_valid[i] && kill_i[block_q[i]];
+        assign first_killed[i] = entry_kill[i] && (head_idx == ptr_t'(i) || !entry_kill[Prev]);
+      end
+
+      // The suffix boundary directly identifies the next write slot.
+      always_comb begin : recover_tail
+        recovered_tail = '0;
+
+        for (int i = 0; i < FIFO_DEPTH; i++) begin
+          recovered_tail |= ptr_t'(i) & {PtrWidth{first_killed[i]}};
+        end
+      end
+
+      // The accepting RS translates a transfer on the merge edge. Retag the
+      // copies that remain queued, including a simultaneous insertion.
+      always_ff @(posedge clk_i) begin : update_blocks
+        for (int i = 0; i < FIFO_DEPTH; i++) begin
+          if (merge_i && block_q[i] == absorbed_i) block_q[i] <= survivor_i;
+        end
+
+        for (int i = 0; i < WIDTH; i++) begin
+          if (push_en[i]) block_q[write_idx[i]] <= merge_i && block_i[i] == absorbed_i ? survivor_i : block_i[i];
+        end
+      end
+
+      for (genvar k = 0; k < WIDTH; k++) begin : gen_transfer
+        if (k < FIFO_DEPTH) begin : gen_active
+          assign block_o[k] = block_q[read_idx[k]];
+        end else begin : gen_unused
+          assign block_o[k] = '0;
+        end
+      end
+    end else begin : gen_ordered
+      logic unused_block;
+
+      assign unused_block   = ^{block_mode_i, kill_i, merge_i, absorbed_i, survivor_i, block_i};
+      assign entry_kill     = '0;
+      assign first_killed   = '0;
+      assign recovered_tail = '0;
+      assign block_o        = '0;
+    end
+
     // FIFO slots
     // ----------
     // Truncated addition wraps at FIFO_DEPTH; a depth-one queue always addresses entry zero.
@@ -109,14 +165,14 @@ module rs_alloc_fifo #(
       assign write_idx[i] = FIFO_DEPTH == 1 ? '0 : tail_idx + ptr_t'(i);
 
       if (i < FIFO_DEPTH) begin : gen_active
-        assign ready_o[i]    = !data_valid[write_idx[i]];
-        assign valid_o[i]    = data_valid[read_idx[i]] && alloc_enable;
+        assign ready_o[i]    = !data_valid[write_idx[i]] && !(|entry_kill);
+        assign valid_o[i]    = data_valid[read_idx[i]] && !entry_kill[read_idx[i]] && alloc_enable;
         assign payload_o[i]  = payload_q[read_idx[i]];
         assign operands_o[i] = operands_fwd[read_idx[i]];
       end else begin : gen_unused
         logic unused_inputs;
 
-        assign unused_inputs = ^{valid_i[i], ready_i[i], payload_i[i], operands_i[i]};
+        assign unused_inputs = ^{valid_i[i], ready_i[i], payload_i[i], operands_i[i], block_i[i]};
         assign ready_o[i]    = 1'b0;
         assign valid_o[i]    = 1'b0;
         assign payload_o[i]  = '0;
@@ -165,15 +221,27 @@ module rs_alloc_fifo #(
     // Operand forwarding
     // ------------------
     // Forward directly to outgoing allocations as well as retaining wakeups in storage.
-    always_comb begin : stored_forwarding
-      operands_fwd = operands_q;
+    for (genvar i = 0; i < FIFO_DEPTH; i++) begin : gen_forward
+      for (genvar j = 0; j < OPERANDS; j++) begin : gen_operand
+        logic hit;
+        logic [len5_pkg::XLEN-1:0] value;
 
-      for (int i = 0; i < FIFO_DEPTH; i++) begin
-        for (int j = 0; j < OPERANDS; j++) begin
-          if (data_valid[i] && cdb_valid_i && !operands_q[i][j].ready &&
-              operands_q[i][j].rob_idx == cdb_data_i.rob_idx) begin
+        cdb_operand #(
+          .Len5Cfg(Len5Cfg)
+        ) u_wakeup (
+          .cdb_valid_i(cdb_valid_i),
+          .cdb_data_i (cdb_data_i),
+          .rob_idx_i  (operands_q[i][j].rob_idx),
+          .valid_o    (hit),
+          .value_o    (value)
+        );
+
+        always_comb begin : stored_forwarding
+          operands_fwd[i][j] = operands_q[i][j];
+
+          if (data_valid[i] && !operands_q[i][j].ready && hit) begin
             operands_fwd[i][j].ready = 1'b1;
-            operands_fwd[i][j].value = cdb_data_i.res_value;
+            operands_fwd[i][j].value = value;
           end
         end
       end
@@ -194,9 +262,12 @@ module rs_alloc_fifo #(
         data_valid <= '0;
         operands_q <= '0;
       end else begin
-        head_idx   <= FIFO_DEPTH == 1 ? '0 : head_idx + ptr_t'(pop_count);
-        tail_idx   <= FIFO_DEPTH == 1 ? '0 : tail_idx + ptr_t'(push_count);
-        data_valid <= (data_valid & ~entry_pop) | entry_push;
+        head_idx <= FIFO_DEPTH == 1 ? '0 : head_idx + ptr_t'(pop_count);
+
+        if (|entry_kill) tail_idx <= recovered_tail;
+        else tail_idx <= FIFO_DEPTH == 1 ? '0 : tail_idx + ptr_t'(push_count);
+
+        data_valid <= (data_valid & ~entry_pop & ~entry_kill) | entry_push;
         operands_q <= operands_fwd;
 
         for (int i = 0; i < WIDTH; i++) begin
@@ -212,8 +283,19 @@ module rs_alloc_fifo #(
     // ASSERTIONS
     // ----------
 `ifndef SYNTHESIS
+    // Tail retreat assumes a suffix even when the queue wraps. The slot
+    // before the head is the last slot of a full circular queue.
+    for (genvar i = 0; i < FIFO_DEPTH; i++) begin : gen_suffix_checks
+      localparam int unsigned Next = (i + 1) % FIFO_DEPTH;
+
+      assert property (@(posedge clk_i) disable iff (!rst_ni || flush_i)
+          entry_kill[i] && data_valid[Next] && head_idx != ptr_t'(Next) |-> entry_kill[Next]);
+    end
+
     always_ff @(posedge clk_i) begin : queue_checks
       if (rst_ni && !flush_i) begin
+        assert (!(|entry_kill) || $onehot(first_killed))
+        else $fatal(1, "RS FIFO recovery must identify one suffix boundary");
         assert ((push_en & (push_en + 1'b1)) == '0)
         else $fatal(1, "RS FIFO pushes must be an oldest prefix");
         assert ((pop_en & (pop_en + 1'b1)) == '0)

@@ -51,6 +51,23 @@
 
 // ROB and issue queue indices
 // ---------------------------
+// Physical block slots are independent of program order and ROB addresses.
+`define LEN5_BB_IDX_T(Cfg) logic [(Cfg.BB_DEPTH > 1 ? $clog2(Cfg.BB_DEPTH) : 1)-1:0]
+`define LEN5_BB_COUNT_T(Cfg) logic [$clog2(Cfg.BB_MAX_INSTR * (Cfg.BB_MERGE_MODE == len5_config_pkg::BB_MERGE_OFF ? 1 : Cfg.BB_DEPTH) + 1)-1:0]
+`define LEN5_BB_EVENT_T(Cfg) struct packed { \
+  logic active; \
+  logic publish; \
+  `LEN5_BB_IDX_T(Cfg) head; \
+  logic redirect; \
+  `LEN5_BB_IDX_T(Cfg) restart; \
+  logic [Cfg.BB_DEPTH-1:0] kill; \
+  logic reclaim; \
+  `LEN5_BB_IDX_T(Cfg) released; \
+  logic combine; \
+  `LEN5_BB_IDX_T(Cfg) absorbed; \
+  `LEN5_BB_IDX_T(Cfg) survivor; \
+}
+
 `define LEN5_ROB_IDX_T(Cfg) logic [Cfg.ROB_IDX_LEN-1:0]
 
 `define LEN5_ISSUE_COUNT_T(Cfg) logic [(Cfg.ISSUE_WIDTH > 0 ? $clog2(Cfg.ISSUE_WIDTH + 1) : 1)-1:0]

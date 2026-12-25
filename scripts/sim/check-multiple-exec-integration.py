@@ -5,13 +5,17 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+from random import Random
 import runpy
 import shlex
 import subprocess
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[2]
 CASES = {
     "default": {},
+    "rename": dict(ISSUE_WIDTH=4, ALU_ISSUE_WIDTH=4, ALU_NUM_UNITS=2,
+                   PHYS_REGS=72, CHECKPOINT_DEPTH=1, DMEM_LATENCY=8),
     "fifo-mixed": dict(ISSUE_WIDTH=4, ALU_ISSUE_WIDTH=2, MULT_ISSUE_WIDTH=4, BU_ISSUE_WIDTH=2,
                        ALU_USE_FIFO=1, MULT_USE_FIFO=1, DIV_USE_FIFO=1, FPU_USE_FIFO=1,
                        BU_USE_FIFO=1, LSU_USE_FIFO=1, ALU_FIFO_DEPTH=4, MULT_FIFO_DEPTH=8,
@@ -81,21 +85,94 @@ def spike_options(model):
     (model / "diff-options.vc").write_text(f'-CFLAGS "{flags}"\n-LDFLAGS "{libs} -ldl -lpthread -lz"\n')
 
 
-def firmware(args, directory, fp32, precise_faults=False):
+def firmware(args, directory, source, fp32=False, boot=0x10000):
     directory.mkdir(parents=True, exist_ok=True)
-    name = "lsu-precise-faults" if precise_faults else "mixed-fp32" if fp32 else "mixed"
+    source = ROOT / "tb/expipe" / source
+    name = source.stem + ("-fp32" if fp32 else "")
     elf, image = directory / f"{name}.elf", directory / f"{name}.hex"
     isa, abi = ("rv64imf_zicsr", "lp64f") if fp32 else ("rv64imfd_zicsr", "lp64d")
-    source = ROOT / ("tb/expipe/load-store-unit/lsu_precise_faults.S" if precise_faults
-                     else "tb/expipe/multiple_exec_integration.S")
     invoke([args.riscv_prefix + "-gcc", "-march=" + isa, "-mabi=" + abi,
             *(["-DLEN5_FP32_ONLY"] if fp32 else []), "-nostdlib", "-nostartfiles",
-            "-Wl,-Ttext=0x10000", "-Wl,-e,_start", "-Wl,--no-relax",
+            f"-Wl,-Ttext={boot:#x}", "-Wl,-e,_start", "-Wl,--no-relax",
             source, "-o", elf], ROOT,
            directory / f"{name}-compile.log", 30)
     invoke([args.riscv_prefix + "-objcopy", "-O", "verilog", "--verilog-data-width=1", elf, image],
            ROOT, directory / f"{name}-objcopy.log", 30)
     return image
+
+
+def rename_program(directory, seed):
+    """Generate a reproducible RV64IMFD dependency stream. Spike supplies all expected results."""
+    rng = Random(seed)
+    integer = (5, 6, 7, 10, 11, 12, 13, 14, 15, 16, 17)
+
+    def x():
+        return f"x{rng.choice((0, *integer))}"
+
+    def f():
+        return f"f{rng.randrange(6)}"
+
+    # Keep data, exit and initialization registers outside the operand pool.
+    code = [".option norvc", ".option norelax", ".text", ".globl _start", "_start:",
+            "li s0,0x50000", "li s1,0x20000100", "li t0,0x6000", "csrs mstatus,t0", "li s2,3"]
+    code.extend(f"sd s2,{8*i}(s0)" for i in range(8))
+    code.extend(f"li x{i},{rng.randrange(-1024, 1024)}" for i in integer)
+    code.extend(f"fcvt.d.w f{i},x{10+i}" for i in range(6))
+    operations = ("add addi xor sub sll mul divu remw sd ld sltu and addi csrrw beq bne "
+                  "fcvt.d.w fmadd.d fadd.d fmul.d fcvt.w.d").split()
+    for _ in range(400):
+        op = rng.choice(operations)
+        if op == "addi":
+            code.append(f"addi {x()},{x()},{rng.randrange(-1024, 1024)}")
+        elif op in ("sd", "ld"):
+            code.append(f"{op} {x()},{rng.randrange(8)*8}(s0)")
+        elif op == "csrrw":
+            code.append(f"csrrw {x()},mscratch,{x()}")
+        elif op in ("beq", "bne"):
+            code.extend((f"{op} {x()},{x()},1f", f"addi {x()},{x()},-1", f"ld {x()},24(s0)", "1:"))
+        elif op == "fcvt.d.w":
+            code.append(f"fcvt.d.w {f()},{x()}")
+        elif op == "fcvt.w.d":
+            code.append(f"fcvt.w.d {x()},{f()},rtz")
+        elif op.startswith("f"):
+            code.append(op + " " + ",".join(f() for _ in range(4 if op == "fmadd.d" else 3)))
+        else:
+            code.append(f"{op} {x()},{x()},{x()}")
+    code.extend(("sd zero,0(s1)", "1: j 1b", ".rept 32", "nop", ".endr"))
+    source = directory / f"rename-{seed}.S"
+    source.write_text("\n".join(code) + "\n")
+    return source
+
+
+def run_checked(model, run, image):
+    (run / "logs").mkdir(parents=True, exist_ok=True)
+    invoke([model / "Vtb_bare", "--diff", "--run_dir=" + str(run), "--max_cycles=5000",
+            "--dump_waves=false", "--dump_trace=false", "--log_level=LOG_LOW", "+firmware=" + str(image)],
+           ROOT, run / "console.log", 30)
+    report = json.loads((run / "logs/diff/report.json").read_text())
+    if (report["status"] != "passed" or report["committed"] < 80 or report["out_of_order_commits"] or
+            report["checkpoints"] != report["committed"] or "(SUCCESS)" not in (run / "console.log").read_text()):
+        raise RuntimeError(f"differential/program completion check failed: {run}")
+    return report
+
+
+def check_unit_counts(xml, cfg):
+    # Count real execution cells, including the serial multiplier variant.
+    # Stop before diagnostic strings with invalid XML control characters.
+    with xml.open("rb") as stream:
+        for _, cells in ET.iterparse(stream):
+            if cells.tag == "cells":
+                break
+        else:
+            raise RuntimeError(f"missing hierarchy: {xml}")
+    counts = {}
+    for unit in ("alu", "mult", "div", "fpu"):
+        parameter = unit.upper() + "_NUM_UNITS"
+        expected = cfg.get(parameter, 1)
+        counts[unit] = len(cells.findall(f".//cell[@name='u_{unit}']"))
+        if counts[unit] != expected:
+            raise RuntimeError(f"{parameter}={expected} elaborated {counts[unit]} units: {xml}")
+    return counts
 
 
 def check_case(args, name, output):
@@ -118,32 +195,44 @@ def check_case(args, name, output):
         spike_options(model)
     invoke([common[0], "--lint-only", *common[1:]], model, directory / "lint.log", 60)
     result = dict(case=name, configuration=cfg, status="elaborated", artifacts=str(directory))
+    if args.simulate:
+        invoke([common[0], "--xml-only", *common[1:]], model, directory / "xml.log", 60)
+        result["units"] = check_unit_counts(model / "Vtb_bare.xml", cfg)
     if not execute:
         print(f"PASS elaboration {name}", flush=True)
         return result
-    invoke([common[0], "--xml-only", *common[1:]], model, directory / "xml.log", 60)
     invoke(["python3", ROOT / "tb/verilator/diff/layout.py", "Vtb_bare.xml", "diff_layout.hh",
             "--words-output", "diff-vpi-words.txt"], model, directory / "layout.log", 30)
     words = (model / "diff-vpi-words.txt").read_text().strip()
     with (model / "diff-options.vc").open("a") as stream:
         stream.write(f'-CFLAGS "-DVL_VALUE_STRING_MAX_WORDS={words}"\n')
-    invoke([*common, "--output-split", "10000"], model, directory / "generate.log", 60)
+    invoke([*common, "--output-split", "10000"], model, directory / "generate.log", args.build_timeout)
     invoke(["make", "--no-print-directory", "-j1", "-f", "Vtb_bare.mk", "OPT_FAST=-O0",
             "OPT_SLOW=-O0", "OPT_GLOBAL=-O0", "CXX=/usr/bin/g++", "OBJCACHE="], model,
            directory / "build.log", args.build_timeout)
-    image = firmware(args, output / "firmware", cfg.get("LEN5_D_EN") == 0)
-    run = directory / "run"
-    (run / "logs").mkdir(parents=True, exist_ok=True)
-    invoke([model / "Vtb_bare", "--diff", "--run_dir=" + str(run), "--max_cycles=5000",
-            "--dump_waves=false", "--dump_trace=false", "--log_level=LOG_LOW", "+firmware=" + str(image)],
-           ROOT, run / "console.log", 30)
-    report = json.loads((run / "logs/diff/report.json").read_text())
-    if report["status"] != "passed" or report["committed"] < 80 or "(SUCCESS)" not in (run / "console.log").read_text():
-        raise RuntimeError(f"differential/program completion check failed: {run}")
+    image = firmware(args, output / "firmware", "multiple_exec_integration.S", cfg.get("LEN5_D_EN") == 0)
+    report = run_checked(model, directory / "run", image)
     result.update(status="passed", committed=report["committed"])
     print(f"PASS Spike {name}: {report['committed']} commits", flush=True)
-    if name.startswith("lsu-"):
-        fault_image = firmware(args, output / "firmware", False, precise_faults=True)
+    if name == "rename":
+        image = firmware(args, output / "firmware", "phase1_renaming.S")
+        run = directory / "rename"
+        report = run_checked(model, run, image)
+        loads = json.loads((run / "memory-performance.json").read_text())["ports"][1]
+        if loads["max_outstanding"] < 2 or not report["flushed_divides"] or not report["late_load_responses"]:
+            raise RuntimeError(f"missing concurrent loads or recovery coverage: {run}")
+        result.update(rename_committed=report["committed"], max_loads=loads["max_outstanding"],
+                      flushed_divides=report["flushed_divides"], late_load_responses=report["late_load_responses"])
+        print(f"PASS Spike renaming and outstanding execution recovery: {report['committed']} commits", flush=True)
+        result["random_commits"] = []
+        for seed in range(args.rename_seeds):
+            source = rename_program(output / "firmware", seed)
+            image = firmware(args, output / "firmware", source)
+            report = run_checked(model, directory / source.stem, image)
+            result["random_commits"].append(report["committed"])
+            print(f"PASS Spike rename seed {seed}: {report['committed']} commits", flush=True)
+    if name.startswith("lsu-") or name == "rename":
+        fault_image = firmware(args, output / "firmware", "load-store-unit/lsu_precise_faults.S")
         fault_run = directory / "precise-faults"
         (fault_run / "logs").mkdir(parents=True, exist_ok=True)
         invoke([model / "Vtb_bare", "--run_dir=" + str(fault_run), "--max_cycles=5000",
@@ -165,12 +254,15 @@ def main():
     parser.add_argument("--verilator", default=os.environ.get("VERILATOR", str(ROOT.parent / "tool/verilator/5.040/bin/verilator")))
     parser.add_argument("--riscv-prefix", default=str(ROOT.parent / "tool/riscv/bin/riscv64-unknown-elf"))
     parser.add_argument("--build-timeout", type=int, default=300)
+    parser.add_argument("--rename-seeds", type=int, default=0, help="run N random programs in the rename case")
     args = parser.parse_args()
     if args.simulate:
         version = subprocess.check_output(["timeout", "5s", args.verilator, "--version"], text=True)
         if not version.startswith("Verilator 5.040 "):
             parser.error("the existing differential checker requires Verilator 5.040 (XML API)")
     selected = args.cases.split(",")
+    if args.rename_seeds < 0 or (args.rename_seeds and (not args.simulate or "rename" not in selected)):
+        parser.error("--rename-seeds requires a nonnegative count, --simulate and the rename case")
     if args.build_timeout < 1 or any(name not in CASES for name in selected):
         parser.error("unknown case or invalid timeout")
     output = ROOT / "build/multiple-exec-integration"

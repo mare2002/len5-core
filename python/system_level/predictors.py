@@ -778,7 +778,10 @@ class TAGE:
         self.phase_mask = self.experiment.get("skip_mask") in ("chron","phase")
         self.sc = None
         if spec.get("corrector"):
-            if "minimal" in spec["corrector"]:
+            if "metadata" in spec["corrector"]:
+                from .metasc import MetadataSC
+                self.sc = MetadataSC(spec["corrector"])
+            elif "minimal" in spec["corrector"]:
                 from .minsc import Minimal
                 self.sc = Minimal(spec["corrector"])
             elif "selector" in spec["corrector"]:

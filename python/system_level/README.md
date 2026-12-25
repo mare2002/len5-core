@@ -137,13 +137,66 @@ IDs. See [the limited study](#packed-exit-tage) for the bounded runner.
 
 ### Configuration
 
-The [base YAML](config.yaml) lists the original simulation settings. Partial YAML files inherit these defaults. `simulation.dispatch_width` controls how many instructions enter the backend per cycle and corresponds to LEN5's RTL `ISSUE_WIDTH`. A `null` `cdb_width` or `commit_width` inherits `dispatch_width`. Set either width explicitly to study it independently. [RTL dispatch routing](../../rtl/expipe/exec-units/exec_stage.sv)
+The [base YAML](config.yaml) lists the original simulation settings. Partial YAML files inherit these defaults. `simulation.dispatch_width` controls how many instructions enter the backend per cycle and corresponds to LEN5's RTL `ISSUE_WIDTH`. A `null` `commit_width` inherits `dispatch_width`. A `null` `cdb_width` inherits `dispatch_width` for the abstract policies and the number of rows for static routing. [RTL dispatch routing](../../rtl/expipe/exec-units/exec_stage.sv)
 
 Each execution-unit class has its own reservation station (RS) with a configurable `rs_size` and `rs_issue_width`. Its `count` and `initiation_interval` determine when execution lanes can accept work. Each station selects its oldest ready instructions independently, so several stations can start instructions in one cycle even with `dispatch_width: 1`. Latency controls how long execution takes after a start. The optional `execution.shared_rs` mapping, such as `{size: 24, issue_width: 4}`, selects a single station with its own issue width. Set the unit count and corresponding synthetic mix weights to zero to disable a unit. [RTL reservation-station scheduling](../../rtl/expipe/exec-units/arith_rs.sv)
 
 Remove the former `simulation.issue_width` key from existing YAML files. Use `simulation.dispatch_width` for admission sweeps and `execution.units.<unit>.rs_issue_width` for execution-issue sweeps.
 
 Cycle and distance distributions accept `{type: fixed, value: 3}`, `{type: uniform, min: 5, max: 12}`, or `{type: weighted, values: [4, 12], weights: [9, 1]}`. The initiation interval is independent of the sampled latency. Synthetic instruction mix weights are relative. Dependency generation selects older latest writers using distance, chain and load-dependence settings. Register locality controls selection from a hot subset. Explicit synthetic dependency graphs can cross register banks. Branch outcomes, addresses and timing samples are seeded. A replay keeps the original sample.
+
+### Static CDB routing
+
+Choose `simulation.cdb_policy: static` to model fixed result connections. The default
+`oldest_completed` and optional `len5_priority` policies retain their abstract shared bandwidth.
+This partial YAML uses the [RTL row syntax](../../scripts/sim/config-args.sh).
+
+```yaml
+simulation:
+  mode: event_driven
+  dispatch_width: 4
+  cdb_policy: static
+  cdb_rows: ["ALU,MUL,DIV", "LOAD,ALU[1]", "BR,ALU[2],STORE", "FPU,ALU[3]"]
+  result_policy: {alu: auto, mul: auto, div: auto, fp: auto}
+  record_events: true
+execution:
+  units:
+    alu: {count: 4}
+```
+
+Each string gives a channel's priority from highest to lowest. Bare station names select
+output 0, `BR` covers branches and jumps, and `NONE` pads a row or reserves an idle channel.
+List each enabled station and bind each physical output only once. Specify 1 to 8 rows
+with up to 8 positions each. The row count must fit `dispatch_width` and match any explicit
+`cdb_width`. Static routing requires event-driven execution and finite unit counts.
+
+Choose `simulation.result_policy` per arithmetic station. Local outputs are sorted by index.
+
+- `eu_static` binds lane `i` to position `i % n` among `n` outputs at execution start.
+  For example, `["ALU,MUL,DIV", "LOAD", "BR,ALU[1],STORE", "FPU"]` binds ALUs 0 and 2
+  to CDB 0, and ALUs 1 and 3 to CDB 2. Each output needs at least one unit.
+- `rs_static` uses the same rule with the first free RS index allocated at dispatch.
+  Each output needs at least one RS entry. The model frees the slot at issue and retains
+  the output assignment with the instruction.
+- `rs_shared` assigns completed results to free local outputs in ascending order.
+  As with `rs_static`, each output needs at least one RS entry.
+- `auto` (default) chooses `rs_shared` when outputs outnumber units and `eu_static` otherwise.
+
+Each row selects one result per cycle.
+A loser waits on that row even if another row is idle. Changing row 0 to `"DIV,ALU,MUL"`
+changes priority alone. Moving `DIV` to the end of row 3 changes its connection.
+
+The model breaks ties within one output by completion time then allocation order. It keeps
+the simulator's existing pipeline timing, local forwarding and completion queues. It assumes
+all commit input ports are ready and omits RTL-specific local RR state and register timing.
+`cdb_deferred_requests` counts waiting completed operations each cycle, including those
+sharing a local output. `cdb_broadcasts:<channel>` counts grants that survive recovery.
+Issue events record the lane or wrapper. Broadcast events record the channel, rank and local
+output. Run the directed checks from the repository root with
+
+```sh
+PYTHONPATH=python python/system_level/.venv/bin/python -B -m unittest discover -s python/system_level/tests -p test_static_cdb.py
+```
 
 ### Two-thread SMT
 
@@ -285,6 +338,46 @@ Both execution modes support zero execution latency. Use `{type: fixed, value: 0
 Statistical mode keeps the same seeded execution/memory samples, finite RS and memory queues, dispatch and per-RS widths, CDB, retirement and recovery rules. For units outside the unified integer wrappers, it models the configured number of starts each cycle and omits per-instance initiation-interval reservations. Quiescent single-thread runs can skip to the next timed event. Use event-driven mode when the other units' initiation intervals or lane utilization matter.
 
 Loads independently sample the configured conditional L1, L2 and LLC miss rates. Latencies add for levels visited, including DRAM on an LLC miss, plus a sampled queue delay. They reserve a load-buffer entry at dispatch and an outstanding slot and, on an L1 miss, an MSHR at issue. The shared response bandwidth can add queueing beyond the sampled delay. The load buffer releases after its result broadcasts. A younger overlapping load waits for an older store's memory response. Unknown addresses conservatively alias. There is no store-to-load forwarding. Stores prepare their address/data, broadcast readiness, receive architectural authorization, and launch in program order through a bounded store queue. Responses preserve store visibility order. Simulation includes draining the final authorized stores.
+
+## LEN5 RTL basic-block backend
+
+Use `basic_block_rtl` with a single thread, event-driven simulation and separate
+reservation stations. [rtl-block.yaml](config/rtl-block.yaml) selects the four-wide
+LEN5 configuration, eight block slots, 128 physical registers and the TAGE G1
+frontend. Run a small paired comparison from the checkout root with
+
+```sh
+make sim-run-benchmarks CONFIG=python/system_level/config/rtl-block.yaml \
+  BACKENDS="basic_block_unified_prf@fe_tage_g1 basic_block_rtl@fe_tage_g1" \
+  BENCHMARKS="crc32 statemate ud slre" SEEDS=1 JOBS=4 NO_PLOTS=1
+```
+
+Omit `BACKENDS` to run only the new backend. The benchmark runner uses
+`SPIKE_CHECK` firmware and measures the warmed `benchmark()` call. The same
+seed gives both backends the same execution samples. Division keeps the default
+uniform 6–14 cycle distribution. The RTL backend models a separate address
+generation cycle before the configured memory latency.
+
+- Set `basic_block.merging.rtl_direction` to `backward` (default), `forward`
+  or `none`. Backward merging absorbs a completed younger group after the older
+  exit resolves. Forward merging absorbs a completed older group into its
+  successor, which may still be open. Groups retain at most `max_active_blocks`
+  originals. One pair can merge, one head can publish and one dead slot can be
+  reclaimed per cycle. A publishing head cannot participate in a merge.
+- A CDB grant wakes dependents immediately. The registered response updates
+  the block and releases the ROB slot on the next cycle. Publication and
+  ROB slot reuse can first see that update one cycle later. A registered
+  redirect cancels younger results. Training waits for publication.
+- `rs_issue_width` limits admissions to each station. The model keeps slots
+  until result transfer, holds denied offers and arbitrates each CDB row by
+  priority. Explicit static rows override the LEN5 default wiring.
+  Set `execution.units.alu.rtl_rr: false` for fixed local ALU priority.
+
+The model targets the configuration without allocation FIFOs. It tracks
+addresses and producer identities. A covering store can forward to a load.
+Unforwardable aliases conservatively split blocks. MMIO side effects and
+partial-overlap replay are outside this timing model. FP flag reads wait for
+older FP groups to publish. Storage reports reuse the unified PRF estimate.
 
 ## Independent frontend and unified PRF experiments (legacy IDs)
 
@@ -1294,7 +1387,7 @@ Speculative local retirement can release a ROB slot while the group is still awa
 
 Both conventional ROBs transfer results at handoff in cycle N and commit them in cycle N+1. An ordinary commit can complete while the next batch is accepted. Sequential allocation can first reuse a handed-off slot in cycle N+1, and the tail cannot skip an occupied slot. A prepared store can receive authorization when it is already at the head and the commit stage is ready. Its retirement still waits for the modeled memory response and CDB completion. The store-preparation broadcast remains part of the Python execution model. [RTL commit stage](../../rtl/expipe/commit-unit/commit_stage.sv)
 
-Branch resolution occurs at CDB broadcast. Without the frontend, the model uses the younger part of the correct-path dynamic trace as a speculative work proxy and replays it after recovery. With the frontend, mispredictions come from the modeled predictors and the wrong path is fetched as described under [Frontend and branch prediction](#frontend-and-branch-prediction). Program order and the branch snapshot restore the dependency map.
+Branch resolution occurs at CDB broadcast for the original backends and one cycle later for `basic_block_rtl`. Without the frontend, the model uses the younger part of the correct-path dynamic trace as a speculative work proxy and replays it after recovery. With the frontend, mispredictions come from the modeled predictors and the wrong path is fetched as described under [Frontend and branch prediction](#frontend-and-branch-prediction). Program order and the branch snapshot restore the dependency map.
 
 Normal OoO and LEN5 OoO commit start frontend redirection at detection and stop dispatch. Younger instructions can still occupy queues and execute speculatively. A completed mispredicted branch enters the commit stage from the ROB head in cycle N. It commits, flushes the younger instructions, and blocks new commit acceptance and store authorization in cycle N+1. Correct-path dispatch can resume in cycle N+2 if the frontend timer has expired and resources are available. An older detected misprediction can supersede a younger redirect, and its flush discards the younger recovery record. LEN5's memory-clear walk prevents irreversible lookahead commits past an unresolved or mispredicted branch. [RTL backend flush](../../rtl/expipe/commit-unit/commit_cu.sv)
 

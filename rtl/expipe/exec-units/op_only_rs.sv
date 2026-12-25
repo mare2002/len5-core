@@ -37,14 +37,12 @@ module op_only_rs #(
   input logic     [len5_pkg::XLEN-1:0] rs1_value_i,
   input rob_idx_t                      dest_idx_i,
 
-  // Hanshake from/to the CDB
-  input  logic cdb_ready_i,
-  input  logic cdb_valid_i,  // to know if the CDB is carrying valid data
-  output logic cdb_valid_o,
-
-  // Data from/to the CDB
-  input  cdb_data_t cdb_data_i,
-  output cdb_data_t cdb_data_o
+  // CDB
+  input  logic                            cdb_ready_i,
+  output logic                            cdb_valid_o,
+  output cdb_data_t                       cdb_data_o,
+  input  logic      [Len5Cfg.NUM_CDB-1:0] cdb_valid_i,
+  input  cdb_data_t [Len5Cfg.NUM_CDB-1:0] cdb_data_i
 );
 
   import len5_pkg::*;
@@ -155,9 +153,11 @@ module op_only_rs #(
       foreach (rs_data[i]) begin
         if (rs_data[i].valid && !res_ready_a[i]) begin  // Following logic is masked if the entry is not valid
           if (!rs_data[i].rs1_ready) begin
-            if (cdb_valid_i && !cdb_data_i.except_raised && (rs_data[i].rs1_idx == cdb_data_i.rob_idx)) begin
-              rs_data[i].rs1_ready <= 'b1;
-              rs_data[i].rs1_value <= cdb_data_i.res_value;
+            for (int k = 0; k < Len5Cfg.NUM_CDB; k++) begin
+              if (cdb_valid_i[k] && !cdb_data_i[k].except_raised && rs_data[i].rs1_idx == cdb_data_i[k].rob_idx) begin
+                rs_data[i].rs1_ready <= 1'b1;
+                rs_data[i].rs1_value <= cdb_data_i[k].res_value;
+              end
             end
           end
         end

@@ -11,6 +11,7 @@ filesets:
     files:
     - packages/util_pkg.sv
     - packages/len5_memory_typedef.svh: {is_include_file: true, include_path: packages}
+    - packages/len5_cdb_params.svh: {is_include_file: true, include_path: packages}
     - packages/len5_typedef.svh: {is_include_file: true, include_path: packages}
     - packages/len5_config_pkg.sv
     - packages/len5_pkg.sv

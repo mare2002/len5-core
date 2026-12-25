@@ -113,6 +113,7 @@ module len5_config_probe #(
     parameter int unsigned STBUFF_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.STBUFF_DEPTH,
     parameter bit LSU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.LSU_SPILL_SKIP,
     parameter bit LDBUFF_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.LDBUFF_RR_ARBITER,
+    `include "len5_cdb_params.svh"
     parameter int unsigned ALU_NUM_UNITS = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_NUM_UNITS,
     parameter bit ALU_USE_FIFO = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_USE_FIFO,
     parameter int unsigned ALU_FIFO_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_FIFO_DEPTH,
@@ -152,6 +153,15 @@ module len5_config_probe #(
     parameter bit FPU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_SPILL_SKIP,
     parameter int unsigned BU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BU_RS_DEPTH,
     parameter bit BU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.BU_SPILL_SKIP,
+    parameter bit BU_EX_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_EX_RR_ARBITER,
+    parameter bit BU_CDB_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_CDB_RR_ARBITER,
+    parameter bit BB_COMMIT_EN = len5_config_pkg::DEFAULT_LEN5_CFG.BB_COMMIT_EN,
+    parameter int unsigned BB_MERGE_MODE = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MERGE_MODE,
+    parameter int unsigned BB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BB_DEPTH,
+    parameter int unsigned BB_MAX_INSTR = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_INSTR,
+    parameter int unsigned BB_MAX_STORES = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_STORES,
+    parameter int unsigned PHYS_REGS = len5_config_pkg::DEFAULT_LEN5_CFG.PHYS_REGS,
+    parameter int unsigned CHECKPOINT_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.CHECKPOINT_DEPTH,
     parameter int unsigned ROB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ROB_DEPTH,
     parameter bit COMMIT_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.COMMIT_SPILL_SKIP,
     parameter int unsigned BPU_INIT_C2B = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BPU_INIT_C2B),
@@ -209,6 +219,12 @@ module len5_config_probe #(
             STBUFF_DEPTH: STBUFF_DEPTH,
             LSU_SPILL_SKIP: LSU_SPILL_SKIP,
             LDBUFF_RR_ARBITER: LDBUFF_RR_ARBITER,
+            NUM_CDB: NUM_CDB,
+            ALU_RESULT_POLICY: ALU_RESULT_POLICY,
+            MULT_RESULT_POLICY: MULT_RESULT_POLICY,
+            DIV_RESULT_POLICY: DIV_RESULT_POLICY,
+            FPU_RESULT_POLICY: FPU_RESULT_POLICY,
+            CDB_ROWS: CDB_ROWS,
             ALU_NUM_UNITS: ALU_NUM_UNITS,
             ALU_USE_FIFO: ALU_USE_FIFO,
             ALU_FIFO_DEPTH: ALU_FIFO_DEPTH,
@@ -248,6 +264,20 @@ module len5_config_probe #(
             FPU_SPILL_SKIP: FPU_SPILL_SKIP,
             BU_RS_DEPTH: BU_RS_DEPTH,
             BU_SPILL_SKIP: BU_SPILL_SKIP,
+            BU_EX_RR_ARBITER: BU_EX_RR_ARBITER,
+            BU_CDB_RR_ARBITER: BU_CDB_RR_ARBITER,
+            BB_COMMIT_EN: BB_COMMIT_EN,
+            BB_MERGE_MODE: BB_MERGE_MODE,
+            BB_DEPTH: BB_DEPTH,
+            BB_MAX_INSTR: BB_MAX_INSTR,
+            BB_MAX_STORES: BB_MAX_STORES,
+            BB_DMEM_BASE: DMEM_BASE_ADDR,
+            BB_DMEM_SIZE: (MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_AXI_SIM)) ? 0 : DMEM_SIZE_BYTES,
+            BB_LEGACY_MEM: MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_LEGACY),
+            BB_SERIAL_ADDR: SERIAL_ADDR,
+            BB_EXIT_ADDR: EXIT_ADDR,
+            PHYS_REGS: PHYS_REGS,
+            CHECKPOINT_DEPTH: CHECKPOINT_DEPTH,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
             BPU_INIT_C2B: 2'(BPU_INIT_C2B)
@@ -329,6 +359,20 @@ module len5_config_probe #(
       $write(",\"STBUFF_DEPTH\":%0d", Len5Cfg.STBUFF_DEPTH);
       $write(",\"LSU_SPILL_SKIP\":%0d", Len5Cfg.LSU_SPILL_SKIP);
       $write(",\"LDBUFF_RR_ARBITER\":%0d", Len5Cfg.LDBUFF_RR_ARBITER);
+      $write(",\"ALU_RESULT_POLICY\":%0d", Len5Cfg.ALU_RESULT_POLICY);
+      $write(",\"MULT_RESULT_POLICY\":%0d", Len5Cfg.MULT_RESULT_POLICY);
+      $write(",\"DIV_RESULT_POLICY\":%0d", Len5Cfg.DIV_RESULT_POLICY);
+      $write(",\"FPU_RESULT_POLICY\":%0d", Len5Cfg.FPU_RESULT_POLICY);
+      $write(",\"NUM_CDB\":%0d", Len5Cfg.NUM_CDB);
+      $write(",\"CDB_PORTS\":%0d", Len5Cfg.CDB_PORTS);
+      for (int k = 0; k < Len5Cfg.NUM_CDB; k++) begin
+        $write(",\"CDB_ROW%0d\":%0d", k, Len5Cfg.CDB_ROWS[k]);
+      end
+      for (int s = 0; s < len5_config_pkg::CDB_STATIONS; s++) begin
+        $write(",\"CDB_MASK%0d\":%0d", s, Len5Cfg.CDB_MASK[s]);
+        $write(",\"CDB_OUTPUTS%0d\":%0d", s, Len5Cfg.CDB_OUTPUTS[s]);
+        $write(",\"CDB_MAX_TRANSFERS%0d\":%0d", s, $countones(Len5Cfg.CDB_MASK[s]));
+      end
       $write(",\"ALU_NUM_UNITS\":%0d", Len5Cfg.ALU_NUM_UNITS);
       $write(",\"ALU_USE_FIFO\":%0d", Len5Cfg.ALU_USE_FIFO);
       $write(",\"ALU_FIFO_DEPTH\":%0d", Len5Cfg.ALU_FIFO_DEPTH);
@@ -369,6 +413,15 @@ module len5_config_probe #(
       $write(",\"FPU_SPILL_SKIP\":%0d", Len5Cfg.FPU_SPILL_SKIP);
       $write(",\"BU_RS_DEPTH\":%0d", Len5Cfg.BU_RS_DEPTH);
       $write(",\"BU_SPILL_SKIP\":%0d", Len5Cfg.BU_SPILL_SKIP);
+      $write(",\"BU_EX_RR_ARBITER\":%0d", Len5Cfg.BU_EX_RR_ARBITER);
+      $write(",\"BU_CDB_RR_ARBITER\":%0d", Len5Cfg.BU_CDB_RR_ARBITER);
+      $write(",\"BB_COMMIT_EN\":%0d", Len5Cfg.BB_COMMIT_EN);
+      $write(",\"BB_MERGE_MODE\":%0d", Len5Cfg.BB_MERGE_MODE);
+      $write(",\"BB_DEPTH\":%0d", Len5Cfg.BB_DEPTH);
+      $write(",\"BB_MAX_INSTR\":%0d", Len5Cfg.BB_MAX_INSTR);
+      $write(",\"BB_MAX_STORES\":%0d", Len5Cfg.BB_MAX_STORES);
+      $write(",\"PHYS_REGS\":%0d", Len5Cfg.PHYS_REGS);
+      $write(",\"CHECKPOINT_DEPTH\":%0d", Len5Cfg.CHECKPOINT_DEPTH);
       $write(",\"ROB_DEPTH\":%0d", Len5Cfg.ROB_DEPTH);
       $write(",\"COMMIT_SPILL_SKIP\":%0d", Len5Cfg.COMMIT_SPILL_SKIP);
       $write(",\"BPU_INIT_C2B\":%0d", Len5Cfg.BPU_INIT_C2B);

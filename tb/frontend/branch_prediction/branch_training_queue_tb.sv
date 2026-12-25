@@ -35,6 +35,8 @@ module branch_training_queue_tb;
     .Depth(2), .IssueWidth(2), .ROB_T(rob_t), .PTR_T(history_ptr_t),
     .META_T(meta_t), .MetaBits($bits(meta_t)), .HasDirection(1'b1)
   ) dut (
+    .bb_i              ('0),
+    .issue_block_i     ('0),
     .clk_i(clk), .rst_ni(rst_n),
     .issue_valid_i(issue_valid), .issue_rob_i(rob_idx), .issue_key_i(issue_key),
     .issue_kind_i(kind), .issue_meta_i({2{4'b1101}}), .issue_history_ptr_i(issue_history),
@@ -205,6 +207,8 @@ module branch_training_queue_depth_one_case #(
     .Depth(1), .IssueWidth(4), .ROB_T(logic), .META_T(meta_t), .HasDirection(1'b1),
     .HasExtended(1'b0), .TargetClients(TargetClients)
   ) dut (
+    .bb_i              ('0),
+    .issue_block_i     ('0),
     .clk_i, .rst_ni(rst_n),
     .issue_valid_i(offer), .issue_rob_i(rob_idx), .issue_key_i({4{resolve_pc[29:2]}}),
     .issue_kind_i({4{issue_kind}}), .issue_meta_i('1), .issue_history_ptr_i('0),

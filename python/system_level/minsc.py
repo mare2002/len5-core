@@ -56,8 +56,11 @@ def check(spec,t):
                   "deep","bound","balanced","parity","approve","approval_bits","selective","route","backward",
                   "late_permit","minimum_run","only_branch","aligned_start","credit","probation","target_filter",
                   "precision","shared_low","group","prior_allow","approval_key","support_gate",
-                  "solo_owner","stable_bim","subbanks","ram_at","permute","learn_pivot","qualify"}:
+                  "solo_owner","stable_bim","subbanks","ram_at","permute","learn_pivot","qualify","metadata"}:
         raise ValueError("unknown minimal correction field")
+    if "metadata" in spec:
+        from .metasc import check as check_metadata
+        check_metadata(spec)
     kind=spec["minimal"]
     if "subbanks" in spec or "ram_at" in spec:
         if (kind!="lane" or spec.get("lanes")!=8 or spec.get("policy")!="score"
@@ -199,16 +202,18 @@ class SharedMagnitude:
         self.width=8*self.private+self.n*low
         self.mask=(1<<low)-1
 
-    def read(self,row,s):
+    def read(self,row,s,*,group=None):
         sign=(row>>(s*self.private))&1
-        q=((row>>(8*self.private+(s%self.n)*self.low))&self.mask)
+        g = s%self.n if group is None else group
+        q=((row>>(8*self.private+g*self.low))&self.mask)
         if self.low==1:
             q|=(row>>(s*self.private))&2
         return ~q if sign else q
 
-    def put(self,row,s,v):
+    def put(self,row,s,v,*,group=None):
         q=strength(v)
-        i,j=s*self.private,8*self.private+(s%self.n)*self.low
+        g = s%self.n if group is None else group
+        i,j=s*self.private,8*self.private+g*self.low
         private=((q>>self.low)<<1)|int(v<0)
         zap=(((1<<self.private)-1)<<i)|(self.mask<<j)
         return (row&~zap)|(private<<i)|((q&self.mask)<<j)
@@ -216,10 +221,21 @@ class SharedMagnitude:
 
 def structures(spec,reg,ram):
     model=Minimal(spec)
+    policy=spec.get("metadata")
+    if policy:
+        from .metasc import widths
+        if policy.get("pool"):
+            ram("sc_packet_store","btq",policy["pool"],22*policy.get("ranks",0) or sum(model.widths))
+        for name,width in zip(("sc_forward","sc_collision","sc_service"),widths(spec)[2:]):
+            if width:
+                reg(name,"direction",width)
     if model.subbanks:
         # Address per bank + V, slot3, raw, in-prefix, label, q2 and deep.
         reg("sc_service","direction",10+sum((n-1).bit_length() for n in model.rows))
     for bank,(n,width) in enumerate(zip(model.rows,model.widths)):
+        if policy and policy["mode"]!="live":
+            ram(f"sc{bank}_weights","direction",n,width)
+            continue
         if model.sram(bank):
             ram(f"sc{bank}_weights","direction",n//model.subbanks,width,model.subbanks)
             # One shadow word for a stalled prediction and same-lane training

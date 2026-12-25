@@ -21,7 +21,7 @@
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.cdb_data_i.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.data.
-[treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.u_comm_decoder.
+[treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.retire_instr.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.u_commit_cu.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.u_rob.
 [treeopen] TOP.tb_bare.i_len5_datapath.u_backend.u_exec_stage.
@@ -93,7 +93,7 @@ TOP.tb_bare.buffer_valid[31:0]
 @100000028
 TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.u_commit_cu.curr_state[4:0]
 @24
-TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.rob_idx[4:0]
+TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.rd_rob_idx_o[4:0]
 @22
 [color] 2
 TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.data.instr_pc[63:0]
@@ -101,7 +101,7 @@ TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.data.instr_pc
 [color] 2
 TOP.tb_bare.i_len5_datapath.u_backend.u_csrs.minstret[63:0]
 @22
-TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.comm_reg_data.data.instruction.raw[31:0]
+TOP.tb_bare.i_len5_datapath.u_backend.u_commit_stage.retire_instr.raw[31:0]
 @200
 -
 @1000200

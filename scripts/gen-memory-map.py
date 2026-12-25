@@ -27,7 +27,8 @@ def elaborated_configuration(kind="rtl", environ=None, source=None):
     environment = os.environ if environ is None else environ
     sources = [ROOT / "rtl/packages/len5_config_pkg.sv", ROOT / "rtl/packages/len5_pkg.sv",
                Path(source) if source and kind == "tb" else ROOT / "tb/packages/tb_config_pkg.sv",
-               ROOT / "tb/tb_bare.sv", ROOT / "tb/config/len5_config_probe.sv"]
+               ROOT / "tb/tb_bare.sv", ROOT / "rtl/packages/len5_cdb_params.svh",
+               ROOT / "tb/config/len5_config_probe.sv"]
     if source and kind == "rtl":
         sources[0] = Path(source)
     arguments = build_arguments("all", environment, "verilator")
@@ -55,7 +56,8 @@ def elaborated_configuration(kind="rtl", environ=None, source=None):
             command = [executable, "--binary", "--top-module", "len5_config_probe",
                        "--Mdir", str(directory), "-j", "2", "-MAKEFLAGS",
                        "OBJCACHE= CXX=/usr/bin/g++ LINK=/usr/bin/g++",
-                       "+incdir+" + str(ROOT / "tb/packages"), *arguments,
+                       "+incdir+" + str(ROOT / "tb/packages"), "+incdir+" + str(ROOT / "rtl/packages"),
+                       *arguments,
                        *compiled_sources]
             with (directory / "build.log").open("w") as log:
                 build_environment = dict(os.environ)

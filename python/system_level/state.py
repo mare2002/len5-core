@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 
+from .config import CDBPort
 from .instruction import Instruction, Register
 from .workload import Timing
 
@@ -44,6 +45,8 @@ class Entry:
     iteration: int | None = None
     fetch: object = None          # Frontend record (prediction, history and RAS checkpoints)
     wrong_path: bool = False
+    rs_index: int = -1
+    cdb_port: CDBPort | None = None  # Once bound, a waiting result stays on this output.
 
     @property
     def kind(self) -> str:

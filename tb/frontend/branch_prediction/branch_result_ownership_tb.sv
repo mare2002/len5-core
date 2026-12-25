@@ -39,8 +39,8 @@ module branch_result_ownership_case #(
   id_t [3:0] cfi_id;
   logic [3:0][63:0] pc;
   eu_ctl_t [3:0] commands;
-  localparam logic [63:0] Target = Indirect ? 64'hfedc_ba98_7654_3120 :
-                                  Conditional ? 64'h122 : 64'h120;
+  localparam logic [63:0] Base = Indirect ? 64'hfedc_ba98_7654_3120 : 64'h120;
+  localparam logic [63:0] Target = Base + ((Conditional || Fault) ? 64'd2 : 64'd0);
   localparam bit Taken = !Conditional || Fault;
   op_t [3:0] operands, predictions;
   execute_t executed;
@@ -53,6 +53,8 @@ module branch_result_ownership_case #(
 
   branch_unit #(.Len5Cfg(Cfg)) dut (
     .clk_i, .rst_ni(rst_n), .flush_i(flush), .fe_pcgen_ready_i(redirect_ready),
+    .block_mode_i(1'b0), .issue_block_i('0), .kill_i('0),
+    .merge_i(1'b0), .absorbed_i('0), .survivor_i('0),
     .fe_bpu_valid_o(), .fe_pcgen_valid_o(redirect), .branch_exec_o(executed), .fe_res_o(restart),
     .fe_restart_cfi_o(restart_cfi), .branch_writeback_o(writeback),
     .fe_call_confirm_o(), .fe_ret_confirm_o(), .fe_link_addr_o(),
@@ -85,9 +87,15 @@ module branch_result_ownership_case #(
           assert (completions == 1 && cdb.rob_idx == rob_t'(3) && cdb.res_value == 64'h108);
           assert (writeback.pc == 64'h104 && writeback.target == 64'h124 && writeback.taken);
         end else begin
-          assert (completions == 0 && cdb.rob_idx == rob_t'(2) && cdb.res_value == 64'h104);
+          assert (completions == 0 && cdb.rob_idx == rob_t'(2));
           assert (writeback.pc == 64'h100 && writeback.target == Target && writeback.taken == Taken);
           assert (cdb.except_raised == Fault);
+          if (Fault) begin
+            assert (cdb.except_code == len5_pkg::E_I_ADDR_MISALIGNED && cdb.res_value == Target);
+          end else begin
+            assert (cdb.res_value == 64'h104);
+            assert ((cdb.except_code == len5_pkg::E_MISPREDICTION) == !Correct);
+          end
         end
         completions++;
       end
@@ -162,22 +170,56 @@ module branch_result_ownership_case #(
       repeat (4) @(negedge clk_i);
       assert (executions == 2 && completions == 2);
     end
-    $display("PASS branch result and restart share one owner across squash, spill bypass=%0b indirect=%0b correct=%0b", Bypass, Indirect, Correct);
+    $display("PASS branch result and restart across squash, bypass=%0b indirect=%0b correct=%0b fault=%0b", Bypass, Indirect, Correct, Fault);
     done_o = 1;
   end
 endmodule
 
 module branch_result_ownership_tb;
   bit clk;
-  wire [6:0] done;
+  wire [7:0] done;
   always #5 clk = ~clk;
-  branch_result_ownership_case #(.Bypass(1'b0)) buffered (clk, done[0]);
-  branch_result_ownership_case #(.Bypass(1'b1)) direct (clk, done[1]);
-  branch_result_ownership_case #(.Bypass(1'b0), .Indirect(1'b1)) indirect_miss (clk, done[2]);
-  branch_result_ownership_case #(.Bypass(1'b1), .Indirect(1'b1), .Correct(1'b1)) indirect_hit (clk, done[3]);
-  branch_result_ownership_case #(.Correct(1'b1), .Conditional(1'b1)) not_taken (clk, done[4]);
-  branch_result_ownership_case #(.Bypass(1'b1), .Conditional(1'b1), .Fault(1'b1)) fault (clk, done[5]);
-  branch_result_ownership_case #(.Cancel(1'b1)) canceled (clk, done[6]);
+
+  branch_result_ownership_case #(.Bypass(1'b0)) buffered (
+    .clk_i (clk),
+    .done_o(done[0])
+  );
+
+  branch_result_ownership_case #(.Bypass(1'b1)) direct (
+    .clk_i (clk),
+    .done_o(done[1])
+  );
+
+  branch_result_ownership_case #(.Bypass(1'b0), .Indirect(1'b1)) indirect_miss (
+    .clk_i (clk),
+    .done_o(done[2])
+  );
+
+  branch_result_ownership_case #(.Bypass(1'b1), .Indirect(1'b1), .Correct(1'b1)) indirect_hit (
+    .clk_i (clk),
+    .done_o(done[3])
+  );
+
+  branch_result_ownership_case #(.Correct(1'b1), .Conditional(1'b1)) not_taken (
+    .clk_i (clk),
+    .done_o(done[4])
+  );
+
+  branch_result_ownership_case #(.Bypass(1'b1), .Conditional(1'b1), .Fault(1'b1)) fault (
+    .clk_i (clk),
+    .done_o(done[5])
+  );
+
+  branch_result_ownership_case #(.Cancel(1'b1)) canceled (
+    .clk_i (clk),
+    .done_o(done[6])
+  );
+
+  branch_result_ownership_case #(.Indirect(1'b1), .Fault(1'b1)) indirect_fault (
+    .clk_i (clk),
+    .done_o(done[7])
+  );
+
   initial begin
     wait (&done);
     $display("Branch RS payload: %0d bits. Branch result spill payload: %0d bits.",

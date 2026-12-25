@@ -12,107 +12,64 @@
 // Author: Michele Caon
 // Date: 11/11/2019
 
-module cdb_arbiter (
+module cdb_arbiter #(
+  parameter int unsigned Inputs = 8,
+  parameter int unsigned TagWidth = 5,
+  localparam int unsigned RankWidth = Inputs > 1 ? $clog2(Inputs) : 1
+) (
   input logic clk_i,
   input logic rst_ni,
   input logic flush_i,
 
+  input  logic [Inputs-1:0]               valid_i,
+  input  logic [Inputs-1:0][TagWidth-1:0] tag_i,
+  output logic [Inputs-1:0]               ready_o,
 
-  // Handshake from/to the maximum priority unit
-  input  logic max_prio_valid_i,
-  output logic max_prio_ready_o,
-
-  // Handshake from/to the units
-  input  logic [expipe_pkg::CDB_SOURCE_COUNT-2:0] valid_i,
-  output logic [expipe_pkg::CDB_SOURCE_COUNT-2:0] ready_o,
-
-  // Handshake from/to the ROB
-  input  logic rob_ready_i,
-  output logic rob_valid_o,
-
-  // To the CDB MUX
-  output logic                                            served_max_prio_o,
-  output logic [$clog2(expipe_pkg::CDB_SOURCE_COUNT)-1:0] served_o
+  input  logic                 rob_ready_i,
+  output logic                 rob_valid_o,
+  output logic [RankWidth-1:0] served_o
 );
 
-  import expipe_pkg::*;
+  logic                 valid, held_q, retain;
+  logic [RankWidth-1:0] rank, held_rank_q;
+  logic [TagWidth-1:0]  held_tag_q;
 
-  // DEFINITIONS
-  logic [expipe_pkg::CDB_SOURCE_COUNT-2:0] rem_valid_q, msk_valid_d;
-
-  // Valid MUX
-  logic [          expipe_pkg::CDB_SOURCE_COUNT-2:0] mux_valid;
-
-  // Valid priority encoder + decoder
-  logic [$clog2(expipe_pkg::CDB_SOURCE_COUNT-1)-1:0] enc_out;
-  logic                                              enc_valid;
-  logic [          expipe_pkg::CDB_SOURCE_COUNT-2:0] dec_valid_d;
-
-  // ---------
-  // VALID MUX
-  // ---------
-  // If there's no remaining valid signal, than select the new valids from the input
-  assign mux_valid = (|rem_valid_q) ? rem_valid_q : valid_i;
-
-  // ----------------------
-  // VALID PRIORITY ENCODER
-  // ----------------------
+  // -----------------
+  // CHANNEL SELECTION
+  // -----------------
   prio_enc #(
-    .N  (expipe_pkg::CDB_SOURCE_COUNT - 1),
+    .N  (Inputs),
     .INV(1'b1)
-  ) vaild_prio_enc (
-    .lines_i(mux_valid),
-    .enc_o  (enc_out),
-    .valid_o(enc_valid)
+  ) u_priority (
+    .lines_i(valid_i),
+    .enc_o  (rank),
+    .valid_o(valid)
   );
 
-  // Decoder:
-  always_comb begin : valid_dec
-    dec_valid_d = '0;  // all zeros by default
-    if (enc_valid) begin  // if at least one valid is active
-      dec_valid_d[enc_out] = 1'b1;
+  // A selective kill may immediately replace a canceled request on
+  // the same wire. Only the original transaction retains its grant.
+  assign retain      = held_q && valid_i[held_rank_q] && tag_i[held_rank_q] == held_tag_q;
+  assign served_o    = retain ? held_rank_q : rank;
+  assign rob_valid_o = valid && !flush_i && rst_ni;
+
+  for (genvar r = 0; r < Inputs; r++) begin : gen_accept
+    assign ready_o[r] = rob_valid_o && rob_ready_i && served_o == RankWidth'(r);
+  end
+
+  always_ff @(posedge clk_i or negedge rst_ni) begin : hold_grant
+    if (!rst_ni) held_q <= 1'b0;
+    else held_q <= rob_valid_o && !rob_ready_i;
+  end
+
+  always_ff @(posedge clk_i) begin : hold_identity
+    if (rob_valid_o && !rob_ready_i) begin
+      held_rank_q <= served_o;
+      held_tag_q  <= tag_i[served_o];
     end
   end
 
-  // -------------------
-  // VALID MASKING LOGIC
-  // -------------------
-  always_comb begin : valid_msk_logic
-    // If the maximum priority line is active, keep all other requests
-    if (max_prio_valid_i) msk_valid_d = mux_valid;
-    // Otherwise keep all but the currently served one
-    else
-      msk_valid_d = mux_valid & ~dec_valid_d;
-  end
-
-  // -----------------
-  // OUTPUT GENERATION
-  // -----------------
-  // Output valid
-  assign rob_valid_o      = max_prio_valid_i | (|dec_valid_d);
-
-  // Output ready
-  assign max_prio_ready_o = 1'b1;  // the maximum priority channel is always served
-  always_comb begin : ready_mux
-    if (!max_prio_valid_i && rob_ready_i) ready_o = dec_valid_d;  // notify the unit being served
-    else ready_o = '0;  // by default, no input is served
-  end
-
-  // Output served index
-  assign served_max_prio_o = max_prio_valid_i;
-  assign served_o          = enc_out;
-
-  // ------------------------
-  // REMAINING VALID REGISTER
-  // ------------------------
-  always_ff @(posedge clk_i or negedge rst_ni) begin : last_served_reg
-    if (!rst_ni) begin
-      rem_valid_q <= 0;
-    end else if (flush_i) begin
-      rem_valid_q <= 0;
-    end else begin
-      rem_valid_q <= msk_valid_d;
-    end
-  end
-
+`ifndef SYNTHESIS
+  assert property (@(posedge clk_i)
+      $onehot0(ready_o) && (|ready_o) == (rob_ready_i && rob_valid_o) && !(|(ready_o & ~valid_i)));
+`endif
 endmodule

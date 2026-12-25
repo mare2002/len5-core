@@ -4,7 +4,7 @@ from collections import defaultdict
 from math import isfinite
 
 from .analysis import BLOCKS, IDEAL, LEN5, NORMAL, PAIRS
-from .config import ARCHITECTURES, BRANCH_FORWARDING_SUFFIX, UNIFIED_RS, UNIFIED_SUFFIX, backend_name
+from .config import ARCHITECTURES, BLOCK_PRF, BRANCH_FORWARDING_SUFFIX, UNIFIED_RS, UNIFIED_SUFFIX, backend_name
 from .results import metric_summary
 
 # Labels include units and describe the denominator for every normalized metric.
@@ -16,6 +16,7 @@ LABELS = {
     "vs_normal": "IPC relative to normal OoO (×)",
     "vs_len5": "IPC relative to LEN5 OoO (×)",
     "vs_blocks": "IPC relative to basic-block OoO (×)",
+    "vs_block_prf": "IPC relative to basic-block unified PRF (×)",
     "vs_ideal": "IPC relative to Ideal Commit (×)",
     "vs_ideal_block": "IPC relative to Ideal Block Commit (×)",
     "rob_occupancy": "ROB occupancy (entries)",
@@ -116,6 +117,7 @@ for architecture, metric in tuple(RATIO_METRICS.items()):
                           (BRANCH_FORWARDING_SUFFIX, "unified RS + branch forwarding")):
         RATIO_METRICS[architecture + suffix] = metric + suffix
         LABELS[metric + suffix] = LABELS[metric].replace(" (×)", f" ({label}) (×)")
+RATIO_METRICS[BLOCK_PRF] = "vs_block_prf"
 
 
 def heatmap_label(value: float | None, metric: str) -> str:

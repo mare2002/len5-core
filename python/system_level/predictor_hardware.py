@@ -268,6 +268,10 @@ def btq_target_layout_bits(config: dict) -> dict:
     if sc_meta:
         result["sc_training_bits"] = sc_meta
         result["shared_snapshot_savings"] = result.get("shared_snapshot_savings",0) + (g["fetch"]-1)*sc_shared
+        if "metadata" in f["tage"]["corrector"]:
+            from .metasc import widths
+            # Eight signs and shared magnitudes before splitting into IQ lanes.
+            result["shared_snapshot_savings"] += g["fetch"]*sc_meta - widths(f["tage"]["corrector"])[1]
     result["local_direction_bits"] = local
     result["btq_extra_bits"] = depth * (selected - (common - start + max(cond + saved, jump + high_source)))
     if grouped:

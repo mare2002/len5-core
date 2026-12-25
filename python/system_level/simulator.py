@@ -9,8 +9,9 @@ from .blocks import Blocks, Group, UnifiedBlocks
 from math import inf
 
 from .config import (ARCHITECTURES, BLOCK_ARCHITECTURES, BLOCK_PRF, BRANCH_FORWARDING_ARCHITECTURES, IDEAL,
-                     IDEAL_OOO, INTEGER_UNITS, UNIFIED_RS, UNIT_FOR, UNLIMITED, WRAPPER_ARCHITECTURES,
-                     canonical_architecture, commit_architecture, frontend_variant, head, limit, upto, variant_config)
+                     IDEAL_OOO, INTEGER_UNITS, RTL_BLOCK, UNIFIED_RS, UNIT_FOR, UNLIMITED, WRAPPER_ARCHITECTURES,
+                     canonical_architecture, commit_architecture, frontend_variant, head, limit, static_cdb_ports,
+                     rtl_options, upto, variant_config)
 from .predictor_hardware import hardware_estimate
 from .profiles import display
 from .frontend import (actual_direction, EBTB_WIDTHS, MULTI_LEVEL, TARGET_KINDS, Frontend, Shared,
@@ -19,6 +20,9 @@ from .instruction import Instruction, Register
 from .memory import Memory
 from .metrics import Metrics
 from .rob import ROB
+from .rtl_blocks import RTLBlocks
+from .rtl_memory import RTLMemory
+from .rtl_stations import RTLStations
 from .state import Entry, Version
 from .tage_training import COUNTERS as TAGE_TRAINING_COUNTERS
 from .unified import UnifiedRS
@@ -42,12 +46,16 @@ class Simulator:
             config = variant_config(config, architecture)
         self.architecture = architecture
         base = commit_architecture(architecture)
+        self.rtl = base == RTL_BLOCK
+        if self.rtl and core is not None:
+            raise ValueError("basic_block_rtl requires single-thread execution")
         self.ideal_commit = base == IDEAL
         self.ideal_blocks = base == IDEAL_OOO
         self.config = config
         self.program = program
         self.timings = timings
-        self.options = config["simulation"]
+        self.options = rtl_options(config) if self.rtl else config["simulation"]
+        self.cdb_ports = static_cdb_ports(self.options, config["execution"]["units"])
         self.cdb_width = limit(self.options["cdb_width"] or self.options["dispatch_width"])
         self.commit_width = limit(self.options["commit_width"] or self.options["dispatch_width"])
         self.statistical = self.options["mode"] == "statistical"
@@ -55,13 +63,17 @@ class Simulator:
         self.threads = (self,)
         self.stats = stats if stats is not None else Metrics(self.options["record_events"])
         self.thread_id = self.stats.thread_id or 0
-        self.memory = memory if memory is not None else Memory(config["memory"], self.stats)
+        memory_type = RTLMemory if self.rtl else Memory
+        self.memory = memory if memory is not None else memory_type(config["memory"], self.stats)
         self.rob = ROB(self.options["rob_size"], architecture)
-        self.block_prf = base == BLOCK_PRF
+        self.block_prf = base in (BLOCK_PRF, RTL_BLOCK)
         self.blocks = None
         if architecture in BLOCK_ARCHITECTURES:
             args = (config["basic_block"], self.memory, self.stats, block_pool, self.thread_id)
-            self.blocks = UnifiedBlocks(*args) if self.block_prf else Blocks(*args, unbounded=self.ideal_blocks)
+            if self.rtl:
+                self.blocks = RTLBlocks(*args)
+            else:
+                self.blocks = UnifiedBlocks(*args) if self.block_prf else Blocks(*args, unbounded=self.ideal_blocks)
         self.enabled = {name: unit for name, unit in config["execution"]["units"].items() if unit["count"]}
         # An unlimited unit starts with one lane and adds lanes whenever all are busy.
         self.lanes = ({name: [(0, 0, 0)] * (1 if unit["count"] == UNLIMITED else unit["count"])
@@ -80,11 +92,27 @@ class Simulator:
             self.rs_limits["shared"] = (limit(shared["size"]), limit(shared["issue_width"]))
         if self.unified and self.unified.wrappers:
             self.rs_limits[UNIFIED_RS] = (self.unified.capacity, self.unified.issue_width)
+        self.indexed_stations = set()
+        self.shared_outputs = set()
+        for kind, policy in self.options["result_policy"].items():
+            if not self.cdb_ports or kind not in self.enabled:
+                continue
+            outputs = len(self.cdb_ports[kind])
+            if policy == "auto":
+                policy = "rs_shared" if outputs > self.enabled[kind]["count"] else "eu_static"
+            station = self.rs_for[kind]
+            if policy != "eu_static" and outputs > self.rs_limits[station][0]:
+                raise ValueError(f"more CDB output ports than RS entries for {kind}")
+            if policy == "rs_static":
+                self.indexed_stations.add(station)
+            elif policy == "rs_shared":
+                self.shared_outputs.add(kind)
         self.rs: dict[int, Entry] = {} if core is None else core.rs
         self.rs_occupancy = dict.fromkeys(self.rs_limits, 0) if core is None else core.rs_occupancy
         self.executing: list[tuple[int, int, Entry]] = [] if core is None else core.executing
         self.cdb: dict[int, tuple[int, Entry]] = {} if core is None else core.cdb
         self.cdb_batch: set[str] = set()
+        self.stations = RTLStations(self) if self.rtl else None
         self.readers: defaultdict[int, dict[int, Entry]] = defaultdict(dict)
         self.latest: dict[Register, Version] = {}
         self.rf = None if self.blocks else {("x", i): 0 for i in range(1, 32)} | {
@@ -151,6 +179,7 @@ class Simulator:
         if frontend is not None:
             frontend.apply_recovery(self.cycle)
         replay = self.block_prf and self.blocks.replay_fault is not None
+        csr_used = False
         while count < width:
             if replay and (self.rob.entries or self.blocks.groups):
                 self.stats.counts["replay_stall_cycles"] += 1
@@ -171,6 +200,9 @@ class Simulator:
                         instruction = self.program[item.index]
             dest = instruction.destination if instruction is not None else None
             station = self.rs_for[UNIT_FOR[instruction.kind]] if instruction is not None else None
+            # Zero-source CSRRS/CSRRC reads use the issue-stage read port and an ordinary ALU move.
+            csr_read = (self.rtl and instruction is not None and instruction.serializing
+                        and instruction.encoding & 0x2000 and not (instruction.encoding >> 15) & 31)
             if self.cycle < self.redirect_until:
                 stall = "frontend_redirect"
             elif self.pending_recovery is not None or backend_flushing:
@@ -182,18 +214,28 @@ class Simulator:
             elif self.rob.serializing or (self.block_prf and self.blocks.groups
                                           and self.blocks.groups[-1].spans[-1].serializing):
                 stall = "csr_serialize"
+            elif (self.rtl and instruction.serializing and not csr_read and
+                  (self.blocks.groups or self.blocks.reclaim or self.memory.stores)):
+                # A serializing head forces a boundary even when the tail has pending results.
+                if not count:
+                    self.blocks.seal()
+                stall = "csr_serialize"
+            elif csr_read and (csr_used or (instruction.encoding >> 20 in (1, 3) and self.blocks.fp_pending())):
+                stall = "csr_busy"
             elif self.rob.full:
                 stall = "rob_full"
                 if self.rob.reuse_delayed:
                     self.stats.counts["rob_reuse_delayed_cycles"] += 1
-            elif self.rs_occupancy[station] >= self.rs_limits[station][0]:
+            elif not self.rtl and self.rs_occupancy[station] >= self.rs_limits[station][0]:
                 stall = "rs_full:" + station
             else:
-                stall = self.memory.dispatch_stall(instruction.kind, self.thread_id)
+                stall = self.stations.dispatch_stall(station) if self.rtl else ""
+                if not stall:
+                    stall = self.memory.dispatch_stall(instruction.kind, self.thread_id)
                 if self.blocks:
                     if not stall:
                         stall = self.blocks.can_allocate(instruction)
-                    elif stall == "store_buffer_full" and (span := self.blocks.open_span) and span.stores:
+                    elif not self.rtl and stall == "store_buffer_full" and (span := self.blocks.open_span) and span.stores:
                         # The open block must be able to publish before the buffer can gain space.
                         self.blocks.seal()
             if stall:
@@ -210,6 +252,9 @@ class Simulator:
                         self.stats.counts["dispatch_stall_reclamation"] += 1
                 break
 
+            if csr_read:
+                csr_used = True
+                instruction = replace(instruction, encoding=None)
             wrong_path = item is not None and item.index is None
             if item is None:
                 timing = self.timings[self.cursor]
@@ -241,6 +286,14 @@ class Simulator:
             if self.blocks:
                 self.blocks.insert(entry, self.cycle)
             self.memory.allocate(entry)
+            if self.rtl:
+                self.stations.insert(entry)
+            elif station in self.indexed_stations:
+                occupied = {e.rs_index for e in self.rs.values() if self.rs_for[UNIT_FOR[e.kind]] == station}
+                entry.rs_index = next(i for i in range(len(occupied) + 1) if i not in occupied)
+                if self.options["result_policy"].get(entry.kind) == "rs_static":
+                    outputs = self.cdb_ports[entry.kind]
+                    entry.cdb_port = outputs[entry.rs_index % len(outputs)]
             self.rs[entry.uid] = entry
             self.rs_occupancy[station] += 1
             self.log("dispatch", entry, wrong_path=int(wrong_path)) if wrong_path else self.log("dispatch", entry)
@@ -276,7 +329,7 @@ class Simulator:
             else:
                 self.cursor += 1
             count += 1
-        if self.blocks and self.cursor == len(self.program):
+        if self.blocks and not self.rtl and self.cursor == len(self.program):
             self.blocks.seal()
         if count == self.options["dispatch_width"]:
             self.stats.counts["dispatch_width_saturated_cycles"] += 1
@@ -290,17 +343,23 @@ class Simulator:
         used_wrappers: set[int] = set()
         if self.unified:
             self.unified.buffer_stalled = False
-        for entry in self.rs.values():
-            if entry.waiting or entry.ready_since > self.cycle:
+        proposals = self.stations.ready_entries() if self.rtl else ((entry, None) for entry in self.rs.values())
+        for entry, lane in proposals:
+            if not self.rtl and (entry.waiting or entry.ready_since > self.cycle):
                 continue
             name = UNIT_FOR[entry.kind]
             station = self.rs_for[name]
             stats = self.owner(entry).stats
-            if local[station] == self.rs_limits[station][1]:
+            if not self.rtl and local[station] == self.rs_limits[station][1]:
                 stats.counts["issue_blocked:rs_width:" + station] += 1
                 continue
             lanes = self.lanes[name]
-            if station == UNIFIED_RS:
+            if self.rtl:
+                if entry.kind == "store" and not self.memory.store_ready(entry):
+                    stats.counts["issue_blocked:store_address"] += 1
+                    continue
+                available = True
+            elif station == UNIFIED_RS:
                 lane, reason = self.unified.choose(name, used_wrappers, lanes, self.cycle)
                 if lane is None:
                     stats.counts["issue_blocked:" + reason] += 1
@@ -331,6 +390,11 @@ class Simulator:
             if not self.statistical or station == UNIFIED_RS:
                 lanes[lane] = (self.cycle + self.enabled[name]["initiation_interval"], entry.uid, entry.thread_id)
             entry.issued = self.cycle
+            if self.rtl:
+                self.stations.accept(entry, lane)
+            elif self.cdb_ports and entry.cdb_port is None and entry.kind not in self.shared_outputs:
+                outputs = self.cdb_ports[entry.kind]
+                entry.cdb_port = outputs[lane % len(outputs)]
             due = self.cycle + entry.timing.execution
             heappush(self.executing, (due, entry.uid, entry))
             stats.samples["rs_wait:" + station].add(self.cycle - entry.dispatched)
@@ -340,6 +404,8 @@ class Simulator:
                 stats.counts["wrong_path_issued"] += 1
             if station == UNIFIED_RS:
                 self.log("issue", entry, wrapper=lane)
+            elif self.cdb_ports:
+                self.log("issue", entry, lane=lane)
             else:
                 self.log("issue", entry)
             local[station] += 1
@@ -421,6 +487,30 @@ class Simulator:
             self.log("load_response", entry)
 
     def select_broadcasts(self) -> list[tuple[int, Entry]]:
+        if self.rtl:
+            return self.stations.select_broadcasts()
+        if self.cdb_ports:
+            # Prior offers stay on their ports even if another channel is idle.
+            if self.shared_outputs:
+                occupied = {entry.cdb_port for _, entry in self.cdb.values()}
+                pending = ((finished, entry.uid, entry) for finished, entry in self.cdb.values()
+                           if entry.cdb_port is None)
+                for _, _, entry in sorted(pending):
+                    for port in self.cdb_ports[entry.kind]:
+                        if port not in occupied:
+                            entry.cdb_port = port
+                            occupied.add(port)
+                            break
+            # Rank selects a port. Within that port, prefer the oldest completion.
+            winners = {}
+            for finished, entry in self.cdb.values():
+                port = entry.cdb_port
+                if port is None:
+                    continue
+                request = (port.rank, finished, entry.uid)
+                if port.channel not in winners or request < winners[port.channel]:
+                    winners[port.channel] = request
+            return [self.cdb[uid] for _, (_, _, uid) in sorted(winners.items())]
         pending = sorted(self.cdb.values(), key=lambda item: (item[0], item[1].uid))
         if self.options["cdb_policy"] == "oldest_completed":
             return head(pending, self.cdb_width)
@@ -449,11 +539,11 @@ class Simulator:
                 if not entry.valid or owner.rob.slots.get(entry.slot) is not entry:
                     del self.cdb[uid]
                     owner.stats.counts["stale_cdb_responses"] += 1
-        if len(self.cdb) > self.cdb_width:
-            cdb_stats.counts["cdb_contention_cycles"] += 1
-            cdb_stats.counts["cdb_deferred_requests"] += len(self.cdb) - self.cdb_width
         selected = self.select_broadcasts()
-        if self.blocks:
+        if len(self.cdb) > len(selected):
+            cdb_stats.counts["cdb_contention_cycles"] += 1
+            cdb_stats.counts["cdb_deferred_requests"] += len(self.cdb) - len(selected)
+        if self.blocks and not self.rtl:
             for thread in self.threads:
                 miss = min((entry for _, entry in selected
                             if entry.thread_id == thread.thread_id and entry.timing.mispredict
@@ -477,7 +567,9 @@ class Simulator:
                 self.unified.accept_cdb(entry)
             entry.done = True
             entry.completed = self.cycle
-            if owner.frontend is not None and entry.instruction.control and not entry.instruction.fetch_fault:
+            if self.rtl:
+                self.stations.release(entry)
+            elif owner.frontend is not None and entry.instruction.control and not entry.instruction.fetch_fault:
                 owner.frontend.resolve_training(entry, self.cycle)
             if not ((owner.blocks or owner.ideal_commit) and entry.faulted):
                 if entry.version is not None:
@@ -486,7 +578,7 @@ class Simulator:
                         owner.blocks.write(entry)
                     elif not owner.blocks:
                         entry.result = entry.uid
-                if entry.instruction.control:
+                if entry.instruction.control and not self.rtl:
                     if owner.blocks:
                         owner.blocks.resolve(entry)
                     if owner.blocks is None and entry.timing.mispredict and not entry.faulted:
@@ -500,10 +592,14 @@ class Simulator:
                 owner.stats.samples["load_result_latency"].add(self.cycle - entry.issued)
             owner.stats.samples["cdb_wait"].add(self.cycle - finished - 1)
             owner.stats.counts["broadcasts"] += 1
-            self.log("broadcast", entry)
+            if port := entry.cdb_port:
+                cdb_stats.counts[f"cdb_broadcasts:{port.channel}"] += 1
+                self.log("broadcast", entry, channel=port.channel, rank=port.rank, output=port.output)
+            else:
+                self.log("broadcast", entry)
             if owner.block_prf:
                 owner.blocks.capture(entry, self.cycle)
-                if owner.blocks.replay_fault is None:
+                if not self.rtl and owner.blocks.replay_fault is None:
                     owner.rob.remove(entry)
                     owner.stats.counts["rob_retirements"] += 1
                     owner.log("rob_release", entry)
@@ -561,6 +657,8 @@ class Simulator:
         removed = [entry for entry in self.rob.entries.values() if entry.uid > branch.uid]
         for entry in removed:
             entry.valid = False
+            if self.rtl:
+                self.stations.release(entry)
             if entry.uid in self.rs:
                 self.remove_rs(entry)
             self.cdb.pop(entry.uid, None)
@@ -578,6 +676,8 @@ class Simulator:
             self.unified.squash(self.thread_id, branch.uid)
         if self.blocks:
             self.blocks.invalidate(branch, self.cycle)
+        if self.rtl:
+            return  # A squashed multicycle operation can still occupy its lane.
         for name, lanes in self.lanes.items():
             self.lanes[name] = [(self.cycle, 0, tid) if tid == self.thread_id and uid > branch.uid
                                 else (due, uid, tid) for due, uid, tid in lanes]
@@ -725,7 +825,7 @@ class Simulator:
                             ("speculative_window", self.cursor - self.committed)):
             sample[name].add(value, cycles)
         for name, value in self.rs_occupancy.items():
-            sample["rs_occupancy:" + name].add(value, cycles)
+            sample["rs_occupancy:" + name].add(self.stations.occupancy(name) if self.rtl else value, cycles)
         self.observe_recovery(cycles)
         for name, lanes in self.lanes.items():
             # Statistical mode omits lane reservation. Issue utilization remains available.
@@ -747,7 +847,8 @@ class Simulator:
                 thread_stats = thread.stats if len(threads) > 1 else stats
                 thread_stats.occupy("rob", len(thread.rob.entries),
                                     None if thread.rob.unbounded else limit(thread.rob.size), cycles)
-                thread_stats.occupy("store_buffer", len(memory.store_buffers[thread.thread_id]),
+                stores = memory.store_occupancy if self.rtl else len(memory.store_buffers[thread.thread_id])
+                thread_stats.occupy("store_buffer", stores,
                                     limit(config["store_buffer_capacity"]), cycles)
                 if thread.blocks and len(threads) > 1:
                     for bank, name in thread.blocks.prf.resources:
@@ -759,8 +860,10 @@ class Simulator:
         if not shared:
             return
         for station, (size, _) in self.rs_limits.items():
-            stats.occupy("rs:" + station, self.rs_occupancy[station], limit(size), cycles)
-        stats.occupy("load_buffer", len(memory.loads), limit(config["load_buffer_capacity"]), cycles)
+            used = self.stations.occupancy(station) if self.rtl else self.rs_occupancy[station]
+            stats.occupy("rs:" + station, used, limit(size), cycles)
+        loads = memory.load_occupancy if self.rtl else len(memory.loads)
+        stats.occupy("load_buffer", loads, limit(config["load_buffer_capacity"]), cycles)
         stats.occupy("outstanding_loads", len(memory.outstanding), limit(config["max_outstanding_loads"]), cycles)
         stats.occupy("mshr", memory.misses, limit(config["mshr_capacity"]), cycles)
         stats.occupy("cdb_backlog", len(self.cdb), None, cycles)
@@ -791,17 +894,45 @@ class Simulator:
             self.stats.histograms["merges_per_cycle"][merged] += cycles
             self.stats.histograms["flushes_per_cycle"][flushed] += cycles
 
+    def rtl_commit(self):
+        """Sample the registered block table before applying last cycle's CDB grants."""
+        self.blocks.begin_cycle()
+        self.memory.begin_cycle()
+        self.stations.begin_cycle()
+        published = self.publish_blocks()
+        miss = next((e for e in self.blocks.writeback if e.valid and e.timing.mispredict and not e.faulted), None)
+        if miss is None:
+            merged = self.blocks.merge(self.cycle)
+        else:
+            merged = 0
+            self.stats.samples["merge_candidates"].add(0)
+            self.recover(miss)
+        flushed = self.blocks.flush(self.cycle)
+        for entry in self.blocks.writeback:
+            if not entry.valid:
+                continue
+            if entry.instruction.control and not entry.faulted:
+                if self.frontend:
+                    self.frontend.resolve_training(entry, self.cycle)
+                self.blocks.resolve(entry)
+                entry.checkpoint = None
+            if self.blocks.replay_fault is None:
+                self.rob.remove(entry)
+                self.stats.counts["rob_retirements"] += 1
+                self.log("rob_release", entry)
+        return self.retire(), published, merged, flushed, miss is not None
+
     def step(self) -> int:
         self.cycle += 1
         backend_flushing = bool(self.commit_stage and self.commit_stage[-1].timing.mispredict)
-        if self.ideal_commit:
+        accepted = merged = flushed = published = 0
+        if self.rtl:
+            retired, published, merged, flushed, backend_flushing = self.rtl_commit()
+        elif self.ideal_commit:
             retired, backend_flushing = self.retire_ideal()
         else:
             retired = self.retire()
-        accepted = 0
-        merged, flushed = 0, 0
-        published = 0
-        if self.blocks:
+        if self.blocks and not self.rtl:
             recovering = bool(self.blocks.reclaim) or self.cycle < self.redirect_until
             flushed = self.blocks.flush(self.cycle)
             if not recovering or self.blocks.config["flushing"]["allow_unaffected_merges"]:
@@ -809,7 +940,7 @@ class Simulator:
             else:
                 self.stats.samples["merge_candidates"].add(0)
             published = self.publish_blocks()
-        elif not self.ideal_commit:
+        elif not self.blocks and not self.ideal_commit:
             if not backend_flushing:
                 accepted = self.accept_commit()
             self.stats.samples["commit_stage_occupancy"].add(accepted)
@@ -826,17 +957,19 @@ class Simulator:
         self.finish_execution()
         self.forward_unified()
         dispatched = self.dispatch(backend_flushing)
+        if self.rtl:
+            self.blocks.end_cycle(dispatched)
         fetched = 0
         if self.frontend is not None:
             fetched = self.frontend.step(self.cycle)
-            self.frontend.train(self.cycle)
+            self.frontend.train(self.cycle, registered=self.rtl)
             self.frontend.admit_training()
             tage = self.frontend.predictors.tage
             if tage and tage.spec.get("defer_aging"):
                 tage.age(self.cycle, self.stats.counts)
             self.stats.samples["fetch_throughput"].add(fetched)
         self.observe(issued, broadcasts, merged, flushed)
-        self.rob.released.clear()
+        self.rob.end_cycle()
         return (retired + accepted + merged + flushed + issued + dispatched + broadcasts + published + fetched
                 + self.stats.counts["stores_serviced"] - old_stores)
 
@@ -854,10 +987,10 @@ class Simulator:
                 assert published == 1 and self.rob.head.done
                 self.rob.remove(self.rob.head)
                 self.stats.counts["rob_retirements"] += 1
-            if self.blocks.groups:
-                span = self.blocks.groups[0].spans[0]
-                if span.fault and not self.blocks.reclaim:
-                    self.replay_exception(span)
+            if self.blocks.groups and not self.blocks.reclaim:
+                spans = self.blocks.groups[0].spans
+                if fault := next((span.fault for span in spans if span.fault), None):
+                    self.replay_exception(spans[0].start, fault)
             return published
         head = self.rob.head
         if (head and head.faulted and head.done
@@ -868,17 +1001,18 @@ class Simulator:
             raise RuntimeError(f"{self.architecture}: precise exception at PC {head.instruction.pc:#x}")
         return published
 
-    def replay_exception(self, span):
+    def replay_exception(self, start, fault):
         """At the oldest checkpoint, restart with one conventional map and in-order ROB."""
-        fault = span.fault
         stores = self.memory.store_buffers[self.thread_id]
         if any(s.authorized for s in stores.values()):
             self.stats.counts["replay_store_wait"] += 1
             return
         precise = self.blocks.replay_fault is not None
-        assert span.start == self.committed
+        assert start == self.committed
         for entry in list(self.rob.entries.values()):
             entry.valid = False
+            if self.rtl:
+                self.stations.release(entry)
             if entry.uid in self.rs:
                 self.remove_rs(entry)
             self.cdb.pop(entry.uid, None)
@@ -891,7 +1025,7 @@ class Simulator:
         self.latest = {reg: Version(self.blocks.prf.values[physical], True)
                        for reg, physical in self.blocks.prf.architectural.items()}
         self.rob = ROB(self.options["rob_size"], "normal_ooo")
-        self.cursor = span.start
+        self.cursor = start
         self.wrong_path_live = 0
         if self.frontend:
             f = self.frontend
@@ -907,7 +1041,7 @@ class Simulator:
             raise RuntimeError(f"{self.architecture}: precise exception at PC {fault.instruction.pc:#x}")
         self.blocks.replay_fault = fault.index
         self.stats.counts["exception_replays"] += 1
-        self.stats.event(self.cycle, "replay_start", index=span.start, pc=self.program[span.start].pc)
+        self.stats.event(self.cycle, "replay_start", index=start, pc=self.program[start].pc)
 
     def skip_idle(self) -> None:
         # A quiescent statistical core can advance directly to the next timed event.
@@ -947,7 +1081,8 @@ class Simulator:
         self.stats.counts["statistical_cycles_skipped"] += cycles
 
     def run(self) -> dict:
-        while self.committed < len(self.program) or self.memory.stores or (self.blocks and self.blocks.reclaim):
+        while (self.committed < len(self.program) or self.memory.stores or (self.blocks and self.blocks.reclaim)
+               or (self.rtl and self.memory.outstanding)):
             if self.cycle >= self.options["max_cycles"]:
                 raise RuntimeError(f"{self.architecture}: hit max_cycles at instruction {self.cursor}, "
                                    f"committed {self.committed}/{len(self.program)}, "
@@ -1000,7 +1135,8 @@ class Simulator:
 
     def verify_registers(self) -> None:
         if self.blocks:
-            assert not self.blocks.owners and not self.blocks.reserved and len(self.blocks.prf.refs) == 63
+            assert not self.blocks.owners and not self.blocks.reserved
+            assert len(self.blocks.prf.refs) == (len(self.blocks.prf.architectural) if self.rtl else 63)
             if self.block_prf:
                 self.blocks.prf.check()
                 assert not self.blocks.prf.pending and not self.blocks.writeback
@@ -1064,7 +1200,7 @@ class Simulator:
         lanes_per_station: Counter[str] = Counter()
         for unit, lanes in self.lanes.items():
             lanes_per_station[self.rs_for[unit]] += len(lanes)
-        issue_capacity = sum(min(size, width, lanes_per_station[station])
+        issue_capacity = sum(min(size, inf if self.rtl else width, lanes_per_station[station])
                              for station, (size, width) in self.rs_limits.items())
         if self.frontend is not None and self.config["frontend"]["predictor"] in MULTI_LEVEL:
             for key in ("lookup_requests", "candidates", "owner_hits", "owner_misses", "owner_mismatches",

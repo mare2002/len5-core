@@ -24,11 +24,14 @@ module branch_rs_alloc_case #(parameter bit USE_FIFO = 0)(input logic clk, outpu
   cdb_t cdb, result;
   logic execute_valid, execute_ready, result_ready;
   tag_t execute_tag;
+  logic [$clog2(Cfg.BU_RS_DEPTH)-1:0] execute_slot;
   logic [63:0] execute_rs1, execute_rs2, execute_pc;
   int execution_queue[$], retirement_queue[$];
   int next_tag = 1, multi = 0, blocked = 0, retired = 0;
   branch_rs #(.Len5Cfg(Cfg)) dut (
     .clk_i(clk), .rst_ni(rst_n), .flush_i(flush), .issue_valid_i(valid_in), .issue_ready_o(ready_out),
+    .block_mode_i(1'b0), .issue_block_i('0), .kill_i('0),
+    .merge_i(1'b0), .absorbed_i('0), .survivor_i('0),
     .issue_eu_ctl_i(controls), .issue_rs1_i(rs1), .issue_rs2_i(rs2),
     .issue_imm_value_i('0), .issue_dest_rob_idx_i(tags), .issue_curr_pc_i(pcs),
     .issue_cfi_id_i('0), .bu_cfi_id_o(),
@@ -36,7 +39,7 @@ module branch_rs_alloc_case #(parameter bit USE_FIFO = 0)(input logic clk, outpu
     .cdb_ready_i(cdb_ready), .cdb_valid_i(cdb_valid), .cdb_valid_o(cdb_out_valid), .cdb_data_i(cdb), .cdb_data_o(result),
     .branch_writeback_o(), .bu_target_i('0), .bu_taken_i(1'b0),
     .bu_valid_i(execute_valid && execute_ready && !flush), .bu_ready_i(execute_ready),
-    .bu_valid_o(execute_valid), .bu_ready_o(result_ready), .bu_rob_idx_i(execute_tag),
+    .bu_valid_o(execute_valid), .bu_ready_o(result_ready), .bu_rs_idx_i(execute_slot), .bu_rs_idx_o(execute_slot),
     .bu_res_mis_i(1'b0), .bu_link_addr_i(64'(execute_tag) + 1000), .bu_except_raised_i(1'b0),
     .bu_rob_idx_o(execute_tag), .bu_rs1_o(execute_rs1), .bu_rs2_o(execute_rs2), .bu_imm_o(),
     .bu_curr_pc_o(execute_pc), .bu_pred_taken_o(), .bu_branch_type_o()

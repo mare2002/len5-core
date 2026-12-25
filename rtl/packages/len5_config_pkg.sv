@@ -194,9 +194,43 @@ package len5_config_pkg;
       }
   };
 
+  // -----------------------
+  // RESULT PORT CONNECTIONS
+  // -----------------------
+  // Station order matches expipe_pkg::cdb_source_t. Byte zero denotes
+  // padding. The least significant byte has the highest priority.
+  localparam int unsigned CDB_CHANNELS = 8;
+  localparam int unsigned CDB_RANKS    = 8;
+  localparam int unsigned CDB_STATIONS = 7;
+
+  typedef logic [7:0]                          cdb_pair_t;
+  typedef cdb_pair_t  [CDB_RANKS-1:0]          cdb_row_t;
+  typedef cdb_row_t   [CDB_CHANNELS-1:0]       cdb_rows_t;
+  typedef logic       [CDB_STATIONS-1:0][7:0] cdb_masks_t;
+
+  localparam cdb_pair_t CDB_NONE   = 0;
+  localparam cdb_pair_t PORT_STORE = 1;
+  localparam cdb_pair_t PORT_LOAD  = 2;
+  localparam cdb_pair_t PORT_BR    = 3;
+  localparam cdb_pair_t PORT_ALU   = 4;
+  localparam cdb_pair_t PORT_MUL   = 5;
+  localparam cdb_pair_t PORT_DIV   = 6;
+  localparam cdb_pair_t PORT_FPU   = 7;
+  localparam cdb_row_t  CDB_AUTO   = '1;
+
+  // Local result selection is independent of the global CDB rank.
+  localparam int unsigned EU_STATIC   = 0;
+  localparam int unsigned RS_STATIC   = 1;
+  localparam int unsigned RS_SHARED   = 2;
+  localparam int unsigned RESULT_AUTO = 3;
+
   // ------------------
   // USER CONFIGURATION
   // ------------------
+  localparam int unsigned BB_MERGE_OFF      = 0;
+  localparam int unsigned BB_MERGE_BACKWARD = 1;
+  localparam int unsigned BB_MERGE_FORWARD  = 2;
+
   typedef struct packed {
     boot_mode_t BOOT_VM_MODE;  // BARE|SV39|SV48
 
@@ -343,6 +377,15 @@ package len5_config_pkg;
     bit LSU_SPILL_SKIP;  // make address adder fully combinational
     bit LDBUFF_RR_ARBITER;  // round-robin load address selection instead of fixed priority
 
+    // Common data bus
+    // ---------------
+    int unsigned NUM_CDB;
+    cdb_rows_t   CDB_ROWS;  // CDB_AUTO or one packed priority list per channel
+    int unsigned ALU_RESULT_POLICY;
+    int unsigned MULT_RESULT_POLICY;
+    int unsigned DIV_RESULT_POLICY;
+    int unsigned FPU_RESULT_POLICY;
+
     // Integer ALU
     // -----------
     int unsigned ALU_NUM_UNITS;
@@ -376,9 +419,30 @@ package len5_config_pkg;
     // -----------
     int unsigned BU_RS_DEPTH;
     bit BU_SPILL_SKIP;  // make the target address adder fully combinational
+    bit BU_EX_RR_ARBITER;
+    bit BU_CDB_RR_ARBITER;
+
+    // Basic blocks
+    // ------------
+    bit BB_COMMIT_EN;
+    int unsigned BB_MERGE_MODE;
+    int unsigned BB_DEPTH;
+    int unsigned BB_MAX_INSTR;
+    int unsigned BB_MAX_STORES;
+
+    // Regions guaranteed to accept aligned writes
+    // -------------------------------------------
+    // A zero size with no legacy memory forces precise store replay.
+    logic [63:0] BB_DMEM_BASE;
+    int unsigned BB_DMEM_SIZE;
+    bit BB_LEGACY_MEM;
+    logic [63:0] BB_SERIAL_ADDR;
+    logic [63:0] BB_EXIT_ADDR;
 
     // Commit stage
     // ------------
+    int unsigned PHYS_REGS;
+    int unsigned CHECKPOINT_DEPTH;
     int unsigned ROB_DEPTH;  // Number of entries in the ROB
     bit COMMIT_SPILL_SKIP;  // directly connect the commit CU to the ROB output
     logic [1:0] BPU_INIT_C2B;
@@ -439,6 +503,12 @@ package len5_config_pkg;
     int unsigned STBUFF_DEPTH;
     bit LSU_SPILL_SKIP;
     bit LDBUFF_RR_ARBITER;
+    int unsigned NUM_CDB;
+    cdb_rows_t   CDB_ROWS;
+    int unsigned ALU_RESULT_POLICY;
+    int unsigned MULT_RESULT_POLICY;
+    int unsigned DIV_RESULT_POLICY;
+    int unsigned FPU_RESULT_POLICY;
     int unsigned ALU_NUM_UNITS;
     int unsigned ALU_RS_DEPTH;
     bit ALU_SPILL_SKIP;
@@ -458,6 +528,20 @@ package len5_config_pkg;
     bit FPU_SPILL_SKIP;
     int unsigned BU_RS_DEPTH;
     bit BU_SPILL_SKIP;
+    bit BU_EX_RR_ARBITER;
+    bit BU_CDB_RR_ARBITER;
+    bit BB_COMMIT_EN;
+    int unsigned BB_MERGE_MODE;
+    int unsigned BB_DEPTH;
+    int unsigned BB_MAX_INSTR;
+    int unsigned BB_MAX_STORES;
+    logic [63:0] BB_DMEM_BASE;
+    int unsigned BB_DMEM_SIZE;
+    bit BB_LEGACY_MEM;
+    logic [63:0] BB_SERIAL_ADDR;
+    logic [63:0] BB_EXIT_ADDR;
+    int unsigned PHYS_REGS;
+    int unsigned CHECKPOINT_DEPTH;
     int unsigned ROB_DEPTH;
     bit COMMIT_SPILL_SKIP;
     logic [1:0] BPU_INIT_C2B;
@@ -478,6 +562,9 @@ package len5_config_pkg;
     int unsigned DIV_EU_N;
     int unsigned FP_EU_N;
     int unsigned EU_N;
+    int unsigned CDB_PORTS;
+    cdb_masks_t  CDB_OUTPUTS;
+    cdb_masks_t  CDB_MASK;
     int unsigned REGSTAT_CNT_W;
     int unsigned IMEM_DATA_WIDTH;
     int unsigned TAG_COUNT;
@@ -524,7 +611,7 @@ package len5_config_pkg;
       LEN5_STORE_LOAD_FWD_EN: 1'b1,
       MAX_EU_N: 32'd6,
       ONLY_DOUBLEWORD_MEM_ACCESSES: 1'b0,
-      LEN5_CSR_HPMCOUNTERS_EN: 1'b1,
+      LEN5_CSR_HPMCOUNTERS_EN: 1'b0,
       MMAP_MASK: 64'hffffffffe0000000,
       BPU_HLEN: 32'd4,
       BPU_BTB_BITS: 32'd4,
@@ -539,6 +626,12 @@ package len5_config_pkg;
       STBUFF_DEPTH: 32'd16,
       LSU_SPILL_SKIP: 1'b1,
       LDBUFF_RR_ARBITER: 1'b0,
+      NUM_CDB: 32'd1,
+      CDB_ROWS: '1,
+      ALU_RESULT_POLICY: RESULT_AUTO,
+      MULT_RESULT_POLICY: RESULT_AUTO,
+      DIV_RESULT_POLICY: RESULT_AUTO,
+      FPU_RESULT_POLICY: RESULT_AUTO,
       ALU_NUM_UNITS: 32'd1,
       ALU_RS_DEPTH: 32'd8,
       ALU_SPILL_SKIP: 1'b1,
@@ -558,6 +651,20 @@ package len5_config_pkg;
       FPU_SPILL_SKIP: 1'b1,
       BU_RS_DEPTH: 32'd4,
       BU_SPILL_SKIP: 1'b1,
+      BU_EX_RR_ARBITER: 1'b0,
+      BU_CDB_RR_ARBITER: 1'b0,
+      BB_COMMIT_EN: 1'b0,
+      BB_MERGE_MODE: BB_MERGE_OFF,
+      BB_DEPTH: 32'd8,
+      BB_MAX_INSTR: 32'd8,
+      BB_MAX_STORES: 32'd1,
+      BB_DMEM_BASE: '0,
+      BB_DMEM_SIZE: '0,
+      BB_LEGACY_MEM: '0,
+      BB_SERIAL_ADDR: '0,
+      BB_EXIT_ADDR: '0,
+      PHYS_REGS: 32'd128,
+      CHECKPOINT_DEPTH: 32'd8,
       ROB_DEPTH: 32'd32,
       COMMIT_SPILL_SKIP: 1'b1,
       BPU_INIT_C2B: 2'd2,
@@ -567,12 +674,80 @@ package len5_config_pkg;
   // ------------------------
   // CONFIGURATION DERIVATION
   // ------------------------
-  // Unconfirmed CFIs fit in the frontend, IQ, ROB/work prefix and commit spill.
+  // A merged entry can retain one terminal CFI per original block, even
+  // after all their ROB tags have been reused. Replay still needs a full ROB.
   function automatic int unsigned cfi_window_bound(int unsigned fetch_width, int unsigned iq_depth,
-                                                   int unsigned rob_depth, bit decode_spill,
-                                                   bit commit_spill_skip);
+                                                   int unsigned rob_depth, bit block_commit,
+                                                   int unsigned block_depth, bit merge,
+                                                   bit decode_spill, bit commit_spill_skip);
+    int unsigned block_bound, backend_bound;
+
+    block_bound   = merge ? block_depth * block_depth : block_depth;
+    backend_bound = block_commit && block_bound > rob_depth ? block_bound : rob_depth;
+
     return (5 + (decode_spill ? 2 : 0)) * fetch_width +
-        iq_depth + 2 * rob_depth + (commit_spill_skip ? 0 : 2);
+        iq_depth + 2 * backend_bound + (commit_spill_skip ? 0 : 2);
+  endfunction
+
+  // All routing helpers are evaluated on parameters only.
+  // Retain unit grouping when every connected output has a producer.
+  function automatic int unsigned result_policy(int unsigned requested, logic [7:0] outputs, int unsigned unit_count);
+    if (requested != RESULT_AUTO) return requested;
+    return $countones(outputs) > unit_count ? RS_SHARED : EU_STATIC;
+  endfunction
+
+  function automatic cdb_pair_t cdb_pair(cdb_pair_t station, int unsigned local_port = 0);
+    if (station < PORT_STORE || station > PORT_FPU || local_port >= 8)
+      $fatal(1, "Invalid CDB station or local port");
+    return station + cdb_pair_t'(8 * local_port);
+  endfunction
+
+  function automatic int unsigned cdb_channel(len5_cfg unused_cfg, logic [2:0] station, int unsigned local_port);
+    for (int k = 0; k < CDB_CHANNELS; k++) begin
+      for (int r = 0; r < CDB_RANKS; r++) begin
+        if (unused_cfg.CDB_ROWS[k][r] == cdb_pair(cdb_pair_t'(station) + 8'd1, local_port)) return k;
+      end
+    end
+
+    return CDB_CHANNELS;
+  endfunction
+
+  // Defaults list one path per singleton and one ALU path per connected
+  // unit, up to the channel count. Shared groups are formed by the RS.
+  function automatic cdb_row_t default_cdb_row(len5_user_cfg_t unused_cfg, int unsigned k);
+    cdb_row_t row;
+    cdb_pair_t alu, mul, div, fpu;
+    int rank;
+
+    row  = '0;
+    alu  = k < unused_cfg.ALU_NUM_UNITS ? cdb_pair(PORT_ALU, k) : CDB_NONE;
+    mul  = unused_cfg.LEN5_M_EN ? PORT_MUL : CDB_NONE;
+    div  = unused_cfg.LEN5_DIV_EN ? PORT_DIV : CDB_NONE;
+    fpu  = unused_cfg.LEN5_F_EN || unused_cfg.LEN5_D_EN ? PORT_FPU : CDB_NONE;
+    rank = 0;
+
+    if (k < unused_cfg.NUM_CDB) begin
+      if (unused_cfg.NUM_CDB == 1) row = {CDB_NONE, fpu, div, mul, alu, PORT_BR, PORT_LOAD, PORT_STORE};
+      else begin
+        case (k)
+          0: row[3:0] = {unused_cfg.NUM_CDB == 2 ? PORT_BR : CDB_NONE, div, mul, alu};
+          1: row[3:0] = {unused_cfg.NUM_CDB == 2 ? fpu : CDB_NONE, unused_cfg.NUM_CDB == 2 ? PORT_STORE : CDB_NONE, alu, PORT_LOAD};
+          2: row[3:0] = {unused_cfg.NUM_CDB == 3 ? fpu : CDB_NONE, PORT_STORE, alu, PORT_BR};
+          3: row[1:0] = {alu, fpu};
+          default: row[0] = alu;
+        endcase
+      end
+    end
+
+    // Omit disabled stations without leaving gaps in a default list.
+    default_cdb_row = '0;
+
+    for (int r = 0; r < CDB_RANKS; r++) begin
+      if (row[r] != CDB_NONE) begin
+        default_cdb_row[rank] = row[r];
+        rank++;
+      end
+    end
   endfunction
 
   function automatic len5_cfg build_config(len5_user_cfg_t user_cfg);
@@ -629,6 +804,39 @@ package len5_config_pkg;
     cfg.STBUFF_DEPTH = user_cfg.STBUFF_DEPTH;
     cfg.LSU_SPILL_SKIP = user_cfg.LSU_SPILL_SKIP;
     cfg.LDBUFF_RR_ARBITER = user_cfg.LDBUFF_RR_ARBITER;
+
+    // Connected output indices and destination channels can differ.
+    // The destination mask population bounds simultaneous transfers.
+    cfg.NUM_CDB       = user_cfg.NUM_CDB;
+    cfg.CDB_ROWS      = user_cfg.CDB_ROWS;
+    cfg.CDB_PORTS     = 1;
+    cfg.CDB_OUTPUTS   = '0;
+    cfg.CDB_MASK      = '0;
+
+    for (int k = 0; k < CDB_CHANNELS; k++) begin
+      if (cfg.CDB_ROWS[k] == CDB_AUTO) cfg.CDB_ROWS[k] = default_cdb_row(user_cfg, k);
+
+      for (int r = 0; r < CDB_RANKS; r++) begin
+        cdb_pair_t pair;
+        int unsigned station, port_idx;
+
+        pair     = cfg.CDB_ROWS[k][r];
+        station  = 32'(pair[2:0]) - 1;
+        port_idx = 32'(pair[7:3]);
+
+        if (station < CDB_STATIONS && port_idx < 8) begin
+          cfg.CDB_OUTPUTS[station][port_idx] = 1'b1;
+          cfg.CDB_MASK[station][k]           = 1'b1;
+          if (port_idx >= cfg.CDB_PORTS) cfg.CDB_PORTS = port_idx + 1;
+        end
+      end
+    end
+
+    cfg.ALU_RESULT_POLICY  = result_policy(user_cfg.ALU_RESULT_POLICY, cfg.CDB_OUTPUTS[PORT_ALU-1], user_cfg.ALU_NUM_UNITS);
+    cfg.MULT_RESULT_POLICY = result_policy(user_cfg.MULT_RESULT_POLICY, cfg.CDB_OUTPUTS[PORT_MUL-1], user_cfg.MULT_NUM_UNITS);
+    cfg.DIV_RESULT_POLICY  = result_policy(user_cfg.DIV_RESULT_POLICY, cfg.CDB_OUTPUTS[PORT_DIV-1], user_cfg.DIV_NUM_UNITS);
+    cfg.FPU_RESULT_POLICY  = result_policy(user_cfg.FPU_RESULT_POLICY, cfg.CDB_OUTPUTS[PORT_FPU-1], user_cfg.FPU_NUM_UNITS);
+
     cfg.ALU_NUM_UNITS = user_cfg.ALU_NUM_UNITS;
     cfg.ALU_RS_DEPTH = user_cfg.ALU_RS_DEPTH;
     cfg.ALU_SPILL_SKIP = user_cfg.ALU_SPILL_SKIP;
@@ -648,6 +856,20 @@ package len5_config_pkg;
     cfg.FPU_SPILL_SKIP = user_cfg.FPU_SPILL_SKIP;
     cfg.BU_RS_DEPTH = user_cfg.BU_RS_DEPTH;
     cfg.BU_SPILL_SKIP = user_cfg.BU_SPILL_SKIP;
+    cfg.BU_EX_RR_ARBITER = user_cfg.BU_EX_RR_ARBITER;
+    cfg.BU_CDB_RR_ARBITER = user_cfg.BU_CDB_RR_ARBITER;
+    cfg.BB_COMMIT_EN = user_cfg.BB_COMMIT_EN;
+    cfg.BB_MERGE_MODE = user_cfg.BB_COMMIT_EN ? user_cfg.BB_MERGE_MODE : BB_MERGE_OFF;
+    cfg.BB_DEPTH = user_cfg.BB_DEPTH;
+    cfg.BB_MAX_INSTR = user_cfg.BB_MAX_INSTR;
+    cfg.BB_MAX_STORES = user_cfg.BB_MAX_STORES;
+    cfg.BB_DMEM_BASE = user_cfg.BB_DMEM_BASE;
+    cfg.BB_DMEM_SIZE = user_cfg.BB_DMEM_SIZE;
+    cfg.BB_LEGACY_MEM = user_cfg.BB_LEGACY_MEM;
+    cfg.BB_SERIAL_ADDR = user_cfg.BB_SERIAL_ADDR;
+    cfg.BB_EXIT_ADDR = user_cfg.BB_EXIT_ADDR;
+    cfg.PHYS_REGS = user_cfg.PHYS_REGS;
+    cfg.CHECKPOINT_DEPTH = user_cfg.CHECKPOINT_DEPTH;
     cfg.ROB_DEPTH = user_cfg.ROB_DEPTH;
     cfg.COMMIT_SPILL_SKIP = user_cfg.COMMIT_SPILL_SKIP;
     cfg.BPU_INIT_C2B = user_cfg.BPU_INIT_C2B;
@@ -655,11 +877,13 @@ package len5_config_pkg;
 
     if (user_cfg.BP.BTQ_ALLOC_WIDTH == 0) cfg.BP.BTQ_ALLOC_WIDTH = user_cfg.BU_ISSUE_WIDTH;
 
-    // Include both fetch/decode spills, the IQ, a full ROB and provisional work effects.
     cfi_bound = cfi_window_bound(
         cfg.LEN5_MULTIPLE_ISSUES,
         cfg.IQ_DEPTH,
         cfg.ROB_DEPTH,
+        cfg.BB_COMMIT_EN,
+        cfg.BB_DEPTH,
+        cfg.BB_MERGE_MODE != BB_MERGE_OFF,
         cfg.ISSUE_DECODE_SPILL_EN,
         cfg.COMMIT_SPILL_SKIP
     );
@@ -675,7 +899,7 @@ package len5_config_pkg;
     cfg.STBUFF_TAG_W = user_cfg.STBUFF_DEPTH > 1 ? $clog2(user_cfg.STBUFF_DEPTH) : 1;
     cfg.BUFF_IDX_LEN = cfg.LDBUFF_TAG_W > cfg.STBUFF_TAG_W ? cfg.LDBUFF_TAG_W : cfg.STBUFF_TAG_W;
     cfg.ROB_IDX_LEN = $clog2(user_cfg.ROB_DEPTH);
-    cfg.COMMIT_UNIT_DEPTH = user_cfg.ROB_DEPTH + 3;
+    cfg.COMMIT_UNIT_DEPTH = user_cfg.ROB_DEPTH;
     cfg.IQ_IDX_LEN = $clog2(user_cfg.IQ_DEPTH);
     cfg.MULT_EU_N = user_cfg.LEN5_M_EN ? 1 : 0;
     cfg.DIV_EU_N = user_cfg.LEN5_DIV_EN ? 1 : 0;
@@ -769,6 +993,82 @@ package len5_config_pkg;
     return 1'b1;
   endfunction
 
+  // Common data bus checks
+  // ----------------------
+  function automatic bit check_cdb(len5_cfg unused_cfg);
+    int unsigned unit_count[CDB_STATIONS];
+    int unsigned rs_depth[CDB_STATIONS];
+    int unsigned policy[CDB_STATIONS];
+    logic [63:0] seen;
+    logic [63:0][2:0] first_channel, first_rank;
+    int unsigned station, port_idx;
+    cdb_pair_t pair;
+
+    if (unused_cfg.NUM_CDB == 0 || unused_cfg.NUM_CDB > CDB_CHANNELS)
+      $fatal(1, "NUM_CDB must be in 1..8");
+    if (unused_cfg.NUM_CDB > unused_cfg.ISSUE_WIDTH)
+      $fatal(1, "NUM_CDB exceeds the number of PRF write ports (ISSUE_WIDTH)");
+
+    unit_count = '{
+        1, 1, 1, unused_cfg.ALU_NUM_UNITS,
+        unused_cfg.LEN5_M_EN ? unused_cfg.MULT_NUM_UNITS : 0,
+        unused_cfg.LEN5_DIV_EN ? unused_cfg.DIV_NUM_UNITS : 0,
+        unused_cfg.LEN5_F_EN || unused_cfg.LEN5_D_EN ? unused_cfg.FPU_NUM_UNITS : 0
+    };
+    rs_depth = '{
+        1, 1, 1, unused_cfg.ALU_RS_DEPTH, unused_cfg.MULT_RS_DEPTH, unused_cfg.DIV_RS_DEPTH, unused_cfg.FPU_RS_DEPTH
+    };
+    policy = '{
+        EU_STATIC, EU_STATIC, EU_STATIC, unused_cfg.ALU_RESULT_POLICY, unused_cfg.MULT_RESULT_POLICY,
+        unused_cfg.DIV_RESULT_POLICY, unused_cfg.FPU_RESULT_POLICY
+    };
+
+    seen          = '0;
+    first_channel = '0;
+    first_rank    = '0;
+
+    for (int k = 0; k < CDB_CHANNELS; k++) begin
+      bit padding;
+
+      padding = 1'b0;
+
+      for (int r = 0; r < CDB_RANKS; r++) begin
+        pair     = unused_cfg.CDB_ROWS[k][r];
+        station  = 32'(pair[2:0]) - 1;
+        port_idx = 32'(pair[7:3]);
+
+        if (pair == CDB_NONE) padding = 1'b1;
+        else begin
+          if (k >= unused_cfg.NUM_CDB) $fatal(1, "CDB[%0d] is outside NUM_CDB", k);
+          if (padding) $fatal(1, "CDB[%0d] rank %0d follows NONE", k, r);
+          if (station >= CDB_STATIONS || port_idx >= 8 || (station < 3 && port_idx != 0))
+            $fatal(1, "CDB[%0d] rank %0d has an invalid station or local port", k, r);
+          if (unit_count[station] == 0) $fatal(1, "CDB[%0d] rank %0d names a disabled station", k, r);
+          if (seen[pair[5:0]])
+            $fatal(1, "Duplicate CDB binding at CDB[%0d] rank %0d and CDB[%0d] rank %0d",
+                   first_channel[pair[5:0]], first_rank[pair[5:0]], k, r);
+
+          seen[pair[5:0]]          = 1'b1;
+          first_channel[pair[5:0]] = 3'(k);
+          first_rank[pair[5:0]]    = 3'(r);
+        end
+      end
+    end
+
+    for (int s = 0; s < CDB_STATIONS; s++) begin
+      if (unit_count[s] != 0 && unused_cfg.CDB_OUTPUTS[s] == '0)
+        $fatal(1, "Missing CDB path for enabled station %0d", s);
+      if (policy[s] > RS_SHARED)
+        $fatal(1, "Invalid result policy for station %0d", s);
+      if (policy[s] == EU_STATIC && $countones(unused_cfg.CDB_OUTPUTS[s]) > unit_count[s])
+        $fatal(1, "EU_STATIC needs at least one execution unit per output for station %0d", s);
+      if (policy[s] != EU_STATIC && $countones(unused_cfg.CDB_OUTPUTS[s]) > rs_depth[s])
+        $fatal(1, "RS selection needs at least one RS entry per output for station %0d", s);
+    end
+
+    return 1'b1;
+  endfunction
+
   // Processor configuration checks
   // ------------------------------
   // Use explicit fatal checks so constant evaluation also rejects invalid builds without --assert.
@@ -776,6 +1076,8 @@ package len5_config_pkg;
     int unsigned depths          [3];
     int unsigned max_outstanding;
     bit          derived_valid;
+
+    if (!check_cdb(cfg)) $fatal(1, "Invalid CDB configuration");
 
     // IDs follow expipe_pkg::issue_eu_t; that package depends on this one.
     // Operand count and payload shape are fixed by the validated FIFO role.
@@ -840,6 +1142,23 @@ package len5_config_pkg;
     if (cfg.STBUFF_DEPTH == 0 || (cfg.STBUFF_DEPTH & (cfg.STBUFF_DEPTH - 1)) != 0)
       $fatal(1, "check_build: STBUFF_DEPTH must be a positive power of two");
 
+    if (cfg.BB_MERGE_MODE > BB_MERGE_FORWARD)
+      $fatal(1, "BB_MERGE_MODE must be 0, 1 or 2");
+    if (cfg.BB_DEPTH < 2)
+      $fatal(1, "BB_DEPTH must be at least two");
+    if (cfg.BB_MAX_INSTR == 0)
+      $fatal(1, "BB_MAX_INSTR must be positive");
+    if (cfg.BB_MAX_STORES == 0 || cfg.BB_MAX_STORES > cfg.BB_MAX_INSTR)
+      $fatal(1, "BB_MAX_STORES must be in [1, BB_MAX_INSTR]");
+
+    // After all 63 writable registers are mapped, one spare guarantees progress.
+    if (cfg.PHYS_REGS < 64)
+      $fatal(1, "PHYS_REGS must be at least 64");
+    if (cfg.CHECKPOINT_DEPTH == 0)
+      $fatal(1, "CHECKPOINT_DEPTH must be positive");
+    if (cfg.ROB_DEPTH <= cfg.ISSUE_WIDTH || (cfg.ROB_DEPTH & (cfg.ROB_DEPTH - 1)) != 0)
+      $fatal(1, "ROB_DEPTH must be a power of two greater than ISSUE_WIDTH");
+
     depths = '{cfg.ALU_RS_DEPTH, cfg.BU_RS_DEPTH, cfg.ROB_DEPTH};
 
     foreach (depths[i]) begin
@@ -872,6 +1191,9 @@ package len5_config_pkg;
             cfg.LEN5_MULTIPLE_ISSUES,
             cfg.IQ_DEPTH,
             cfg.ROB_DEPTH,
+            cfg.BB_COMMIT_EN,
+            cfg.BB_DEPTH,
+            cfg.BB_MERGE_MODE != BB_MERGE_OFF,
             cfg.ISSUE_DECODE_SPILL_EN,
             cfg.COMMIT_SPILL_SKIP
         ))
@@ -884,7 +1206,7 @@ package len5_config_pkg;
     derived_valid &= cfg.STBUFF_TAG_W == (cfg.STBUFF_DEPTH > 1 ? $clog2(cfg.STBUFF_DEPTH) : 1);
     derived_valid &= cfg.BUFF_IDX_LEN == (cfg.LDBUFF_TAG_W > cfg.STBUFF_TAG_W ? cfg.LDBUFF_TAG_W : cfg.STBUFF_TAG_W);
     derived_valid &= cfg.ROB_IDX_LEN == $clog2(cfg.ROB_DEPTH);
-    derived_valid &= cfg.COMMIT_UNIT_DEPTH == cfg.ROB_DEPTH + 3;
+    derived_valid &= cfg.COMMIT_UNIT_DEPTH == cfg.ROB_DEPTH;
     derived_valid &= cfg.IQ_IDX_LEN == $clog2(cfg.IQ_DEPTH);
     derived_valid &= cfg.REGSTAT_CNT_W == $clog2(cfg.COMMIT_UNIT_DEPTH);
     derived_valid &= cfg.MULT_EU_N == (cfg.LEN5_M_EN ? 1 : 0);

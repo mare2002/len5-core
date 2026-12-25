@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from system_level.analysis import experiment, flatten
 from system_level.analysis import program_for
-from system_level.config import (ARCHITECTURES, BLOCK_ARCHITECTURES, DEFAULT_ARCHITECTURES, IDEAL,
+from system_level.config import (SMT_ARCHITECTURES, BLOCK_ARCHITECTURES, DEFAULT_ARCHITECTURES, IDEAL,
                                  commit_architecture, configure, unit)
 from system_level.instruction import Instruction as I
 from system_level.plots import COLOR, group_bars, plot_category
@@ -145,7 +145,7 @@ class SMTTests(unittest.TestCase):
         p = [I("branch"), I("alu", destination=x(1)), I("alu", (x(1),), x(2))]
         t = ([timing(0, miss=True, redirect=3), timing(0), timing(6)],
              [timing(0), timing(0), timing(6)])
-        for architecture in ARCHITECTURES:
+        for architecture in SMT_ARCHITECTURES:
             with self.subTest(architecture=architecture):
                 r = core(p, architecture, t, simulation={"dispatch_width": 8, "cdb_width": 1}).run()
                 wrong_producer, replayed_producer = events(r, "dispatch", 0, 1)
@@ -184,7 +184,7 @@ class SMTTests(unittest.TestCase):
 
     def test_store_order_is_local_and_service_bandwidth_is_shared(self):
         p = [I("store", address=8, size=8), I("load", address=8, size=8)]
-        for architecture in ARCHITECTURES:
+        for architecture in SMT_ARCHITECTURES:
             with self.subTest(architecture=architecture):
                 times = ([timing(memory=30), timing()], [timing(memory=3), timing()])
                 sim = core(p, architecture, times, simulation={"rob_size": 2},
@@ -218,7 +218,7 @@ class SMTTests(unittest.TestCase):
              I("store", (x(1),), address=16, size=8)]
         times = ([timing(15), timing(3, miss=True, redirect=3), timing(memory=30), timing()],
                  [timing(15), timing(), timing(memory=35), timing()])
-        for architecture in ARCHITECTURES:
+        for architecture in SMT_ARCHITECTURES:
             with self.subTest(architecture=architecture):
                 sim = core(p, architecture, times, simulation={"dispatch_width": 8})
                 result = sim.run()
@@ -368,7 +368,7 @@ class SMTTests(unittest.TestCase):
         self.assertAlmostEqual(report["threads"][1]["slowdown"], 1.25)
 
     def test_independent_pairs_and_single_thread_reporting(self):
-        config = configure({"architectures": {"enabled": list(ARCHITECTURES)},
+        config = configure({"architectures": {"enabled": list(SMT_ARCHITECTURES)},
                             "smt": {"mode": "both"}, "workload": {"instructions": 85}})
         program = make_workload(config, 42)
         first = sample_timing(program, config, 42)
@@ -378,8 +378,8 @@ class SMTTests(unittest.TestCase):
         self.assertNotEqual(first, second)
         results = experiment(config, [42])
         self.assertEqual(results, experiment(config, [42]))
-        self.assertEqual(len(results["runs"]), 2 * len(ARCHITECTURES))
-        for arch in ARCHITECTURES:
+        self.assertEqual(len(results["runs"]), 2 * len(SMT_ARCHITECTURES))
+        for arch in SMT_ARCHITECTURES:
             original = configure({"workload": {"instructions": 85}})
             isolated = Simulator(arch, original, program, first).run()
             single, multi = [run for run in results["runs"] if run["architecture"] == arch]
@@ -394,7 +394,7 @@ class SMTTests(unittest.TestCase):
             self.assertAlmostEqual(multi["weighted_speedup"], sum(t["ipc"] / t["isolated_ipc"] for t in multi["threads"]))
         rows = [row for row in metric_rows(results) if row["metric"] == "weighted_speedup"]
         self.assertEqual({row["smt_mode"] for row in rows}, {"enabled"})
-        self.assertEqual(len(rows), len(ARCHITECTURES))
+        self.assertEqual(len(rows), len(SMT_ARCHITECTURES))
 
     def test_spike_workload_is_parsed_once_and_benchmark_plot_grouping(self):
         fixture = Path(__file__).parent / "fixtures" / "hello-world.spike.log"

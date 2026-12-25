@@ -73,6 +73,15 @@ module recovery_tb #(
     parameter bit FPU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.FPU_SPILL_SKIP,
     parameter int unsigned BU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BU_RS_DEPTH,
     parameter bit BU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.BU_SPILL_SKIP,
+    parameter bit BU_EX_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_EX_RR_ARBITER,
+    parameter bit BU_CDB_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.BU_CDB_RR_ARBITER,
+    parameter bit BB_COMMIT_EN = len5_config_pkg::DEFAULT_LEN5_CFG.BB_COMMIT_EN,
+    parameter int unsigned BB_MERGE_MODE = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MERGE_MODE,
+    parameter int unsigned BB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.BB_DEPTH,
+    parameter int unsigned BB_MAX_INSTR = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_INSTR,
+    parameter int unsigned BB_MAX_STORES = len5_config_pkg::DEFAULT_LEN5_CFG.BB_MAX_STORES,
+    parameter int unsigned PHYS_REGS = len5_config_pkg::DEFAULT_LEN5_CFG.PHYS_REGS,
+    parameter int unsigned CHECKPOINT_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.CHECKPOINT_DEPTH,
     parameter int unsigned ROB_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ROB_DEPTH,
     parameter bit COMMIT_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.COMMIT_SPILL_SKIP,
     parameter int unsigned BPU_INIT_C2B = int'(len5_config_pkg::DEFAULT_LEN5_CFG.BPU_INIT_C2B),
@@ -127,6 +136,12 @@ module recovery_tb #(
             STBUFF_DEPTH: STBUFF_DEPTH,
             LSU_SPILL_SKIP: LSU_SPILL_SKIP,
             LDBUFF_RR_ARBITER: LDBUFF_RR_ARBITER,
+            NUM_CDB: len5_config_pkg::DEFAULT_LEN5_USER_CFG.NUM_CDB,
+            ALU_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.ALU_RESULT_POLICY,
+            MULT_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.MULT_RESULT_POLICY,
+            DIV_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.DIV_RESULT_POLICY,
+            FPU_RESULT_POLICY: len5_config_pkg::DEFAULT_LEN5_USER_CFG.FPU_RESULT_POLICY,
+            CDB_ROWS: len5_config_pkg::DEFAULT_LEN5_USER_CFG.CDB_ROWS,
             ALU_NUM_UNITS: ALU_NUM_UNITS,
             ALU_RS_DEPTH: ALU_RS_DEPTH,
             ALU_SPILL_SKIP: ALU_SPILL_SKIP,
@@ -146,6 +161,20 @@ module recovery_tb #(
             FPU_SPILL_SKIP: FPU_SPILL_SKIP,
             BU_RS_DEPTH: BU_RS_DEPTH,
             BU_SPILL_SKIP: BU_SPILL_SKIP,
+            BU_EX_RR_ARBITER: BU_EX_RR_ARBITER,
+            BU_CDB_RR_ARBITER: BU_CDB_RR_ARBITER,
+            BB_COMMIT_EN: BB_COMMIT_EN,
+            BB_MERGE_MODE: BB_MERGE_MODE,
+            BB_DEPTH: BB_DEPTH,
+            BB_MAX_INSTR: BB_MAX_INSTR,
+            BB_MAX_STORES: BB_MAX_STORES,
+            BB_DMEM_BASE: DMEM_BASE_ADDR,
+            BB_DMEM_SIZE: (MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_AXI_SIM)) ? 0 : DMEM_SIZE_BYTES,
+            BB_LEGACY_MEM: MEMORY_BACKEND == int'(tb_config_pkg::MEM_BACKEND_LEGACY),
+            BB_SERIAL_ADDR: SERIAL_ADDR,
+            BB_EXIT_ADDR: EXIT_ADDR,
+            PHYS_REGS: PHYS_REGS,
+            CHECKPOINT_DEPTH: CHECKPOINT_DEPTH,
             ROB_DEPTH: ROB_DEPTH,
             COMMIT_SPILL_SKIP: COMMIT_SPILL_SKIP,
             BPU_INIT_C2B: 2'(BPU_INIT_C2B),
@@ -219,6 +248,17 @@ module recovery_tb #(
     $fwrite(fd, "\n");
   end
   task automatic sample (input string phase);
+    len5_pkg::except_code_t commit_code;
+    logic rob_exception, head_exception;
+
+    // Ordinary completions reuse the code field for FP flags.
+    commit_code = `CS.comm_reg_data.data.result.exception_or_redirect ?
+        `CS.comm_reg_data.data.result.payload.except_code : len5_pkg::E_UNKNOWN;
+    rob_exception = `CS.rob_reg_head_entry.result.exception_or_redirect &&
+        `CS.rob_reg_head_entry.result.payload.except_code != len5_pkg::E_MISPREDICTION;
+    head_exception = `ROB.data[`ROB.head_idx].result.exception_or_redirect &&
+        `ROB.data[`ROB.head_idx].result.payload.except_code != len5_pkg::E_MISPREDICTION;
+
     $fwrite(
         fd,
         "%s,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h,%h",
@@ -228,15 +268,15 @@ module recovery_tb #(
         `BU.u_branch_cu.curr_state, `DP.unused_be_fe_call_confirm, `DP.unused_be_fe_ret_confirm,
         `DP.be_fe_res.pc, `DP.unused_be_fe_link_addr, `DP.be_fe_mis_flush, `DP.be_fe_except_flush,
         `BU.flush_i, `DP.be_fe_except_raised, `DP.be_fe_except_pc, `CS.comm_reg_valid,
-        `CS.comm_reg_data.data.instr_pc, `BE.comm_intrf_valid,
-        `CS.comm_reg_data.data.result.except_raised, `CS.comm_reg_data.data.result.except_code,
+        `CS.comm_reg_data.data.instr_pc, `BE.retire_write && !`BE.retire_fp,
+        `CS.retire_except, commit_code,
         (`CS.rob_reg_valid && `CS.reg_rob_ready), `CS.rob_reg_head_entry.instr_pc,
-        `CS.rob_reg_head_entry.result.except_raised, `ROB.data[`ROB.head_idx].instr_pc,
-        `ROB.data[`ROB.head_idx].res_ready, `ROB.data[`ROB.head_idx].except_raised,
+        rob_exception, `ROB.data[`ROB.head_idx].instr_pc,
+        `ROB.data[`ROB.head_idx].res_ready, head_exception,
         `EJU.instr_valid_i, `EJU.issue_ready_i, `EJU.final_taken, `EJU.candidate_target,
         `RAS.accept_i && `RAS.action_i[0], `RAS.accept_i && `RAS.action_i[1],
-        `RAS.valid_o, `BE.confirmed_ras.top_valid, `RAS.top_o,
-        `RAS.top_o, `BE.confirmed_ras.top, 0, 0, 0, 0, 0, 0);
+        `RAS.valid_o, `CS.gen_ras.confirmed_q.top_valid, `RAS.top_o,
+        `RAS.top_o, `CS.gen_ras.confirmed_q.top, 0, 0, 0, 0, 0, 0);
     for (int k = 0; k < Len5Cfg.ROB_DEPTH; k++)
       $fwrite(fd, ",%h,%h", `ROB.data_valid[k], `ROB.data[k].instr_pc);
     $fwrite(fd, "\n");
