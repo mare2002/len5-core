@@ -187,6 +187,9 @@ module ex_request_selector_case #(
     pending[N-1] = 1;
     cycle(pending, '1);
     assert (sampled_accept == pending) else $fatal(1, "stale assignment after flush");
+    // A flush cancels even a ready grant without steering the data mux to slot zero.
+    cycle(pending, '1, 1);
+    assert (sampled_served[0] == IdxLen'(N-1)) else $fatal(1, "flush changed the selected index");
     clear();
     cycle('1, '0);
     @(negedge clk);

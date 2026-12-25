@@ -60,7 +60,7 @@ def validate_source(source):
     if not (source / 'configure').is_file():
         raise RuntimeError('Local Spike source is missing: ' + str(source) +
                            '. Restore sw/vendor/riscv-isa-sim or explicitly run '
-                           'util/vendor.py -U sw/vendor/riscv-isa-sim.vendor.hjson.')
+                           'rtl/vendor/x-heep/util/vendor.py -U sw/vendor/riscv-isa-sim.vendor.hjson.')
     if (source / '.git').exists():
         revision = subprocess.check_output(
             ['git', '-C', str(source), 'rev-parse', 'HEAD'], text=True).strip()
@@ -68,7 +68,7 @@ def validate_source(source):
         lock = source.with_name(source.name + '.lock.hjson')
         if not lock.is_file():
             raise RuntimeError('Vendored Spike requires its adjacent .lock.hjson: ' + str(lock))
-        # util/vendor.py's lock has one upstream revision. Accept its HJSON
+        # rtl/vendor/x-heep/util/vendor.py's lock has one upstream revision. Accept its HJSON
         # spelling and ordinary JSON without a build-time HJSON dependency.
         match = re.search(r'"?rev"?\s*:\s*"?([0-9a-f]{40})\b', lock.read_text())
         revision = match.group(1) if match else None

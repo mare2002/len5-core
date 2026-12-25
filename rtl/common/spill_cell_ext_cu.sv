@@ -125,21 +125,21 @@ module spill_cell_ext_cu (
     case (curr_state)
       RESET:   ;  // use default values
       NO_DATA: begin
-        ready_o = !flush_i;  // new data can be accepted
+        ready_o = 1'b1;  // new data can be accepted
         valid_o = 1'b0;  // no valid data in A or B
         a_en_o  = valid_i;  // save incoming data in A
         b_en_o  = 1'b0;  // use A instead
         b_sel_o = 1'b0;
       end
       A_FULL: begin
-        ready_o = !flush_i;  // new data can be accepted
+        ready_o = 1'b1;  // new data can be accepted
         valid_o = 1'b1;  // valid data in A
         a_en_o  = 1'b0;  // keep old data in A
         b_en_o  = valid_i;  // store new data in B
         b_sel_o = 1'b0;  // select data in A
       end
       B_FULL: begin
-        ready_o = !flush_i;  // new data can be accepted
+        ready_o = 1'b1;  // new data can be accepted
         valid_o = 1'b1;  // valid data in B
         a_en_o  = valid_i;  // store new data in A
         b_en_o  = 1'b0;  // keep old data in B

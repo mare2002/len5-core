@@ -762,14 +762,8 @@ module arith_rs_fpu #(
   generate
     if (NUM_UNITS == 1) begin : gen_single_unit_match
       // Present valid independently of operation-dependent unit readiness.
-      always_comb begin : request_mux
-        ex_valid = '0;
-        ex_idx   = '0;
-        if (selected_valid[0] && !flush_i) begin
-          ex_valid[0] = 1'b1;
-          ex_idx[0]   = selected_idx[0];
-        end
-      end
+      assign ex_valid[0]          = selected_valid[0] && !flush_i;
+      assign ex_idx               = selected_idx;
       assign selected_accepted[0] = ex_accepted[0];
     end else begin : gen_multi_unit_match
       logic [NUM_UNITS-1:0]                ex_ready;
@@ -803,7 +797,7 @@ module arith_rs_fpu #(
         always_comb begin : request_index_mux
           ex_idx[u] = '0;
           for (int k = 0; k < NUM_UNITS; k++) begin
-            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k] && selected_valid[k]}};
+            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k]}};
           end
         end
       end
@@ -834,7 +828,7 @@ module arith_rs_fpu #(
         .clk_i   (clk_i),
         .rst_ni  (rst_ni),
         .flush_i (flush_i),
-        .valid_i (ready_ex & {DEPTH{!flush_i}}),
+        .valid_i (ready_ex),
         .ready_o (),
         .valid_o (selected_valid[0]),
         .ready_i (selected_accepted[0]),

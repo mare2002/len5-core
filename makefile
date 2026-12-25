@@ -35,10 +35,10 @@ LEN5_CONFIG_VARS := NUM_CDB CDB_ROW0 CDB_ROW1 CDB_ROW2 CDB_ROW3 CDB_ROW4 CDB_ROW
 	LEN5_F_EN LEN5_D_EN LEN5_C_EN LEN5_A_EN LEN5_STORE_LOAD_FWD_EN MAX_EU_N \
 	ONLY_DOUBLEWORD_MEM_ACCESSES LEN5_CSR_HPMCOUNTERS_EN MMAP_MASK BPU_HLEN BPU_BTB_BITS \
 	RAS_DEPTH FETCH_MEMIF_FIFO_DEPTH FETCH_MEM_DRAIN_ON_FLUSH LOAD_BUFFER_DRAIN_ON_FLUSH \
-	FETCH_REQ_SPILL_SKIP FETCH_ANS_SPILL_SKIP IQ_DEPTH LDBUFF_DEPTH STBUFF_DEPTH LSU_SPILL_SKIP \
+	FETCH_REQ_SPILL_SKIP FETCH_ANS_SPILL_SKIP IQ_DEPTH LDBUFF_DEPTH STBUFF_DEPTH LSU_SPILL_SKIP LDBUFF_PIPE_DEP_EN \
 	ALU_NUM_UNITS ALU_RS_DEPTH ALU_SPILL_SKIP ALU_RR_ARBITER MULT_NUM_UNITS MULT_RS_DEPTH LEN5_MULT_SERIAL MULT_PIPE_DEPTH \
 	MULT_RR_ARBITER DIV_NUM_UNITS DIV_RS_DEPTH DIV_RR_ARBITER FPU_NUM_UNITS FPU_RS_DEPTH FPU_RR_ARBITER FPU_PIPE_DEPTH \
-	FPU_SPILL_SKIP BU_RS_DEPTH BU_SPILL_SKIP BU_EX_RR_ARBITER BU_CDB_RR_ARBITER BB_COMMIT_EN BB_MERGE_MODE BB_DEPTH BB_MAX_INSTR BB_MAX_STORES \
+	FPU_PIPE_CONFIG FPU_SPILL_SKIP BU_RS_DEPTH BU_SPILL_SKIP BU_EX_RR_ARBITER BU_CDB_RR_ARBITER BB_COMMIT_EN BB_MERGE_MODE BB_DEPTH BB_MAX_INSTR BB_MAX_STORES \
 	PHYS_REGS CHECKPOINT_DEPTH ROB_DEPTH COMMIT_SPILL_SKIP BPU_INIT_C2B
 LEN5_CONFIG_VARS += BP_L0_EN BP_L0_ENTRIES BP_L0_TAG_BITS BP_L0_OFFSET_BITS BP_L1_EN BP_L1_SETS BP_L1_WAYS BP_L1_TAG_BITS BP_L1_OFFSET_BITS \
     BP_EBTB_ENTRIES BP_DIR_PRED BP_HISTORY_BITS BP_HISTORY_CAPACITY BP_DIR_ROWS BP_DIR_CTR_BITS BP_TAGE_N \
@@ -100,6 +100,10 @@ BUILD_INPUTS := makefile scripts/sim/config-args.sh $(SIM_CORE_FILES) $(SIM_HDL_
 DEBUG_LIBS := $(wildcard $(abspath $(SPIKE_BUILD))/libriscv.a \
 	$(abspath $(SPIKE_BUILD))/libdisasm.a $(abspath $(SPIKE_BUILD))/libsoftfloat.a \
 	$(abspath $(SPIKE_BUILD))/libfesvr.a)
+
+# Vendored IPs
+VENDOR_FILES	:= $(shell find rtl/vendor sw/vendor -maxdepth 1 -type f -name "*.vendor.hjson" -print)
+VENDOR_LOCKS	:= $(subst .vendor.hjson,.lock.hjson,$(VENDOR_FILES))
 
 #######################
 # ----- TARGETS ----- #
@@ -418,14 +422,21 @@ check-pc-gen-framework: pc-gen-build
 # Updated Vendored Files
 # ----------------------
 .PHONY: vendor-update
-vendor-update:
-	@echo "Updating vendored IPs..."
-	find rtl/vendor -type f -name "*.vendor.hjson" -exec ./util/vendor.py -vU {} \;
+vendor-update: $(VENDOR_LOCKS)
+	@echo "Checking vendored dependency revisions..."
+	python3 rtl/vendor/x-heep/util/check-vendor.py
 
-# Explicit maintenance operation; ordinary builds never access the network.
+%.lock.hjson: %.vendor.hjson
+	@echo "Updating IP $<..."
+	python3 rtl/vendor/x-heep/util/vendor.py -vU $<
+
 .PHONY: vendor-update-spike
 vendor-update-spike:
-	python3 util/vendor.py -vU sw/vendor/riscv-isa-sim.vendor.hjson
+	python3 rtl/vendor/x-heep/util/vendor.py -vU sw/vendor/riscv-isa-sim.vendor.hjson
+
+.PHONY: vendor-clean
+vendor-clean:
+	$(RM) $(VENDOR_LOCKS)
 
 # Utilities
 # ---------
@@ -479,6 +490,7 @@ clean-app:
 	@echo "SIM_HDL_FILES: $(SIM_HDL_FILES)"
 	@echo "SIM_CPP_FILES: $(SIM_CPP_FILES)"
 	@echo "TESTS: $(TESTS)"
+	@echo "VENDOR_FILES: $(VENDOR_FILES)"
 
 # Export variables for software linker script
 # -------------------------------------------

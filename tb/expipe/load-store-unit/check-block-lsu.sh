@@ -15,14 +15,14 @@ sources=(
   rtl/expipe/load-store-unit/store_buffer.sv rtl/expipe/load-store-unit/load_store_unit.sv
   tb/expipe/load-store-unit/lsu_block_tb.sv
 )
-for spec in 0:1 1:1 0:2 1:2; do
-  IFS=: read -r fifo channels <<< "$spec"
-  case_dir="$test_build_dir/fifo$fifo-cdb$channels"
+for spec in 0:1:0 1:1:0 0:2:0 1:2:0 0:2:1 1:2:1; do
+  IFS=: read -r fifo channels pipe_dep <<< "$spec"
+  case_dir="$test_build_dir/fifo$fifo-cdb$channels-pipe$pipe_dep"
   mkdir -p "$case_dir"
   args=(--timing --assert --top-module lsu_block_tb +incdir+rtl/packages
     -Wall -Wno-UNUSEDSIGNAL -Wno-UNUSEDPARAM -Wno-PINCONNECTEMPTY -Wno-TIMESCALEMOD
     -Wno-BLKSEQ -Wno-SYNCASYNCNET -Wno-PROCASSINIT
-    "-GFIFO=$fifo" "-GSPILL=$((1-fifo))" "-GNUM_CDB=$channels" "${sources[@]}")
+    "-GFIFO=$fifo" "-GSPILL=$((1-fifo))" "-GNUM_CDB=$channels" "-GPIPE_DEP=$pipe_dep" "${sources[@]}")
   if ! timeout -k 5s 180s "${VERILATOR:-verilator}" --binary -j "${JOBS:-2}" --Mdir "$case_dir" \
       -MAKEFLAGS "OBJCACHE= CXX=${CXX:-/usr/bin/g++} OPT_FAST=-O0 OPT_GLOBAL=-O0" "${args[@]}" > "$case_dir/build.log" 2>&1; then
     tail -60 "$case_dir/build.log"; exit 1

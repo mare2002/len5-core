@@ -632,7 +632,7 @@ module arith_rs #(
   generate
     if (NUM_UNITS == 1) begin : gen_single_unit_match
       // Present valid independently of operation-dependent unit readiness.
-      assign ex_valid             = selected_valid;
+      assign ex_valid[0]          = selected_valid[0] && !flush_i;
       assign ex_idx               = selected_idx;
       assign selected_accepted[0] = ex_accepted[0];
     end else begin : gen_multi_unit_match
@@ -672,7 +672,7 @@ module arith_rs #(
         always_comb begin : request_index_mux
           ex_idx[u] = '0;
           for (int k = 0; k < NUM_UNITS; k++) begin
-            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k] && selected_valid[k]}};
+            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k]}};
           end
         end
       end
@@ -703,7 +703,7 @@ module arith_rs #(
         .clk_i   (clk_i),
         .rst_ni  (rst_ni),
         .flush_i (flush_i),
-        .valid_i (ready_ex & {DEPTH{!flush_i}}),
+        .valid_i (ready_ex),
         .ready_o (),
         .valid_o (selected_valid[0]),
         .ready_i (selected_accepted[0]),

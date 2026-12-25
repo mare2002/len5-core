@@ -180,7 +180,7 @@ module load_store_unit #(
     if (k < WIDTH) begin : gen_active
       assign fifo_push[k]       = issue_valid_i[k];
       assign fifo_payload_in[k] = {issue_eu_ctl_i[k].lsu, issue_imm_i[k], issue_dest_rob_idx_i[k]};
-      assign issue_ready_o[k]   = fifo_ready[k] && !flush;
+      assign issue_ready_o[k]   = fifo_ready[k];
 
       // Capture a coincident wakeup before either FIFO insertion or bypass.
       for (genvar op = 0; op < 2; op++) begin : gen_operand
@@ -297,7 +297,7 @@ module load_store_unit #(
 
   for (genvar i = 0; i < WIDTH; i++) begin : gen_ready
     assign lane_ready[i] = mapped_ready[LoadBuffer][i] || mapped_ready[StoreBuffer][i];
-    assign fifo_pop_ready[i] = !flush && (&lane_ready[i:0]);
+    assign fifo_pop_ready[i] = &lane_ready[i:0];
 
     // The store rank before this mixed lane selects its exclusive SQ boundary.
     always_comb begin : boundary_mux

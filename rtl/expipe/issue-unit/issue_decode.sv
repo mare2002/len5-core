@@ -63,7 +63,7 @@ module issue_decode #(
   fetch_bundle_t fetch_data, input_data;
   decoded_bundle_t decoded_data, output_data;
   issue_eu_t [Len5Cfg.LEN5_MULTIPLE_ISSUES-1:0] assigned_eu;
-  logic input_valid, input_ready, fetch_ready, output_valid;
+  logic input_valid, input_ready, output_valid;
 
   // Input spill register
   // --------------------
@@ -88,10 +88,10 @@ module issue_decode #(
     .clk_i  (clk_i),
     .rst_ni (rst_ni),
     .flush_i(flush_i),
-    .valid_i(fetch_valid_i && !flush_i),
-    .ready_o(fetch_ready),
+    .valid_i(fetch_valid_i),
+    .ready_o(fetch_ready_o),
     .valid_o(input_valid),
-    .ready_i(input_ready && !flush_i),
+    .ready_i(input_ready),
     .data_i (fetch_data),
     .data_o (input_data)
   );
@@ -242,17 +242,15 @@ module issue_decode #(
     .clk_i  (clk_i),
     .rst_ni (rst_ni),
     .flush_i(flush_i),
-    .valid_i(input_valid && !flush_i),
+    .valid_i(input_valid),
     .ready_o(input_ready),
     .valid_o(output_valid),
-    .ready_i(decoded_ready_i && !flush_i),
+    .ready_i(decoded_ready_i),
     .data_i (decoded_data),
     .data_o (output_data)
   );
 
-  assign fetch_ready_o         = fetch_ready && !flush_i;
-
-  assign decoded_valid_o       = output_valid && !flush_i;
+  assign decoded_valid_o       = output_valid;
   assign decoded_valid_instr_o = output_data.valid;
   assign decoded_instr_o       = output_data.instr;
 endmodule

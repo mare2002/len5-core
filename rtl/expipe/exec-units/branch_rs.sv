@@ -253,7 +253,7 @@ module branch_rs #(
     .valid_o(free_valid)
   );
 
-  assign alloc_ready = free_valid & {IssueWidth{!flush_i}};
+  assign alloc_ready = free_valid;
 
   always_comb begin : insert_demux
     insert      = '0;

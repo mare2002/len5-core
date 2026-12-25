@@ -54,9 +54,10 @@ module issue_cu (
   // ------------
   // CONTROL UNIT
   // ------------
-  assign issue_enable_o    = curr_state == S_RUN && !flush_i && !ex_mis_i;
-  assign issue_special_o   = curr_state == S_ISSUE_SPECIAL && !flush_i && !ex_mis_i;
-  assign issue_stall_pop_o = curr_state == S_STALL_TOKEN && comm_resume_i && !flush_i && !ex_mis_i;
+  // The queue masks all lanes on flush. A new misprediction stops issue one cycle earlier.
+  assign issue_enable_o    = curr_state == S_RUN && !ex_mis_i;
+  assign issue_special_o   = curr_state == S_ISSUE_SPECIAL && !ex_mis_i;
+  assign issue_stall_pop_o = curr_state == S_STALL_TOKEN && comm_resume_i && !ex_mis_i;
   assign mis_flush_o       = curr_state == S_FLUSH;
 
   // Head classification

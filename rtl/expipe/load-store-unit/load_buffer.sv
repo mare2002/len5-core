@@ -112,7 +112,8 @@ module load_buffer #(
     LOAD_S_DEP_WAIT,
     LOAD_S_MEM_WAIT,
     LOAD_S_COMPLETED,
-    LOAD_S_KILLED
+    LOAD_S_KILLED,
+    LOAD_S_MEM_REQ
   } lb_state_t;
 
   // Load instruction data
@@ -163,7 +164,7 @@ module load_buffer #(
   idx_t             held_mem_idx;
 
   // Store dependencies and forwarded values
-  logic [DEPTH-1:0] dep_blocked, forward_valid;
+  logic [DEPTH-1:0] read_allowed, forward_valid;
   logic [DEPTH-1:0][XLEN-1:0] forward_value;
   logic [DEPTH-1:0][2:0] forward_offset;
   logic [SqIdxW-1:0] sq_next_head;
@@ -176,6 +177,7 @@ module load_buffer #(
   // Selected address, memory, and result entries
   idx_t addr_idx, mem_idx, result_idx;
   logic addr_selected, mem_selected, result_selected;
+  logic bypass_forward;
   logic addr_accepted, mem_accepted, result_fire, save_mem;
 
   // Selected and extended load result
@@ -199,8 +201,10 @@ module load_buffer #(
     assign discard[i]           = data[i].block_mode && kill_i[data[i].block_idx] &&
                                   !(curr_state[i] inside {LOAD_S_EMPTY, LOAD_S_KILLED});
     assign addr_candidates[i]   = curr_state[i] == LOAD_S_ADDR_REQ && !discard[i];
-    assign mem_candidates[i]    = curr_state[i] == LOAD_S_DEP_WAIT && !dep_blocked[i] && !replay[i] &&
-                                  !discard[i] && (!hold_mem || held_mem_idx == idx_t'(i));
+    assign mem_candidates[i]    = !discard[i] && (Len5Cfg.LDBUFF_PIPE_DEP_EN ?
+        curr_state[i] == LOAD_S_MEM_REQ :
+        curr_state[i] == LOAD_S_DEP_WAIT && !replay[i] && (read_allowed[i] || forward_valid[i]) &&
+        (!hold_mem || held_mem_idx == idx_t'(i)));
     assign result_candidates[i] = curr_state[i] == LOAD_S_COMPLETED && !discard[i];
   end
 
@@ -226,7 +230,7 @@ module load_buffer #(
     logic [SQ_DEPTH-1:0] older_stores, unresolved_stores, overlapping_stores, can_forward;
     logic [SQ_DEPTH-1:0] wrapped_matches, linear_matches;
     sq_idx_t youngest_idx;
-    logic overlap_valid, unresolved, forward_allowed;
+    logic overlap_valid, unresolved;
     logic wait_for_publication, io_access;
 
     always_comb begin : size_decode
@@ -302,13 +306,12 @@ module load_buffer #(
 
     // A younger partial match must block an older full match; bytes are not merged.
     assign unresolved = |unresolved_stores;
-    assign forward_allowed = !unresolved && overlap_valid && can_forward[youngest_idx];
-    assign forward_valid[l] = forward_allowed;
-    assign dep_blocked[l] = unresolved || (overlap_valid && !forward_allowed);
+    assign read_allowed[l]  = !unresolved && !overlap_valid;
+    assign forward_valid[l] = !unresolved && overlap_valid && can_forward[youngest_idx];
 
     // An unforwardable same-block overlap would wait for its own publication.
     // Replay in order once the dependency is known. Keep I/O non-speculative.
-    assign wait_for_publication = !unresolved && overlap_valid && !forward_allowed &&
+    assign wait_for_publication = !unresolved && overlap_valid && !forward_valid[l] &&
         sq_data_ready_i[youngest_idx] && sq_speculative_i[youngest_idx] &&
         sq_block_i[youngest_idx] == data[l].block_idx;
     assign io_access = |(data[l].imm_addr_value & Len5Cfg.MMAP_MASK);
@@ -347,6 +350,10 @@ module load_buffer #(
     );
   end
 
+  // The native port samples the winner only on grant. In bypass mode
+  // a forwarded load also consumes its arbitration slot.
+  assign bypass_forward = !Len5Cfg.LDBUFF_PIPE_DEP_EN && mem_selected && forward_valid[mem_idx];
+
   if (!Len5Cfg.LDBUFF_RR_ARBITER) begin : gen_mem_prio
     prio_enc #(
       .N  (DEPTH),
@@ -367,7 +374,7 @@ module load_buffer #(
       .valid_i (mem_candidates),
       .ready_o (),
       .valid_o (mem_selected),
-      .ready_i (mem_accepted || (mem_selected && forward_valid[mem_idx])),
+      .ready_i (mem_accepted || bypass_forward),
       .served_o(mem_idx)
     );
   end
@@ -420,10 +427,10 @@ module load_buffer #(
     );
   end
 
-  // A newly resolved older load must not replace a stalled read request.
+  // Only bypass mode locks an ungranted read. MEM_REQ entries can compete again until acceptance.
   always_ff @(posedge clk_i or negedge rst_ni) begin : hold_mem_selection
     if (!rst_ni || flush_i) hold_mem <= 1'b0;
-    else hold_mem <= mem_valid_o && !mem_ready_i;
+    else hold_mem <= !Len5Cfg.LDBUFF_PIPE_DEP_EN && mem_valid_o && !mem_ready_i;
   end
 
   always_ff @(posedge clk_i) begin : hold_mem_index
@@ -443,7 +450,7 @@ module load_buffer #(
   assign addr_accepted = adder_valid_o && adder_ready_i;
 
   // Memory_system
-  assign mem_valid_o   = mem_selected && !forward_valid[mem_idx] && (!flush_i || Len5Cfg.LOAD_BUFFER_DRAIN_ON_FLUSH);
+  assign mem_valid_o   = mem_selected && !bypass_forward && (!flush_i || Len5Cfg.LOAD_BUFFER_DRAIN_ON_FLUSH);
   assign mem_ready_o   = 1'b1;
   assign mem_we_o      = 1'b0;
   assign mem_addr_o    = Len5Cfg.ONLY_DOUBLEWORD_MEM_ACCESSES ? {data[mem_idx].imm_addr_value[XLEN-1:3], 3'b000} : data[mem_idx].imm_addr_value;
@@ -552,18 +559,30 @@ module load_buffer #(
             end
           end
         end
-        LOAD_S_DEP_WAIT: begin  // Forward or request memory, including an immediate response
+        LOAD_S_DEP_WAIT: begin
+          // Replay takes priority over speculative reads, including disjoint I/O.
           if (replay[i]) begin
             lb_op[i]      = LOAD_OP_REPLAY;
             next_state[i] = LOAD_S_COMPLETED;
-          end else if (mem_accepted && mem_idx == idx_t'(i) && save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)) begin
-            lb_op[i]      = LOAD_OP_SAVE_MEM;
-            next_state[i] = LOAD_S_COMPLETED;
-          end else if (mem_accepted && mem_idx == idx_t'(i)) begin
-            next_state[i] = LOAD_S_MEM_WAIT;
-          end else if (mem_selected && mem_idx == idx_t'(i) && forward_valid[i]) begin
+          end else if (Len5Cfg.LDBUFF_PIPE_DEP_EN && read_allowed[i]) begin
+            // The known disjoint prefix of older stores can only shrink.
+            next_state[i] = LOAD_S_MEM_REQ;
+          end else if (forward_valid[i] && (Len5Cfg.LDBUFF_PIPE_DEP_EN || (mem_selected && mem_idx == idx_t'(i)))) begin
             lb_op[i]      = LOAD_OP_SAVE_FORWARD;
             next_state[i] = LOAD_S_COMPLETED;
+          end else if (!Len5Cfg.LDBUFF_PIPE_DEP_EN && mem_accepted && mem_idx == idx_t'(i)) begin
+            if (save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)) begin
+              lb_op[i]      = LOAD_OP_SAVE_MEM;
+              next_state[i] = LOAD_S_COMPLETED;
+            end else next_state[i] = LOAD_S_MEM_WAIT;
+          end
+        end
+        LOAD_S_MEM_REQ: begin
+          if (mem_accepted && mem_idx == idx_t'(i)) begin
+            if (save_mem && mem_tag_i == Len5Cfg.BUFF_IDX_LEN'(i)) begin
+              lb_op[i]      = LOAD_OP_SAVE_MEM;
+              next_state[i] = LOAD_S_COMPLETED;
+            end else next_state[i] = LOAD_S_MEM_WAIT;
           end
         end
         LOAD_S_MEM_WAIT: begin  // Save memory data or exception

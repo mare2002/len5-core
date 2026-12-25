@@ -1,7 +1,7 @@
 # Spike reference dependency
 
 `riscv-isa-sim/` is an unmodified import of Spike v1.1.0, revision
-`530af85d83781a3dae31a4ace84a573ec255fefa`, using `util/vendor.py` and the adjacent
+`530af85d83781a3dae31a4ace84a573ec255fefa`, using `rtl/vendor/x-heep/util/vendor.py` and the adjacent
 `.vendor.hjson` / `.lock.hjson` files. Upstream license files are preserved.
 `.github` and Git metadata are excluded, like the other vendor imports.
 

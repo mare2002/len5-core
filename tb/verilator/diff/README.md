@@ -109,7 +109,7 @@ Vendoring is an explicit maintenance operation, separate from building:
 
 ```sh
 make vendor-update-spike
-# Equivalent: python3 util/vendor.py -U sw/vendor/riscv-isa-sim.vendor.hjson
+# Equivalent: python3 rtl/vendor/x-heep/util/vendor.py -U sw/vendor/riscv-isa-sim.vendor.hjson
 ```
 
 This operation accesses upstream. The descriptor remains pinned to v1.1.0;

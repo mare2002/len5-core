@@ -13,7 +13,8 @@ module lsu_redesign_tb #(
   parameter bit ALIGNED_READ = 0,
   parameter bit SPILL = 1,
   parameter bit DRAIN = 1,
-  parameter bit ADDR_RR = 0
+  parameter bit ADDR_RR = 0,
+  parameter bit PIPE_DEP = 0
 );
   import len5_config_pkg::*;
   import len5_pkg::*;
@@ -34,6 +35,7 @@ module lsu_redesign_tb #(
     cfg.LOAD_BUFFER_DRAIN_ON_FLUSH   = DRAIN;
     cfg.LSU_SPILL_SKIP               = SPILL;
     cfg.LDBUFF_RR_ARBITER            = ADDR_RR;
+    cfg.LDBUFF_PIPE_DEP_EN           = PIPE_DEP;
     return build_config(cfg);
   endfunction
   localparam len5_cfg Cfg = configuration();
@@ -91,10 +93,13 @@ module lsu_redesign_tb #(
   except_code_t        expected_code [64];
   int                  store_order   [ $];
   int                  chosen;
-  bit previous_load_stall, previous_store_stall, previous_result_stall, previous_store_result_stall;
-  logic [63:0] previous_load_addr, previous_store_addr, previous_store_data;
-  logic [7:0] previous_load_be, previous_store_be;
-  tag_t previous_load_tag, previous_store_tag;
+  bit [Tags-1:0] ungranted;
+  logic [63:0] offered_addr[Tags];
+  logic [7:0] offered_be[Tags];
+  bit previous_store_stall, previous_result_stall, previous_store_result_stall;
+  logic [63:0] previous_store_addr, previous_store_data;
+  logic [7:0] previous_store_be;
+  tag_t previous_store_tag;
   result_t previous_result, previous_store_result;
 
   // Independent, non-wrapping store positions model each load's older prefix.
@@ -313,12 +318,13 @@ module lsu_redesign_tb #(
         expected_valid[t] = 0;
         seen[t]           = 0;
       end
-      previous_load_stall         = 0;
+      ungranted                   = '0;
       previous_store_stall        = 0;
       previous_result_stall       = 0;
       previous_store_result_stall = 0;
     end else begin
       if (flush) begin
+        ungranted = '0;
         foreach (expected_valid[t]) expected_valid[t] = 0;
         store_order.delete();
       end
@@ -390,9 +396,22 @@ module lsu_redesign_tb #(
           assert (store_order.size() > 0 && store_order.pop_front() == int'(store_result.rob_idx))
           else $fatal(1, "store completion reordered");
         end
-        if (previous_load_stall)
-          assert (load_req && {load_addr,load_be,load_tag} == {previous_load_addr,previous_load_be,previous_load_tag})
-          else $fatal(1, "unstable read request");
+        // Pipelined arbitration may change the tag before grant. Each displaced load
+        // must stay eligible and retain its own address and byte enables.
+        assert ((ungranted & ~Tags'(dut.u_load_buffer.mem_candidates)) == '0)
+        else $fatal(1, "ungranted load left arbitration");
+        if (|ungranted) begin
+          assert (load_req) else $fatal(1, "pending read withdrawn");
+          if (!PIPE_DEP) assert (ungranted[load_tag]) else $fatal(1, "stalled read tag changed");
+        end
+        if (load_req) begin
+          if (ungranted[load_tag])
+            assert ({load_addr,load_be} == {offered_addr[load_tag],offered_be[load_tag]})
+            else $fatal(1, "read payload changed for tag %0d", load_tag);
+          ungranted[load_tag]    = !load_ready;
+          offered_addr[load_tag] = load_addr;
+          offered_be[load_tag]   = load_be;
+        end
         if (previous_store_stall)
           assert (store_req && {store_addr,store_wdata,store_be,store_tag} == {previous_store_addr,previous_store_data,previous_store_be,previous_store_tag})
           else $fatal(1, "unstable write request");
@@ -405,10 +424,6 @@ module lsu_redesign_tb #(
         else $fatal(1, "unstable store result");
       previous_store_result_stall = !flush && store_result_valid && !store_result_ready;
       previous_store_result       = store_result;
-      previous_load_stall         = !flush && load_req && !load_ready;
-      previous_load_addr          = load_addr;
-      previous_load_be            = load_be;
-      previous_load_tag           = load_tag;
       previous_store_stall        = !flush && store_req && !store_ready;
       previous_store_addr         = store_addr;
       previous_store_data         = store_wdata;
@@ -767,6 +782,118 @@ module lsu_redesign_tb #(
     issue(0, 1, 0, 64'h0706050403020100, L_DOUBLEWORD, 0);
     broadcast_valid = 0;
     await_result(1);
+
+    // Resolve the last unknown older address to a disjoint word. The request
+    // must appear exactly one cycle later with the dependency stage enabled.
+    reset_dut();
+    permission = 0;
+    issue(1, 1, 0, 'h55, L_DOUBLEWORD, 0);
+    issue(0, 2, 'h1008, reference_load(8, L_DOUBLEWORD));
+    cycles(8);
+    assert (!load_req && reads == 0) else $fatal(1, "read passed an unknown store address");
+    wake(60, 'h1000);
+    cycles(SPILL ? 1 : 2);
+    assert (dut.sq_addr_ready[0] && reads == 0 && load_req == !PIPE_DEP)
+    else $fatal(1, "wrong read timing after store address resolution");
+    if (PIPE_DEP) cycles(1);
+    assert (load_req && load_addr == 'h1008 && load_be == 'hff)
+    else $fatal(1, "missing disjoint read");
+    await_result(2);
+    assert (reads == 1) else $fatal(1, "disjoint read issued more than once");
+    permission = 1;
+    drain();
+
+    // Resolve two loads together. A later arrival can win fixed priority,
+    // but round-robin must finish the original round first.
+    if (PIPE_DEP && LD >= 3) begin
+      reset_dut();
+      permission = 0;
+      load_ready = 0;
+      lane(0, 1, 1, 0, 'h55, L_DOUBLEWORD, 0);
+      rs1[0].rob_idx = rob_idx_t'(59);
+      send_bundle();
+      issue(0, 2, 0, reference_load(8, L_DOUBLEWORD), L_DOUBLEWORD, 0);
+      issue(0, 3, 'h1010, reference_load(16, L_DOUBLEWORD));
+      issue(0, 4, 'h1018, reference_load(24, L_DOUBLEWORD));
+      if (FWD && LD >= 4) issue(0, 5, 'h1000, 'h55);
+      if (FWD && LD >= 5) issue(0, 6, 'h1000, 'h55);
+      cycles(8);
+      assert (!load_req) else $fatal(1, "read passed unresolved store");
+      wake(59, 'h1000);
+      cycles(SPILL ? 1 : 2);
+      assert (!load_req && dut.sq_addr_ready[0]) else $fatal(1, "read bypassed MEM_REQ");
+      cycles(1);
+      assert (dut.u_load_buffer.mem_candidates == LD'(6) && load_req && load_tag == 1)
+      else $fatal(1, "disjoint loads did not enter MEM_REQ together");
+      if (FWD && LD >= 5) begin
+        assert ($countones(dut.u_load_buffer.result_candidates) == 2)
+        else $fatal(1, "matching loads did not forward together");
+        await_result(6);
+      end
+      if (FWD && LD >= 4) await_result(5);
+      // Only the grant to slot one starts a round with slot two pending.
+      load_ready = 1;
+      cycles(1);
+      load_ready = 0;
+      assert (reads == 1 && pending[1] && load_req && load_tag == tag_t'(2))
+      else $fatal(1, "first grant skipped a candidate");
+      wake(60, 'h1008);
+      cycles(5);
+      assert (dut.u_load_buffer.mem_candidates == LD'(5) && reads == 1 && load_req && load_tag == tag_t'(ADDR_RR ? 2 : 0))
+      else $fatal(1, "incorrect priority for late arrival during a stall");
+      load_ready = 1;
+      cycles(1);
+      assert (reads == 2 && load_req && load_tag == tag_t'(ADDR_RR ? 0 : 2))
+      else $fatal(1, "remaining candidate was skipped");
+      cycles(1);
+      assert (reads == 3 && !load_req) else $fatal(1, "duplicate read after arbitration");
+      permission = 1;
+      drain();
+    end
+
+    // Before the first grant both arbiters can replace slot one with slot zero.
+    if (PIPE_DEP && LD >= 2) begin
+      reset_dut();
+      load_ready = 0;
+      issue(0, 1, 0, reference_load(16, L_BYTE_U), L_BYTE_U, 0);
+      issue(0, 2, 'h1008, reference_load(8, L_DOUBLEWORD));
+      cycles(8);
+      assert (load_req && load_tag == 1 && load_addr == 'h1008 && load_be == 'hff) else $fatal(1, "missing stalled read");
+      wake(60, 'h1010);
+      cycles(5);
+      assert (dut.u_load_buffer.mem_candidates == LD'(3) && reads == 0 && load_req &&
+              load_tag == 0 && load_addr == 'h1010 && load_be == 'h01)
+      else $fatal(1, "higher-priority byte load did not replace the ungranted read");
+      load_ready = 1;
+      cycles(1);
+      assert (reads == 1 && pending[0] && !pending[1] && load_req &&
+              load_tag == 1 && load_addr == 'h1008 && load_be == 'hff)
+      else $fatal(1, "displaced read did not return intact after grant");
+      drain();
+      assert (reads == 2) else $fatal(1, "incorrect number of reads after stall");
+
+      // Flush tag zero in MEM_WAIT and tag one still stalled in MEM_REQ.
+      reset_dut();
+      release_reads = 0;
+      issue(0, 1, 'h1000, reference_load(0, L_DOUBLEWORD));
+      cycles(8);
+      load_ready = 0;
+      issue(0, 2, 'h1008, reference_load(8, L_DOUBLEWORD));
+      cycles(8);
+      assert (reads == 1 && pending[0] && load_req && load_tag == 1)
+      else $fatal(1, "expected one outstanding and one stalled read");
+      pipeline_flush();
+      assert (!load_req) else $fatal(1, "flush retained a stalled request");
+      issue(0, 3, 'h1010, reference_load(16, L_DOUBLEWORD));
+      cycles(8);
+      assert (load_req && load_tag == tag_t'(DRAIN) && load_addr == 'h1010)
+      else $fatal(1, "wrong tag reused after flushing a stalled request");
+      load_ready = 1;
+      release_reads = 1;
+      drain();
+      assert (reads == 2 && seen[3] && !seen[1] && !seen[2])
+      else $fatal(1, "incorrect read completion after flush");
+    end
 
     // Ready loads pass unresolved older loads; stalled CDB selection is stable.
     if (LD >= 2) begin
@@ -1138,8 +1265,8 @@ module lsu_redesign_tb #(
     $write("PASS LSU IW=%0d LSU_WIDTH=%0d LB_WIDTH=%0d SB_WIDTH=%0d LQ=%0d SQ=%0d ",
            IW, LSU_WIDTH, LB_WIDTH, SB_WIDTH, LD, SD);
     $display(
-        "fifo=%0d fwd=%0d aligned=%0d spill=%0d drain=%0d seed=%0d reads=%0d writes=%0d multi=%0d reordered=%0d",
-        FIFO, FWD, ALIGNED_READ, SPILL, DRAIN, random_seed, before_reads,
+        "fifo=%0d fwd=%0d aligned=%0d spill=%0d drain=%0d pipe_dep=%0d seed=%0d reads=%0d writes=%0d multi=%0d reordered=%0d",
+        FIFO, FWD, ALIGNED_READ, SPILL, DRAIN, PIPE_DEP, random_seed, before_reads,
         before_writes, multi_accepts + directed_multi, reordered + directed_reordered);
     $finish;
   end

@@ -6,6 +6,7 @@
 module lsu_block_tb #(
   parameter bit FIFO = 0,
   parameter bit SPILL = 1,
+  parameter bit PIPE_DEP = 0,
   parameter int unsigned NUM_CDB = 1
 );
   import len5_config_pkg::*;
@@ -32,6 +33,7 @@ module lsu_block_tb #(
     cfg.LOAD_BUFFER_DRAIN_ON_FLUSH  = 1;
     cfg.LSU_SPILL_SKIP              = SPILL;
     cfg.LDBUFF_RR_ARBITER           = FIFO;
+    cfg.LDBUFF_PIPE_DEP_EN          = PIPE_DEP;
     cfg.BB_COMMIT_EN                = 1;
     cfg.BB_MAX_STORES               = 2;
     cfg.BB_DEPTH                    = 4;
@@ -414,6 +416,17 @@ module lsu_block_tb #(
     repeat (3) tick();
     assert (!load_result_valid && !store_result_valid) else $fatal(1, "late killed response leaked");
 
+    // A selective kill must cancel a stalled request even when memory becomes ready.
+    load_ready = 0;
+    lane(0, 3, 9, L_DOUBLEWORD, 'h1058);
+    send();
+    while (!load_req) tick();
+    tick();
+    load_ready = 1;
+    redirect(4'b1000);
+    assert (reads == 5 && pending_reads == 0 && !load_req && !load_result_valid && &dut.u_load_buffer.free_slots)
+    else $fatal(1, "killed stalled load accepted or retained its tag");
+
     // A same-block partial overlap cannot wait for its own publication.
     lane(0, 0, 10, S_BYTE, 'h1100, 'hff);
     lane(1, 0, 11, L_WORD, 'h1100);
@@ -575,7 +588,8 @@ module lsu_block_tb #(
       else $fatal(1, "FIFO suffix survived cancellation");
     end
     if (NUM_CDB == 2) check_parallel_wakeup();
-    $display("PASS block LSU fifo=%b spill_skip=%b reads=%0d writes=%0d CDB=%0d", FIFO, SPILL, reads, writes, NUM_CDB);
+    $display("PASS block LSU fifo=%b spill_skip=%b pipe_dep=%b reads=%0d writes=%0d CDB=%0d",
+             FIFO, SPILL, PIPE_DEP, reads, writes, NUM_CDB);
     $finish;
   end
 endmodule

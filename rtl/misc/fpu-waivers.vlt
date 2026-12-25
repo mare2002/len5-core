@@ -9,6 +9,9 @@
 
 `verilator_config
 // FPU waivers
+// Each FPnew pipeline stage takes ready from the next stage. Keep the
+// array elements distinct in Verilator's dependency graph with -fno-dfg.
+split_var -module "fpnew_*" -var "out_pipe_ready"
 // The asynchronous input-buffer reset is also referenced by PULP's clocked
 // rr_arb_tree assertion. Keep the assertion and waive only this FPU reset net.
 lint_off -rule SYNCASYNCNET -file "*/expipe/exec-units/fpu_wrapper.sv" -match "Signal flopped as both synchronous and async: '*.gen_fpu_wrapper*.u_fpu_wrapper.rst_ni'"

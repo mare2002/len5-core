@@ -288,7 +288,7 @@ module branch_training_queue #(
     end
 
     // Each slot matches its ROB index only while waiting for the corresponding event.
-    assign resolve_match[i] = curr_state[i] == BTQ_S_PENDING && !flush_i && branch_writeback_i.valid &&
+    assign resolve_match[i] = curr_state[i] == BTQ_S_PENDING && branch_writeback_i.valid &&
         branch_writeback_i.rob_idx == owner_q[i].rob && (owner_q[i].cfi_class == BTQ_BRANCH || target_aligned);
     assign observe_match[i] = curr_state[i] == BTQ_S_READY &&
         (publishing[i] || (observe_valid_i && observe_rob_i == owner_q[i].rob));
@@ -306,7 +306,7 @@ module branch_training_queue #(
     assert property (@(posedge clk_i) disable iff (!rst_ni)
         insert[i] |-> curr_state[i] == BTQ_S_EMPTY || (pop && head_q == idx_t'(i)));
     assert property (@(posedge clk_i) disable iff (!rst_ni)
-        resolve_match[i] |-> owner_q[i].key == branch_writeback_i.pc[ByteBits+:PcKeyBits]);
+        !flush_i && resolve_match[i] |-> owner_q[i].key == branch_writeback_i.pc[ByteBits+:PcKeyBits]);
     assert property (@(posedge clk_i) disable iff (!rst_ni)
         flush_i && valid[i] && !confirmed[i] && NextIdx != tail_q |-> valid[NextIdx] && !confirmed[NextIdx]);
 `endif
@@ -545,7 +545,7 @@ module branch_training_queue #(
       1'b1 |=> int'(count_q) == $past(int'(count_q) + int'(added_count) - int'(discarded) - int'(pop)));
   assert property (@(posedge clk_i) disable iff (!rst_ni)
       flush_i |=> tail_q == (Depth == 1 ? '0 : idx_t'($past(tail_q) - idx_t'($past(discarded)))));
-  assert property (@(posedge clk_i) disable iff (!rst_ni) $onehot0(resolve_match));
+  assert property (@(posedge clk_i) disable iff (!rst_ni) !flush_i |-> $onehot0(resolve_match));
   assert property (@(posedge clk_i) disable iff (!rst_ni) !bb_i.publish |-> $onehot0(observe_match));
 
   final

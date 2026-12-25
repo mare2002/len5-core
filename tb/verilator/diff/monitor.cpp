@@ -398,10 +398,11 @@ struct Monitor::Impl {
                                    p->get("adder_ans_i", "except_raised"));
                 }
             }
-            // Forwarded loads capture a value without an external response.
-            // Observe that capture before any store can write on the falling edge.
-            const auto load_index = lb_signals.get("mem_idx");
-            if (lb_signals.get("mem_selected") && !lb_signals.get("mem_valid_o")) {
+            // Pipelined dependencies can forward several loads alongside a memory request.
+            // Observe each capture before any store can write on the falling edge.
+            for (unsigned load_index = 0; load_index < constants.at("tb_bare.Len5Cfg.LDBUFF_DEPTH"); ++load_index) {
+                if (lb_signals.get("lb_op", "", load_index) != enum_values.at("LOAD_OP_SAVE_FORWARD"))
+                    continue;
                 auto raw = lb_signals.get("forward_value", "", load_index);
                 auto offset = lb_signals.get("forward_offset", "", load_index);
                 checker.load_capture(load_index, raw >> (8 * offset), false, t);

@@ -154,6 +154,17 @@ module branch_training_queue_tb;
     assert (occupancy == 1 && train == 3'b011 && training.pc == 64'h300);
     tick();
     assert (occupancy == 0 && train == 0);
+
+    // A pending owner is killed even if a writeback with its ROB tag arrives on the flush edge.
+    issue_valid = 2'b01;
+    tick();
+    assert (occupancy == 1);
+    issue_valid = 0;
+    resolve = 1; r_rob = 0; resolve_pc = 64'h400; flush = 1;
+    tick();
+    resolve = 0; flush = 0;
+    assert (occupancy == 0 && train == 0);
+
     // Commit spill can report the old ROB owner while its replacement resolves.
     kind = {CF_JAL, CF_JAL}; rob_idx[0] = 2;
     issue_key[0] = 28'h100;

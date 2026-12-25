@@ -34,8 +34,9 @@ module arith_result #(
     if (OUTPUTS[p]) begin : gen_connected
       localparam int unsigned Group = $countones(OUTPUTS[p:0]) - 1;
 
-      assign ready[Group]   = cdb_ready_i[p];
-      assign cdb_valid_o[p] = valid[Group];
+      // Cancel transfers on flush without gating the entry selection.
+      assign ready[Group]   = cdb_ready_i[p] && !flush_i;
+      assign cdb_valid_o[p] = valid[Group] && !flush_i;
       assign cdb_idx_o[p]   = index[Group];
     end else begin : gen_unused
       logic unused_ready;
@@ -66,7 +67,7 @@ module arith_result #(
     // An offered entry is reserved even if its CDB denies the transfer.
     // Cancellation releases the output immediately for a new selection.
     always_comb begin : requests
-      request = valid_i & {DEPTH{!flush_i}};
+      request = valid_i;
 
       for (int g = 0; g < Groups; g++) begin
         if (held[g]) request[held_idx_q[g]] = 1'b0;
@@ -74,7 +75,7 @@ module arith_result #(
     end
 
     for (genvar g = 0; g < Groups; g++) begin : gen_grant
-      assign held[g] = held_q[g] && valid_i[held_idx_q[g]] && !flush_i;
+      assign held[g] = held_q[g] && valid_i[held_idx_q[g]];
 
       // Assign fresh selections in order of the unlocked local outputs.
       // The current CDB grants have no influence on this assignment.
@@ -88,7 +89,7 @@ module arith_result #(
       assign index[g] = held[g] ? held_idx_q[g] : selected_idx[rank[g]];
 
       always_ff @(posedge clk_i or negedge rst_ni) begin : grant_lock
-        if (!rst_ni) held_q[g] <= 1'b0;
+        if (!rst_ni || flush_i) held_q[g] <= 1'b0;
         else held_q[g] <= valid[g] && !ready[g];
       end
 
@@ -160,9 +161,9 @@ module arith_result #(
 
       for (genvar i = 0; i < DEPTH; i++) begin : gen_request
         if (RESULT_POLICY == RS_STATIC) begin : gen_entry
-          assign request[i] = !flush_i && valid_i[i] && i % Groups == g;
+          assign request[i] = valid_i[i] && i % Groups == g;
         end else begin : gen_unit
-          assign request[i] = !flush_i && valid_i[i] && (Groups == 1 || group_i[i] == GroupBits'(g));
+          assign request[i] = valid_i[i] && (Groups == 1 || group_i[i] == GroupBits'(g));
         end
       end
 

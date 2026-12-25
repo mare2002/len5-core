@@ -376,6 +376,7 @@ package len5_config_pkg;
     int unsigned STBUFF_DEPTH;  // number of entries in the store buffer (positive power of two)
     bit LSU_SPILL_SKIP;  // make address adder fully combinational
     bit LDBUFF_RR_ARBITER;  // round-robin load address selection instead of fixed priority
+    bit LDBUFF_PIPE_DEP_EN;  // register the load dependency decision before requesting memory
 
     // Common data bus
     // ---------------
@@ -413,6 +414,7 @@ package len5_config_pkg;
     int unsigned FPU_RS_DEPTH;
     bit FPU_RR_ARBITER;  // round-robin arbiter for the reservation station
     int unsigned FPU_PIPE_DEPTH;  // pipeline stages
+    int unsigned FPU_PIPE_CONFIG;  // FPnew placement (0 BEFORE, 1 AFTER, 2 INSIDE, 3 DISTRIBUTED)
     bit FPU_SPILL_SKIP;  // skip input registers
 
     // Branch unit
@@ -503,6 +505,7 @@ package len5_config_pkg;
     int unsigned STBUFF_DEPTH;
     bit LSU_SPILL_SKIP;
     bit LDBUFF_RR_ARBITER;
+    bit LDBUFF_PIPE_DEP_EN;
     int unsigned NUM_CDB;
     cdb_rows_t   CDB_ROWS;
     int unsigned ALU_RESULT_POLICY;
@@ -525,6 +528,7 @@ package len5_config_pkg;
     int unsigned FPU_RS_DEPTH;
     bit FPU_RR_ARBITER;
     int unsigned FPU_PIPE_DEPTH;
+    int unsigned FPU_PIPE_CONFIG;
     bit FPU_SPILL_SKIP;
     int unsigned BU_RS_DEPTH;
     bit BU_SPILL_SKIP;
@@ -626,6 +630,7 @@ package len5_config_pkg;
       STBUFF_DEPTH: 32'd16,
       LSU_SPILL_SKIP: 1'b1,
       LDBUFF_RR_ARBITER: 1'b0,
+      LDBUFF_PIPE_DEP_EN: 1'b0,
       NUM_CDB: 32'd1,
       CDB_ROWS: '1,
       ALU_RESULT_POLICY: RESULT_AUTO,
@@ -648,6 +653,7 @@ package len5_config_pkg;
       FPU_RS_DEPTH: 32'd8,
       FPU_RR_ARBITER: 1'b1,
       FPU_PIPE_DEPTH: 32'd4,
+      FPU_PIPE_CONFIG: 32'd0,
       FPU_SPILL_SKIP: 1'b1,
       BU_RS_DEPTH: 32'd4,
       BU_SPILL_SKIP: 1'b1,
@@ -804,6 +810,7 @@ package len5_config_pkg;
     cfg.STBUFF_DEPTH = user_cfg.STBUFF_DEPTH;
     cfg.LSU_SPILL_SKIP = user_cfg.LSU_SPILL_SKIP;
     cfg.LDBUFF_RR_ARBITER = user_cfg.LDBUFF_RR_ARBITER;
+    cfg.LDBUFF_PIPE_DEP_EN = user_cfg.LDBUFF_PIPE_DEP_EN;
 
     // Connected output indices and destination channels can differ.
     // The destination mask population bounds simultaneous transfers.
@@ -853,6 +860,7 @@ package len5_config_pkg;
     cfg.FPU_RS_DEPTH = user_cfg.FPU_RS_DEPTH;
     cfg.FPU_RR_ARBITER = user_cfg.FPU_RR_ARBITER;
     cfg.FPU_PIPE_DEPTH = user_cfg.FPU_PIPE_DEPTH;
+    cfg.FPU_PIPE_CONFIG = user_cfg.FPU_PIPE_CONFIG;
     cfg.FPU_SPILL_SKIP = user_cfg.FPU_SPILL_SKIP;
     cfg.BU_RS_DEPTH = user_cfg.BU_RS_DEPTH;
     cfg.BU_SPILL_SKIP = user_cfg.BU_SPILL_SKIP;
@@ -1100,6 +1108,8 @@ package len5_config_pkg;
       $fatal(1, "DIV_FIFO_DEPTH must be positive power of two");
     if (cfg.FPU_ISSUE_WIDTH < 1 || cfg.FPU_ISSUE_WIDTH > cfg.ISSUE_WIDTH)
       $fatal(1, "FPU_ISSUE_WIDTH must be in 1..ISSUE_WIDTH");
+    if (cfg.FPU_PIPE_CONFIG > 3)
+      $fatal(1, "FPU_PIPE_CONFIG must be in 0..3");
     if (cfg.FPU_USE_FIFO && (cfg.FPU_FIFO_DEPTH == 0 ||
         (cfg.FPU_FIFO_DEPTH & (cfg.FPU_FIFO_DEPTH - 1)) != 0))
       $fatal(1, "FPU_FIFO_DEPTH must be positive power of two");

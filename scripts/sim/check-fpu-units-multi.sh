@@ -4,6 +4,8 @@ set -euo pipefail
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 test_build_dir=${BUILD_DIR:-"$repo_root/build/fpu-units-multi"}
 cd "$repo_root"
+placement=$(FPU_PIPE_CONFIG=${FPU_PIPE_CONFIG:-BEFORE} bash scripts/sim/config-args.sh rtl |
+  sed -n 's/^--FPU_PIPE_CONFIG=//p')
 
 # Reuse the vendored manifests' ordered HDL lists, without FuseSoC setup.
 mapfile -t vendor_sources < <(awk '$1 == "-" && $2 ~ /\.(sv|v)$/ { print "rtl/vendor/" $2 }' \
@@ -43,10 +45,10 @@ for precision in ${PRECISIONS:-1}; do
   for pipeline in ${PIPE_DEPTHS:-4}; do
     for count in ${UNIT_COUNTS:-1 2}; do
       for rr in ${ARBITERS:-0 1}; do
-        case_dir="$test_build_dir/n$count-rr$rr-d$precision-p$pipeline"
+        case_dir="$test_build_dir/n$count-rr$rr-d$precision-p$pipeline-c$placement"
         mkdir -p "$case_dir"
         args=("${common_args[@]}" --top-module fpu_units_multi_tb -GNUM_UNITS="$count" -GRR="$rr"
-          -GDOUBLE_PRECISION="$precision" -GPIPE_DEPTH="$pipeline" "${sources[@]}")
+          -GDOUBLE_PRECISION="$precision" -GPIPE_DEPTH="$pipeline" -GPIPE_CONFIG="$placement" "${sources[@]}")
         if ! timeout -k 5s "${LINT_TIMEOUT:-60}s" "${VERILATOR:-verilator}" \
             --lint-only "${args[@]}" > "$case_dir/lint.log" 2>&1; then
           echo "FAIL FPU lint: $case_dir/lint.log" >&2

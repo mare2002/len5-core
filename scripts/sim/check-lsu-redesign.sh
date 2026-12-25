@@ -14,11 +14,14 @@ sources=(
   rtl/expipe/load-store-unit/store_buffer.sv rtl/expipe/load-store-unit/load_store_unit.sv
   tb/expipe/load-store-unit/lsu_redesign_tb.sv
 )
-# IW:LSU_WIDTH:LQ:SQ:FIFO:FWD:ALIGNED_READ:SPILL:DRAIN[:LB_WIDTH:SB_WIDTH]
+# IW:LSU_WIDTH:LQ:SQ:FIFO:FWD:ALIGNED_READ:SPILL:DRAIN[:LB_WIDTH:SB_WIDTH[:PIPE_DEP]]
 matrix=${LSU_CASES:-"1:1:1:1:0:1:0:1:1 2:2:2:2:0:1:0:0:1 4:4:4:4:0:1:0:1:1 8:8:8:8:0:1:0:0:1 4:4:4:8:0:1:0:0:1 4:4:4:4:1:1:0:0:1 8:4:4:8:1:1:0:1:1 8:4:4:8:0:1:0:1:1 2:2:4:2:0:0:0:1:1 4:4:4:4:0:1:1:0:1 2:2:2:2:0:1:0:1:0 2:2:2:64:0:1:0:1:1 4:4:4:4:0:1:0:1:1:4:1 4:4:4:4:0:1:0:0:1:1:4 8:8:8:8:0:1:0:1:1:2:2 8:8:8:8:1:1:0:0:1:4:2 8:8:8:8:0:1:0:1:1:2:4 8:8:8:8:1:1:0:1:1:1:1"}
+if [[ -z ${LSU_CASES:-} ]]; then
+  matrix+=" 1:1:8:16:0:1:0:1:1:1:1:1 2:2:2:2:1:0:1:0:0:2:2:1"
+fi
 for rr in 0 1; do
   for spec in $matrix; do
-    IFS=: read -r iw width ld sd fifo fwd aligned spill drain lb_width sb_width <<< "$spec"
+    IFS=: read -r iw width ld sd fifo fwd aligned spill drain lb_width sb_width pipe_dep <<< "$spec"
     lb_width=${lb_width:-$width}
     sb_width=${sb_width:-$width}
     case_dir="$test_build_dir/${spec//:/-}-rr$rr"
@@ -28,7 +31,8 @@ for rr in 0 1; do
       -Wno-BLKSEQ -Wno-SYNCASYNCNET -Wno-PROCASSINIT
       "-GIW=$iw" "-GLSU_WIDTH=$width" "-GLB_WIDTH=$lb_width" "-GSB_WIDTH=$sb_width"
       "-GLD=$ld" "-GSD=$sd" "-GFIFO=$fifo" "-GFWD=$fwd"
-      "-GALIGNED_READ=$aligned" "-GSPILL=$spill" "-GDRAIN=$drain" "-GADDR_RR=$rr" "${sources[@]}")
+      "-GALIGNED_READ=$aligned" "-GSPILL=$spill" "-GDRAIN=$drain" "-GADDR_RR=$rr"
+      "-GPIPE_DEP=${pipe_dep:-0}" "${sources[@]}")
     if ! timeout -k 5s 90s "${VERILATOR:-verilator}" --lint-only "${args[@]}" > "$case_dir/lint.log" 2>&1; then
       tail -60 "$case_dir/lint.log"; exit 1
     fi
