@@ -133,7 +133,7 @@ module issue_queue #(
   );
 
   // IQ_DEPTH exceeds the fetch width, so valid lanes always have distinct positions.
-  assign fetch_ready_o = !flush_i && !(|(fetch_valid_instr_i & push_busy));
+  assign fetch_ready_o = !(|(fetch_valid_instr_i & push_busy));
   assign push          = fetch_valid_i && fetch_ready_o;
   assign push_en       = fetch_valid_instr_i & {Len5Cfg.LEN5_MULTIPLE_ISSUES{push}};
 

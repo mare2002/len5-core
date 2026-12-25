@@ -304,8 +304,8 @@ module arith_rs #(
 
   always_comb begin : p_fwd_rs_cdb
     foreach (data[i]) begin
-      fwd_rs1_cdb[i] = cdb_valid_i && !flush_i && cdb_data_i.rob_idx == data[i].rs1_rob_idx;
-      fwd_rs2_cdb[i] = cdb_valid_i && !flush_i && cdb_data_i.rob_idx == data[i].rs2_rob_idx;
+      fwd_rs1_cdb[i] = cdb_valid_i && cdb_data_i.rob_idx == data[i].rs1_rob_idx;
+      fwd_rs2_cdb[i] = cdb_valid_i && cdb_data_i.rob_idx == data[i].rs2_rob_idx;
     end
   end
 
@@ -551,7 +551,7 @@ module arith_rs #(
         always_comb begin : request_index_mux
           ex_idx[u] = '0;
           for (int k = 0; k < NUM_UNITS; k++) begin
-            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k] && selected_valid[k]}};
+            ex_idx[u] |= selected_idx[k] & {RsIdxLen{channel_select[u][k]}};
           end
         end
       end
@@ -594,8 +594,8 @@ module arith_rs #(
         .clk_i   (clk_i),
         .rst_ni  (rst_ni),
         .flush_i (flush_i),
-        .valid_i (ready_cdb & {DEPTH{!flush_i}}),
-        .ready_o (),                               // cdb_ready_i used instead
+        .valid_i (ready_cdb),
+        .ready_o (),  // cdb_ready_i used instead
         .valid_o (cdb_selected_valid),
         .ready_i (cdb_ready_i),
         .served_o(cdb_idx)
@@ -618,7 +618,7 @@ module arith_rs #(
         .enc_o  (cdb_idx),
         .valid_o()
       );
-      assign cdb_selected_valid = curr_state[cdb_idx] == ARITH_S_COMPLETED && !flush_i;
+      assign cdb_selected_valid = curr_state[cdb_idx] == ARITH_S_COMPLETED;
     end
   endgenerate
 

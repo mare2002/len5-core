@@ -504,7 +504,7 @@ module issue_stage #(
   for (genvar i = 0; i < Len5Cfg.ISSUE_WIDTH; i++) begin : gen_forwarding
     // Same-bundle operands must not consume old ROB/CDB/buffer contents.
     assign comm_rs1_rob_idx_o[i] = rs1_resolved[i].rob_idx;
-    assign rs1_fwd_en[i] = iq_valid[i] && !iq_flush && !rs1_resolved[i].ready && !rs1_bundle[i];
+    assign rs1_fwd_en[i] = iq_valid[i] && !rs1_resolved[i].ready && !rs1_bundle[i];
 
     always_comb begin : forward_rs1
       rs1_forwarded[i] = rs1_resolved[i];
@@ -516,7 +516,7 @@ module issue_stage #(
     end
 
     assign comm_rs2_rob_idx_o[i] = rs2_resolved[i].rob_idx;
-    assign rs2_fwd_en[i] = iq_valid[i] && !iq_flush && !rs2_resolved[i].ready && !rs2_bundle[i];
+    assign rs2_fwd_en[i] = iq_valid[i] && !rs2_resolved[i].ready && !rs2_bundle[i];
 
     always_comb begin : forward_rs2
       rs2_forwarded[i] = rs2_resolved[i];
@@ -528,7 +528,7 @@ module issue_stage #(
     end
 
     assign comm_rs3_rob_idx_o[i] = rs3_resolved[i].rob_idx;
-    assign rs3_fwd_en[i] = iq_valid[i] && !iq_flush && !rs3_resolved[i].ready && !rs3_bundle[i];
+    assign rs3_fwd_en[i] = iq_valid[i] && !rs3_resolved[i].ready && !rs3_bundle[i];
 
     always_comb begin : forward_rs3
       rs3_forwarded[i] = rs3_resolved[i];

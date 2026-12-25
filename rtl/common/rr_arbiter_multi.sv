@@ -73,22 +73,10 @@ module rr_arbiter_multi #(
     end
   end
 
-  // Selection order is independent of the caller's acceptance feedback.
-  always_comb begin : request_mux
-    for (int k = 0; k < NUM_OUTPUTS; k++) begin
-      if (!flush_i) begin
-        if (pending_valid[k]) begin
-          valid_o[k]  = 1'b1;
-          served_o[k] = pending_idx[k];
-        end else begin
-          valid_o[k]  = aligned_new_valid[k];
-          served_o[k] = aligned_new_idx[k];
-        end
-      end else begin
-        valid_o[k]  = 1'b0;
-        served_o[k] = '0;
-      end
-    end
+  // Cancel grants on flush while keeping the index independent of flush and ready.
+  assign valid_o = (pending_valid | aligned_new_valid) & {NUM_OUTPUTS{!flush_i}};
+  for (genvar k = 0; k < NUM_OUTPUTS; k++) begin : gen_request_mux
+    assign served_o[k] = pending_valid[k] ? pending_idx[k] : aligned_new_idx[k];
   end
 
   always_comb begin : accepted_request_decode

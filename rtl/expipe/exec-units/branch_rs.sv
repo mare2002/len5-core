@@ -237,7 +237,7 @@ module branch_rs #(
     alloc_ready = '0;
 
     for (int k = 0; k < Len5Cfg.ISSUE_WIDTH; k++) begin
-      if (k < IssueWidth && k < DEPTH && !flush_i && curr_state[RsIdxLen'(tail_idx+k)] == BU_S_EMPTY)
+      if (k < IssueWidth && k < DEPTH && curr_state[RsIdxLen'(tail_idx+k)] == BU_S_EMPTY)
         alloc_ready[k] = k == 0 ? 1'b1 : alloc_ready[k-1];
     end
   end
