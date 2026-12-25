@@ -113,6 +113,7 @@ module len5_config_probe #(
     parameter int unsigned STBUFF_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.STBUFF_DEPTH,
     parameter bit LSU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.LSU_SPILL_SKIP,
     parameter bit LDBUFF_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.LDBUFF_RR_ARBITER,
+    parameter bit LDBUFF_PIPE_DEP_EN = len5_config_pkg::DEFAULT_LEN5_CFG.LDBUFF_PIPE_DEP_EN,
     parameter int unsigned ALU_NUM_UNITS = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_NUM_UNITS,
     parameter bit ALU_USE_FIFO = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_USE_FIFO,
     parameter int unsigned ALU_FIFO_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_FIFO_DEPTH,
@@ -210,6 +211,7 @@ module len5_config_probe #(
             STBUFF_DEPTH: STBUFF_DEPTH,
             LSU_SPILL_SKIP: LSU_SPILL_SKIP,
             LDBUFF_RR_ARBITER: LDBUFF_RR_ARBITER,
+            LDBUFF_PIPE_DEP_EN: LDBUFF_PIPE_DEP_EN,
             ALU_NUM_UNITS: ALU_NUM_UNITS,
             ALU_USE_FIFO: ALU_USE_FIFO,
             ALU_FIFO_DEPTH: ALU_FIFO_DEPTH,
@@ -331,6 +333,7 @@ module len5_config_probe #(
       $write(",\"STBUFF_DEPTH\":%0d", Len5Cfg.STBUFF_DEPTH);
       $write(",\"LSU_SPILL_SKIP\":%0d", Len5Cfg.LSU_SPILL_SKIP);
       $write(",\"LDBUFF_RR_ARBITER\":%0d", Len5Cfg.LDBUFF_RR_ARBITER);
+      $write(",\"LDBUFF_PIPE_DEP_EN\":%0d", Len5Cfg.LDBUFF_PIPE_DEP_EN);
       $write(",\"ALU_NUM_UNITS\":%0d", Len5Cfg.ALU_NUM_UNITS);
       $write(",\"ALU_USE_FIFO\":%0d", Len5Cfg.ALU_USE_FIFO);
       $write(",\"ALU_FIFO_DEPTH\":%0d", Len5Cfg.ALU_FIFO_DEPTH);

@@ -55,6 +55,7 @@ module load_store_killed_tb #(
     parameter int unsigned STBUFF_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.STBUFF_DEPTH,
     parameter bit LSU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.LSU_SPILL_SKIP,
     parameter bit LDBUFF_RR_ARBITER = len5_config_pkg::DEFAULT_LEN5_CFG.LDBUFF_RR_ARBITER,
+    parameter bit LDBUFF_PIPE_DEP_EN = len5_config_pkg::DEFAULT_LEN5_CFG.LDBUFF_PIPE_DEP_EN,
     parameter int unsigned ALU_NUM_UNITS = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_NUM_UNITS,
     parameter int unsigned ALU_RS_DEPTH = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_RS_DEPTH,
     parameter bit ALU_SPILL_SKIP = len5_config_pkg::DEFAULT_LEN5_CFG.ALU_SPILL_SKIP,
@@ -129,6 +130,7 @@ module load_store_killed_tb #(
             STBUFF_DEPTH: STBUFF_DEPTH,
             LSU_SPILL_SKIP: LSU_SPILL_SKIP,
             LDBUFF_RR_ARBITER: LDBUFF_RR_ARBITER,
+            LDBUFF_PIPE_DEP_EN: LDBUFF_PIPE_DEP_EN,
             ALU_NUM_UNITS: ALU_NUM_UNITS,
             ALU_RS_DEPTH: ALU_RS_DEPTH,
             ALU_SPILL_SKIP: ALU_SPILL_SKIP,
@@ -242,6 +244,8 @@ module load_store_killed_tb #(
 
 
   localparam int TagCount = 1 << Len5Cfg.BUFF_IDX_LEN;
+  // In drain mode only fixed priority keeps a selection on flush.
+  localparam bit GrantOnFlush = !Len5Cfg.LDBUFF_RR_ARBITER;
   bit   [TagCount-1:0] pending;
   logic [        63:0] pending_value[         TagCount];
   logic [        63:0] expected     [Len5Cfg.ROB_DEPTH];
@@ -444,41 +448,71 @@ module load_store_killed_tb #(
     drain();
     assert (seen[1] && !seen[0]);
 
-    // Request accepted on the flush edge remains owned until its response.
-    reset_dut();
-    start_reads = read_count;
-    load_gnt    = 0;
-    issue(1, 0, 64'h555);
-    while (!load_req) cycles(1);
-    old_tag  = int'(load_tag);
-    flush    = 1;
-    load_gnt = 1;
-    cycles(1);
-    flush = 0;
-    assert (read_count == start_reads + 1 && pending[old_tag]);
-    flush = 1;
-    cycles(1);
-    flush = 0;  // Repeated flush must not release it.
-    issue(1, 1, 64'h666);
-    wait_reads(start_reads + 2);
-    assert (int'(load_tag) != old_tag || !load_req);
-    drain();
-    assert (!seen[0] && seen[1]);
+    // Check grants on flush both on first presentation and after a stall.
+    for (int stall = 0; stall <= 1; stall++) begin
+      reset_dut();
+      load_gnt = 0;
+      issue(1, 0, 64'h555);
+      while (!load_req) cycles(1);
+      old_tag = int'(load_tag);
+      cycles(stall);
+      flush    = 1;
+      load_gnt = 1;
+      cycles(1);
+      flush = 0;
+      assert (read_count == int'(GrantOnFlush) && pending[old_tag] == GrantOnFlush)
+      else $fatal(1, "Incorrect acceptance on flush");
+      flush = 1;
+      cycles(1);
+      flush = 0;  // Repeated flush must not release an accepted tag.
+      issue(1, 1, 64'h666);
+      wait_reads(int'(GrantOnFlush) + 1);
+      assert (pending[old_tag] && $countones(pending) == int'(GrantOnFlush) + 1)
+      else $fatal(1, "Incorrect tag ownership after repeated flush");
+      drain();
+      assert (!seen[0] && seen[1]);
+    end
 
     // Unaccepted requests need no retained tag.
     reset_dut();
     load_gnt = 0;
     issue(1, 0, 64'h777);
     while (!load_req) cycles(1);
+    old_tag = int'(load_tag);
     flush = 1;
     cycles(1);
     flush    = 0;
     load_gnt = 1;
     assert (pending == 0);
     issue(1, 1, 64'h888);
-    cycles(8);
+    wait_reads(1);
+    assert (pending[old_tag]) else $fatal(1, "Flush retained an ungranted tag");
     drain();
     assert (seen[1] && !seen[0]);
+
+    // An immediate response consumes the grant even on a flush edge.
+    for (int kill = 0; kill <= int'(GrantOnFlush); kill++) begin
+      reset_dut();
+      load_gnt = 0;
+      issue(1, 0, 64'h999);
+      while (!load_req) cycles(1);
+      old_tag      = int'(load_tag);
+      load_rsp_tag = load_tag;
+      load_data    = 64'h999;
+      load_rsp     = 1;
+      load_gnt     = 1;
+      flush        = 1'(kill);
+      cycles(1);
+      load_rsp = 0;
+      flush    = 0;
+      drain();
+      assert (read_count == 1 && seen[0] == (kill == 0))
+      else $fatal(1, "Incorrect immediate response completion");
+      issue(1, 1, 64'haaa);
+      wait_reads(2);
+      assert (pending[old_tag]) else $fatal(1, "Immediate response retained its tag");
+      drain();
+    end
 
     // Random request/response/flush collisions, including out-of-order returns.
     reset_dut();

@@ -342,6 +342,7 @@ package len5_config_pkg;
     int unsigned STBUFF_DEPTH;  // number of entries in the store buffer (positive power of two)
     bit LSU_SPILL_SKIP;  // make address adder fully combinational
     bit LDBUFF_RR_ARBITER;  // round-robin load address selection instead of fixed priority
+    bit LDBUFF_PIPE_DEP_EN;  // register the load dependency decision before requesting memory
 
     // Integer ALU
     // -----------
@@ -440,6 +441,7 @@ package len5_config_pkg;
     int unsigned STBUFF_DEPTH;
     bit LSU_SPILL_SKIP;
     bit LDBUFF_RR_ARBITER;
+    bit LDBUFF_PIPE_DEP_EN;
     int unsigned ALU_NUM_UNITS;
     int unsigned ALU_RS_DEPTH;
     bit ALU_SPILL_SKIP;
@@ -541,6 +543,7 @@ package len5_config_pkg;
       STBUFF_DEPTH: 32'd16,
       LSU_SPILL_SKIP: 1'b1,
       LDBUFF_RR_ARBITER: 1'b0,
+      LDBUFF_PIPE_DEP_EN: 1'b0,
       ALU_NUM_UNITS: 32'd1,
       ALU_RS_DEPTH: 32'd8,
       ALU_SPILL_SKIP: 1'b1,
@@ -632,6 +635,7 @@ package len5_config_pkg;
     cfg.STBUFF_DEPTH = user_cfg.STBUFF_DEPTH;
     cfg.LSU_SPILL_SKIP = user_cfg.LSU_SPILL_SKIP;
     cfg.LDBUFF_RR_ARBITER = user_cfg.LDBUFF_RR_ARBITER;
+    cfg.LDBUFF_PIPE_DEP_EN = user_cfg.LDBUFF_PIPE_DEP_EN;
     cfg.ALU_NUM_UNITS = user_cfg.ALU_NUM_UNITS;
     cfg.ALU_RS_DEPTH = user_cfg.ALU_RS_DEPTH;
     cfg.ALU_SPILL_SKIP = user_cfg.ALU_SPILL_SKIP;

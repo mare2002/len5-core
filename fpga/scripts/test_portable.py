@@ -269,7 +269,12 @@ class Portable(unittest.TestCase):
         for change in ("FPU_SPILL_SKIP=1\nFPU_PIPE_CONFIG=3", "FPU_SPILL_SKIP=0\nFPU_PIPE_CONFIG=0"):
             cpu.write_text(change)
             self.assertNotEqual(selected(), original)
-        for bad in ("FPU_PIPE_CONFIG=4", "FPU_PIPE_CONFIG=bad", "FPU_SPILL_SKIP=2",
+        cpu.write_text("LDBUFF_PIPE_DEP_EN=0\n")
+        direct = selected()
+        cpu.write_text("LDBUFF_PIPE_DEP_EN=1\n")
+        self.assertNotEqual(selected(), direct)
+        self.assertIn("cfg.LDBUFF_PIPE_DEP_EN = 1'h1;", sv_package(cpu_settings(cpu)[0]))
+        for bad in ("FPU_PIPE_CONFIG=4", "FPU_PIPE_CONFIG=bad", "FPU_SPILL_SKIP=2", "LDBUFF_PIPE_DEP_EN=2",
                     "BOOT_PC=0", "UNRECOGNIZED=0", "ISSUE_WIDTH=1\nISSUE_WIDTH=2"):
             cpu.write_text(bad)
             run("make", "-n", f"LEN5_CONFIG={cpu}", "synth", env=env, fails=True)
