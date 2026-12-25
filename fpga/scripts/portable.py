@@ -85,8 +85,8 @@ def relative_sources():
 def local_sources(sources):
     """Translate a portable receipt into the same local checks used after make xsa."""
     repo = root.parent.resolve()
-    required = {"fpga/rtl/runner_pkg.sv", "fpga/len5_fpga.core", "fpga/boards/kr260/hardware.tcl",
-                "fpga/boards/system.tcl",
+    required = {"fpga/rtl/runner_pkg.sv", "fpga/len5_fpga.core", "fpga/boards/system.tcl",
+                "fpga/boards/runs.tcl", "fpga/boards/reports.tcl",
                 f"fpga/boards/{board}/board.tcl"}
     require(required.issubset(sources), "Missing hardware source fingerprints")
     result = {}

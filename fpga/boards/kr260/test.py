@@ -26,27 +26,22 @@ def check_flow(d):
     root = Path(os.environ["FPGA_ROOT"])
     with patch.dict(os.environ, FPGA_HW=str(d)):
         flow = runpy.run_path(str(root / "scripts/hardware.py"))
-    steps = [("synth_design", "system_wrapper.dcp"), ("route_design", "system_wrapper_routed.dcp")]
-    job = flow["flow"] / "temp.runs" / "test"
-    job.mkdir(parents=True)
-    completed = []
-
-    def execute(args, *, cwd, check):
-        assert check
-        if args[0] == "vivado":
-            assert cwd == d and args[args.index("-tclargs") + 1:] == ["xsa", *sorted(completed)]
-            if len(completed) < len(steps):
-                (d / "pending-run").write_text(f"{job}\n{steps[len(completed)][0]}\n")
-        else:
-            assert args == ["bash", "runme.sh"] and cwd == job
-            target, dcp = steps[len(completed)]
-            (job / ".vivado.end.rst").touch()
-            (job / dcp).write_bytes(b"checkpoint")
-            completed.append(target)
-
-    with patch.object(subprocess, "run", side_effect=execute):
-        flow["build_runs"]("xsa")
-        assert completed == ["synth_design", "route_design"]
+    # The hook must not record a build without exports.
+    flow["flow"].mkdir(parents=True)
+    (flow["flow"] / "test.eda.yml").write_text("name: test\nfiles: []\n")
+    (d / "config").mkdir()
+    (d / "config/map.tcl").touch()
+    try:
+        flow["record"]()
+    except FileNotFoundError:
+        assert not flow["handoff"].exists()
+    else:
+        raise AssertionError("missing XSA was recorded")
+    for name in ("len5.bit", "len5.xsa"):
+        (d / name).write_text(name)
+    flow["record"]()
+    flow["check"](False)
+    flow["handoff"].unlink()
     profile = d / "run.config"
     template = (root / "fpga.config").read_text()
     env = dict(os.environ, MAKEFLAGS="", GNUMAKEFLAGS="", MAKEOVERRIDES="")

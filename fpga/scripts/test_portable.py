@@ -85,7 +85,7 @@ class Portable(unittest.TestCase):
         edam = self.server / "fixture.eda.yml"
         edam.write_text(str(self.server))
         files = (bit, xsa, config, edam, ROOT / "rtl/runner_pkg.sv", ROOT / "len5_fpga.core", ROOT / "boards/system.tcl",
-                 ROOT / "boards/kr260/hardware.tcl", ROOT / f"boards/{board}/board.tcl")
+                 ROOT / "boards/runs.tcl", ROOT / "boards/reports.tcl", ROOT / f"boards/{board}/board.tcl")
         (self.server / "hardware.json").write_text(json.dumps({str(p): digest(p) for p in files}))
         return server, client, cfg, data
 
@@ -213,8 +213,17 @@ class Portable(unittest.TestCase):
             plan = run(*make, "export-pynq", "export-benchmarks", "export-hardware", "import-hardware", env=env)
             self.assertNotRegex(plan, r"\b(vivado|vitis|xsdb|fusesoc|hardware\.py)\b")
             plan = run(*make, "bitstream", "pynq", "export-hardware", env=env)
-            self.assertEqual(plan.count("hardware.py xsa"), 1)
-            self.assertNotIn("hardware.py bitstream", plan)
+            self.assertEqual(plan.count("fusesoc run"), 1)
+            self.assertRegex(plan, rf"(?s)rm -f .*hardware\.json.*fusesoc run .*--target={board} .*portable\.py export-pynq")
+            # FPGA_BOARD selects the target, build directory and guards instead of the profile.
+            for other in flow.PARTS:
+                plan = run(*make, "pynq", f"FPGA_BOARD={other}", env=env)
+                self.assertEqual(re.findall(r"--target=(\w+)", plan), [other])
+                shown = run("make", "-s", *make[2:], f"FPGA_BOARD={other}", "help", env=env)
+                self.assertIn(f"build/fpga/{other} ", shown)
+            run(*make, "help", "FPGA_BOARD=pynq-z2", env=env, fails=True)
+            run(*make, "program", "FPGA_BOARD=zcu104", env=env, fails=True)
+            run(*make, "program", "FPGA_BOARD=kr260", env=env)
             if board == "zcu104":
                 run(*make, "program", env=env, fails=True)
         for setting in ("BOARD=kr260", "FREQ_MHZ=100", "FPU_PIPE_CONFIG=3", "SUITE=all", "TYPO=1"):
@@ -223,7 +232,10 @@ class Portable(unittest.TestCase):
     def test_board_repo(self):
         with patch.dict(os.environ, BOARD_REPO=""):
             self.assertEqual(flow.hardware.board_inputs(), {})
-        repo = self.work / "board files"
+        repo = self.work / "board-files"
+        with patch.dict(os.environ, BOARD_REPO=str(self.work / "board files")):
+            with self.assertRaisesRegex(SystemExit, "spaces"):
+                flow.hardware.board_inputs()
         with patch.dict(os.environ, BOARD_REPO=str(repo)):
             for board, folder in (("zcu104", "zcu104/1.1"), ("kr260", "kr260_som/2.0")):
                 with patch.object(flow.hardware, "board", ROOT / "boards" / board):

@@ -98,6 +98,10 @@ DEBUG_LIBS := $(wildcard $(abspath $(SPIKE_BUILD))/libriscv.a \
 	$(abspath $(SPIKE_BUILD))/libdisasm.a $(abspath $(SPIKE_BUILD))/libsoftfloat.a \
 	$(abspath $(SPIKE_BUILD))/libfesvr.a)
 
+# Vendored IPs
+VENDOR_FILES	:= $(shell find rtl/vendor sw/vendor -maxdepth 1 -type f -name "*.vendor.hjson" -print)
+VENDOR_LOCKS	:= $(subst .vendor.hjson,.lock.hjson,$(VENDOR_FILES))
+
 #######################
 # ----- TARGETS ----- #
 #######################
@@ -415,14 +419,17 @@ check-pc-gen-framework: pc-gen-build
 # Updated Vendored Files
 # ----------------------
 .PHONY: vendor-update
-vendor-update:
-	@echo "Updating vendored IPs..."
-	find rtl/vendor -type f -name "*.vendor.hjson" -exec ./util/vendor.py -vU {} \;
+vendor-update: $(VENDOR_LOCKS)
+	@echo "Checking vendored depdendencies revision..."
+	python3 rtl/vendor/x-heep/util/check-vendor.py
 
-# Explicit maintenance operation; ordinary builds never access the network.
-.PHONY: vendor-update-spike
-vendor-update-spike:
-	python3 util/vendor.py -vU sw/vendor/riscv-isa-sim.vendor.hjson
+%.lock.hjson: %.vendor.hjson
+	@echo "Updating IP $<..."
+	python3 rtl/vendor/x-heep/util/vendor.py -vU $<
+
+.PHONY: vendor-clean
+vendor-clean:
+	$(RM) $(VENDOR_LOCKS)
 
 # Utilities
 # ---------
@@ -476,6 +483,7 @@ clean-app:
 	@echo "SIM_HDL_FILES: $(SIM_HDL_FILES)"
 	@echo "SIM_CPP_FILES: $(SIM_CPP_FILES)"
 	@echo "TESTS: $(TESTS)"
+	@echo "VENDOR_FILES: $(VENDOR_FILES)"
 
 # Export variables for software linker script
 # -------------------------------------------

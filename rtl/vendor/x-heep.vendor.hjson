@@ -1,0 +1,31 @@
+// Copyright (c) 2026 EPFL.
+// Copyright and related rights are licensed under the Solderpad Hardware
+// License, Version 2.0 (the "License"); you may not use this file except in
+// compliance with the License. You may obtain a copy of the License at
+// http://solderpad.org/licenses/SHL-2.0. Unless required by applicable law
+// or agreed to in writing, software, hardware and materials distributed under
+// this License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+// CONDITIONS OF ANY KIND, either express or implied. See the License for the
+// specific language governing permissions and limitations under the License.
+//
+// File: x-heep.vendor.hjson
+// Author(s):
+//   Michele Caon <michele.caon@epfl.ch>
+// Date: 24/12/2026
+// Description: X-HEEP Vendor file
+
+{
+  name: "x-heep"
+  target_dir: "x-heep"
+
+  upstream: {
+    url: https://github.com/x-heep/x-heep.git
+    rev: bf0748ac5d15a1c274a47e3a7b663e6153c34187
+  }
+
+  mapping: [
+    // Utilities
+    {from: "util/vendor.py",       to: "util/vendor.py"},
+    {from: "util/check-vendor.py", to: "util/check-vendor.py"},
+  ],
+}
