@@ -1,22 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0 WITH SHL-2.1
 # Common Zynq UltraScale+ block design for both PYNQ boards and standalone KR260.
+# Sourced by the Edalize project script. len5_fpga.core lists map.tcl and board.tcl first.
+set hw $::env(FPGA_HW)
+set reports $hw/reports
+file mkdir $reports
 if {![string equal -nocase [get_property PART [current_project]] $part]} {
     error "Incorrect part, expected $part"
 }
-if {![llength [get_board_parts -quiet $board]]} {
-    set repo [file normalize [file join $::env(XILINX_VIVADO) data xhub boards XilinxBoardStore boards Xilinx]]
-    if {[file isdirectory $repo]} {set_param board.repoPaths [list $repo]}
+if {[get_property BOARD_PART [current_project]] ne $board} {
+    error "Incorrect board, expected $board. Check board_part in len5_fpga.core"
 }
-if {![llength [get_board_parts -quiet $board]]} {error "Install $board from the AMD Board Store"}
-set_property BOARD_PART $board [current_project]
 set_property target_language Verilog [current_project]
 # The generated BD wrapper has no generics. The instance below owns them.
 set_property generic {} [get_filesets sources_1]
 # IP Integrator cannot resolve module references in Edalize's manual mode.
 set_property source_mgmt_mode All [current_project]
-foreach header [split $::env(FPGA_HEADERS) "\n"] {
-    if {![llength [get_files -quiet $header]]} {add_files -norecurse $header}
+# BD module references need the included headers and their search path up front.
+# Edalize only sets include_dirs, after sourcing this file. Read both from its EDAM.
+set input [open [lindex [glob *.eda.yml] 0]]
+set include_dirs {}
+foreach entry [split [string map [list "\n- " \x01] [read $input]] \x01] {
+    if {![regexp {is_include_file: true} $entry] || ![regexp {name: (\S+)} $entry -> header]} {continue}
+    if {![regexp {include_path: (\S+)} $entry -> folder]} {set folder [file dirname $header]}
+    lappend include_dirs [file normalize $folder]
+    add_files -norecurse [file normalize $header]
 }
+close $input
+set_property include_dirs [lsort -unique $include_dirs] [get_filesets sources_1]
 update_compile_order -fileset sources_1
 create_bd_design system
 set ps [create_bd_cell -type ip -vlnv xilinx.com:ip:zynq_ultra_ps_e:3.5 ps]
@@ -87,7 +97,7 @@ update_compile_order -fileset sources_1
 # Vivado 2026.2 generates clk_pl_0 in the PS IP. Never override its XDC.
 set ps_xdc [get_files -quiet -all */system_ps_0.xdc]
 if {![llength $ps_xdc]} {
-    set gen [file rootname $::env(FPGA_XPR)].gen
+    set gen [get_property DIRECTORY [current_project]]/[current_project].gen
     set ps_xdc [glob -nocomplain $gen/sources_1/bd/system/ip/system_ps_0/system_ps_0.xdc]
 }
 set has_clock 0
@@ -98,7 +108,7 @@ foreach path $ps_xdc {
     if {$has_clock} break
 }
 if {!$has_clock} {
-    set input [open $common_dir/clock.xdc.in r]
+    set input [open [file dirname [file normalize [info script]]]/kr260/clock.xdc.in r]
     set xdc $hw/config/clock.xdc
     set output [open $xdc w]
     puts -nonewline $output [string map [list @PERIOD@ [format %.6f [expr {1000.0 / max($actual_mhz, $FREQ_MHZ)}]]] [read $input]]

@@ -13,6 +13,7 @@ filesets:
       - rtl/runner_axi.sv
       - rtl/runner_memory.sv
     file_type: systemVerilogSource
+
   cpu:
     depend:
       - polito:len5:common
@@ -24,10 +25,46 @@ filesets:
       - ${FPGA_HW}/config/len5_fpga_config_pkg.sv
       - rtl/len5_fpga.sv
     file_type: systemVerilogSource
-  bd:
+
+  bd-kr260:
     files:
       - boards/kr260/len5_bd.v
     file_type: verilogSource
+
+  bd-zcu104:
+    files:
+      - boards/zcu104/len5_bd.v
+    file_type: verilogSource
+
+  # Tcl sourced in this order while Edalize creates the Vivado project:
+  # address map, board preset, block design, then run settings and hooks.
+  vivado-map:
+    files:
+      - ${FPGA_HW}/config/map.tcl
+    file_type: tclSource
+
+  vivado-kr260:
+    files:
+      - boards/kr260/board.tcl
+    file_type: tclSource
+
+  vivado-zcu104:
+    files:
+      - boards/zcu104/board.tcl
+    file_type: tclSource
+
+  vivado-system:
+    files:
+      - boards/system.tcl
+      - boards/runs.tcl
+    file_type: tclSource
+
+scripts:
+  # FPGA_ROOT is exported by fpga/Makefile. The hooks run in the build directory.
+  export_hardware:
+    cmd: [sh, -c, 'exec vivado -notrace -mode batch -source "$FPGA_ROOT/boards/export.tcl"']
+  record_hardware:
+    cmd: [sh, -c, 'exec python3 -B "$FPGA_ROOT/scripts/hardware.py" record']
 
 parameters:
   IMEM_SIZE_BYTES: {datatype: int, paramtype: vlogparam}
@@ -35,30 +72,60 @@ parameters:
   IMEM_LATENCY: {datatype: int, paramtype: vlogparam}
   DMEM_LATENCY: {datatype: int, paramtype: vlogparam}
   FREQ_MHZ: {datatype: int, paramtype: vlogparam}
+
 targets:
+
+  # Default export target
   default: &default
     filesets: [memory, cpu]
     parameters: [IMEM_SIZE_BYTES, DMEM_SIZE_BYTES, IMEM_LATENCY, DMEM_LATENCY, FREQ_MHZ]
     toplevel: len5_fpga
+
+  # KR260 FPGA build
   kr260:
     <<: *default
     default_tool: vivado
-    filesets_append: [bd]
-    toplevel: len5_bd
+    filesets_append:
+    - bd-kr260
+    - vivado-map
+    - vivado-kr260
+    - vivado-system
+    toplevel: system_wrapper
+    hooks:
+      post_build:
+      - export_hardware
+      - record_hardware
     tools:
       vivado:
         part: xck26-sfvc784-2LV-c
+        board_part: xilinx.com:kr260_som:part0:2.0
+        source_mgmt_mode: All
         jobs: 1
+
+  # ZCU104 FPGA build
   zcu104:
     <<: *default
     default_tool: vivado
     # Both block designs use the same board-independent AXI module reference.
-    filesets_append: [bd]
-    toplevel: len5_bd
+    filesets_append:
+    - bd-zcu104
+    - vivado-map
+    - vivado-zcu104
+    - vivado-system
+    toplevel: system_wrapper
+    hooks:
+      post_build:
+      - export_hardware
+      - record_hardware
     tools:
       vivado:
         part: xczu7ev-ffvc1156-2-e
-        jobs: 1
+        pgm: vivado
+        jobs: 8
+        board_part: xilinx.com:zcu104:part0:1.1
+        source_mgmt_mode: All
+
+  # Simulation targets
   sim: &sim
     <<: *default
     default_tool: verilator
@@ -71,6 +138,7 @@ targets:
           - --timing
           - --timescale 1ps/1ps
           - -fno-dfg
+
   memory:
     <<: *sim
     filesets: [memory]

@@ -77,7 +77,7 @@ Leave `BOARD_REPO=` empty in `fpga.config` to use Vivado's installed definitions
 BOARD_REPO=/opt/XilinxBoardStore/boards/Xilinx
 ```
 
-Relative paths start in `fpga/`. Use literal paths without quotes, including spaces. Run `make -C fpga test-board` to check the selected XML and presets without starting Vivado. For KR260 this test also checks `kr260_carrier/2.0/preset.xml`. Changing the repository or the selected board XML invalidates the cached Vivado project on the next hardware build. Software-only builds need no board files.
+Relative paths start in `fpga/`. Use literal paths without quotes. Run `make -C fpga test-board` to check the selected XML and presets without starting Vivado. For KR260 this test also checks `kr260_carrier/2.0/preset.xml`. FuseSoC passes the repository to Vivado as `board_repo_paths`, so its path cannot contain spaces. Software-only builds need no board files.
 
 The shared [block design](boards/system.tcl) uses one 32-bit HPM0 master and PL0. The [ZCU104 preset](boards/zcu104/board.tcl) retains the board's DDR4-2133P and UART routing. The [KR260 preset](boards/kr260/board.tcl) supplies its carrier UART route. These hardware definitions do not initialize a running Linux PS. Confirm that the PYNQ image on each board supports the PS configuration.
 
@@ -90,11 +90,11 @@ make -C fpga pynq export-hardware
 # Or repackage an existing verified build without calling Vivado.
 make -C fpga export-pynq export-hardware
 
-# ZCU104. Select a copy of fpga.config containing BOARD=zcu104.
-make -C fpga FPGA_CONFIG=/path/to/zcu104.config pynq
+# ZCU104. FPGA_BOARD replaces BOARD from fpga.config.
+make -C fpga pynq FPGA_BOARD=zcu104
 ```
 
-The `pynq` target includes `xsa`. Only the hardware build needs the AMD FPGA tools. The following directories and ZIPs are generated under `build/fpga/<board>/export/<config>/`.
+The `pynq` target runs `vivado-fpga` first, then packages its result. Add `FPGA_BOARD=kr260` or `FPGA_BOARD=zcu104` to any target to replace `BOARD` from `fpga.config`. Pass the same value to later targets such as `export-pynq`, since each board has its own build directory. Only the hardware build needs the AMD FPGA tools. The following directories and ZIPs are generated under `build/fpga/<board>/export/<config>/`.
 
 * `pynq.zip` contains `pynq/` with matching `len5.bit` and `len5.hwh`, a portable `hardware.json`, generated driver and CLI scripts, `LEN5.ipynb` and instructions. The exporter checks the bitstream inside the XSA, selects the top-level HWH, and checks the part, PS port, clock, address range, RAM capacities and latencies. The generated driver binds the JSON and checks the hardware file digests before programming. See the [PYNQ HWH requirements](https://pynq.readthedocs.io/en/latest/overlay_design_methodology/overlay_design.html).
 * `hardware.zip` contains `hardware/` with the bitstream, XSA, HWH and a portable receipt including repository-relative hardware source hashes. It is for transferring a build to another checkout and creating a local Vitis platform or re-exporting the PYNQ package. The internal `hw/<config>/hardware.json` is a separate local receipt containing absolute paths. Transfer the export directory or ZIP. Use trusted archives only.
@@ -193,7 +193,7 @@ Builds live under `build/fpga/<board>/`. The configuration name is `<MHz>MHz-i<I
 
 ## Hardware boundaries and implementation
 
-`len5_fpga.core` resolves the existing processor filesets, packages and include paths through FuseSoC/Edalize. Both boards use `fpga/rtl/sram_1r1w.sv` for predictor storage. `len5_fpga.sv` uses the selected LEN5 configuration to instantiate `len5_top` and fixes the boot PC to the testbench link address. There is no fork, internal probe, AXI processor wrapper or DDR execution path. The Verilog module reference in `boards/kr260/` adapts this top to IP Integrator.
+`len5_fpga.core` describes the whole hardware build. Its `kr260` and `zcu104` targets select the RTL, part, board definition and the Tcl files that Edalize sources while creating the Vivado project: the address map, the board preset, the shared [block design](boards/system.tcl) and the [run settings](boards/runs.tcl). FuseSoC then runs synthesis and implementation in one build, and its hooks export the bitstream and XSA and write `hardware.json`, the record required by the export, `program` and `run` targets. Both boards use `fpga/rtl/sram_1r1w.sv` for predictor storage. `len5_fpga.sv` uses the selected LEN5 configuration to instantiate `len5_top` and fixes the boot PC to the testbench link address. There is no fork, internal probe, AXI processor wrapper or DDR execution path. The Verilog module reference in `boards/kr260/` adapts this top to IP Integrator.
 
 * In **LOAD**, PS M_AXI_HPM0_FPD goes through SmartConnect to the 32-bit AXI4-Lite endpoint. A 32-bit access selects the appropriate word in a wide row. Strobes control individual byte lanes. Reads multiplex the selected bank and subword after synchronous RAM access. LEN5 stays in local reset.
 * In **RUN**, the loader loses RAM access. The native instruction address selects a full bundle of eight 32-bit instructions per cycle at the default width. Load and store requests use 64-bit DMEM through separate read and write ports. The same memory arrays serve both owners. The only connection from the loader to the native arrays is the ownership selection at their inputs. Control reads use the AXI endpoint independently.
@@ -203,7 +203,7 @@ The [K26 resources](https://docs.amd.com/r/en-US/ds987-k26-som/Programmable-Logi
 
 `IMEM_SIZE_BYTES` accepts powers of two from 32768 through 262144. `DMEM_SIZE_BYTES` accepts powers of two from 32768 through 1048576. Keep the current 256 KiB DMEM for these linker reservations. The default 64 KiB IMEM leaves room for compiler variation while using the same number of width lanes as a 32 KiB configuration.
 
-Use `elaborate`, `synth`, `impl`, `bitstream`, `xsa` or `reports` to drive hardware stages. `reports` may run synthesis or implementation if needed. The 50 MHz target has a nominal 20 ns constraint. Check `reports/` for synthesis and routed utilization, RAM primitive settings, timing, setup/hold paths, clock/CDC checks, routing, constraints, DRC and power. `metrics.tsv` records routed slack, period and primitive counts. Resolve warnings, unconstrained paths and CDC issues before using the design. Keep the same hardware settings for all subsequent targets for a build. A changed hardware configuration, map, clock, constraint, memory organization or RTL needs a new implementation, XSA, platform and initial programming. Benchmark inputs, inventory, validation, repetitions and reports are software-only. Hardware setup does not read the bundle. `arm` and `run` check source, bitstream, XSA and platform identity and fail if missing or stale.
+Use `vivado-fpga` for the complete FuseSoC build and `vivado-fpga-nobuild`, `elaborate` or `synth` for partial stages. `xsa`, `impl`, `bitstream` and `reports` are aliases for `vivado-fpga`, since the [checks](boards/reports.tcl) run before the bitstream is written. FuseSoC clears the project on every invocation, so each stage starts from scratch. Never run two hardware targets for the same configuration at once. The 50 MHz target has a nominal 20 ns constraint. Check `reports/` for synthesis and routed utilization, RAM primitive settings, timing, setup/hold paths, clock/CDC checks, routing, constraints, DRC and power. `metrics.tsv` records routed slack, period and primitive counts. Resolve warnings, unconstrained paths and CDC issues before using the design. Keep the same hardware settings for all subsequent targets for a build. A changed hardware configuration, map, clock, constraint, memory organization or RTL needs a new implementation, XSA, platform and initial programming. Benchmark inputs, inventory, validation, repetitions and reports are software-only. Hardware setup does not read the bundle. `arm` and `run` check source, bitstream, XSA and platform identity and fail if missing or stale.
 
 ## Address map
 
